@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use redhaven_conveyance_csv::{Error as CsvError, Page};
+use redhaven_conveyance_xlsx::{Error as XlsxError, Page as Sheet};
 
 use crate::error::Error;
 use crate::record::Record;
@@ -16,8 +17,8 @@ use crate::record::Record;
 /// once they are staged.
 ///
 /// A source gives the same records from a cursor until a run stages them. A record that changes
-/// before that is lost, or read twice. [`Csv`] fails a read with [`Error::SourceChanged`] when the
-/// length of its file changed.
+/// before that is lost, or read twice. [`Csv`] and [`Xlsx`] fail a read with
+/// [`Error::SourceChanged`] when the length of their file changed.
 pub trait Source: Send + Sync {
     /// Reads at most `limit` records after `cursor`.
     ///
@@ -163,19 +164,25 @@ fn records(page: Page) -> Records {
         end,
         length,
     } = page;
-    let records = records.into_iter().map(|values| {
-        let names = headers
-            .iter()
-            .cloned()
-            .chain((headers.len() + 1..).map(|at| at.to_string()));
-        Record::new(names.zip(values))
-    });
 
     Records {
-        records: records.collect(),
+        records: named(&headers, records),
         cursor: format!("{next}/{length}"),
         end,
     }
+}
+
+fn named(headers: &[String], records: Vec<Vec<String>>) -> Vec<Record> {
+    records
+        .into_iter()
+        .map(|values| {
+            let names = headers
+                .iter()
+                .cloned()
+                .chain((headers.len() + 1..).map(|at| at.to_string()));
+            Record::new(names.zip(values))
+        })
+        .collect()
 }
 
 fn refused(error: CsvError) -> Error {
@@ -192,9 +199,186 @@ fn refused(error: CsvError) -> Error {
     }
 }
 
+/// A sheet of an XLSX workbook with a header row: a file, or a workbook in memory.
+///
+/// Each record names its values by the header row: the first row of the sheet with a value. A row
+/// without a value is no record. Each value is the text of its cell: a number as its shortest
+/// decimal, a date as ISO 8601, a formula as the value that the file stores for it. Its cursor is
+/// the row after the last record read, and the length of the file. A file whose length differs
+/// from the cursor's fails the read with [`Error::SourceChanged`].
+///
+/// ```
+/// use redhaven_conveyance::Xlsx;
+///
+/// let first = Xlsx::file("storage/app/imports/customers.xlsx");
+/// let named = Xlsx::file("storage/app/imports/crm.xlsx").sheet("Customers");
+/// ```
+#[derive(Clone, Debug)]
+pub struct Xlsx {
+    workbook: Workbook,
+    sheet: Option<Arc<str>>,
+}
+
+#[derive(Clone, Debug)]
+enum Workbook {
+    File(PathBuf),
+    Memory(Arc<[u8]>),
+}
+
+impl Xlsx {
+    /// The first sheet of the XLSX file at `path`. Each read opens the file again.
+    pub fn file(path: impl Into<PathBuf>) -> Self {
+        Self {
+            workbook: Workbook::File(path.into()),
+            sheet: None,
+        }
+    }
+
+    /// The first sheet of an XLSX workbook in memory.
+    pub fn bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
+        Self {
+            workbook: Workbook::Memory(bytes.into()),
+            sheet: None,
+        }
+    }
+
+    /// The sheet of the name, in place of the first one. A workbook without it fails the read
+    /// with [`Error::Unreadable`], which names the workbook's sheets.
+    #[must_use]
+    pub fn sheet(self, name: impl Into<Arc<str>>) -> Self {
+        Self {
+            workbook: self.workbook,
+            sheet: Some(name.into()),
+        }
+    }
+}
+
+impl Source for Xlsx {
+    async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
+        let from = cursor.map(row).transpose()?;
+        let workbook = self.workbook.clone();
+        let sheet = self.sheet.clone();
+        let next = from.map_or(0, |(row, _)| row);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the read needs no tenant: the run read it before, and the thread gets only \
+                      the workbook, the sheet and the row"
+        )]
+        let read = laravel::task::spawn_blocking(move || {
+            let sheet = sheet.as_deref();
+            match workbook {
+                Workbook::Memory(bytes) => {
+                    redhaven_conveyance_xlsx::read(Cursor::new(bytes), sheet, next, limit)
+                }
+                Workbook::File(path) => {
+                    let file =
+                        std::fs::File::open(&path).map_err(|error| XlsxError::Unreadable {
+                            message: format!("{}: {error}", path.display()),
+                        })?;
+                    redhaven_conveyance_xlsx::read(file, sheet, next, limit)
+                }
+            }
+        });
+        let page = read.await?.map_err(unreadable)?;
+        if let Some((_, length)) = from
+            && length != page.length
+        {
+            return Err(Error::SourceChanged {
+                change: format!(
+                    "its length was {length} bytes, and is {} bytes",
+                    page.length
+                ),
+            }
+            .into());
+        }
+
+        Ok(sheet_records(page))
+    }
+}
+
+fn row(cursor: &str) -> Result<(u32, u64), Error> {
+    let invalid = || Error::InvalidCursor {
+        cursor: cursor.to_owned(),
+    };
+    let (row, length) = cursor.split_once('/').ok_or_else(invalid)?;
+    let row = row.parse().map_err(|_| invalid())?;
+    let length = length.parse().map_err(|_| invalid())?;
+    Ok((row, length))
+}
+
+fn sheet_records(page: Sheet) -> Records {
+    let Sheet {
+        headers,
+        records,
+        next,
+        end,
+        length,
+    } = page;
+
+    Records {
+        records: named(&headers, records),
+        cursor: format!("{next}/{length}"),
+        end,
+    }
+}
+
+fn unreadable(error: XlsxError) -> Error {
+    let message = match error {
+        XlsxError::Unreadable { message } => message,
+        XlsxError::NoSheet { sheet, sheets } => {
+            let sheets = sheets
+                .iter()
+                .map(|name| format!("\"{name}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            match sheet {
+                Some(sheet) => {
+                    format!("the workbook has no sheet \"{sheet}\"; its sheets are {sheets}")
+                }
+                None => "the workbook has no sheet".to_owned(),
+            }
+        }
+    };
+    Error::Unreadable { record: 0, message }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cursor_of_a_sheet_is_a_row_and_the_length_of_the_file() {
+        assert_eq!(row("12/40").ok(), Some((12, 40)));
+        assert_eq!(row("41/40").ok(), Some((41, 40)));
+        for other in [
+            "",
+            "12",
+            "12/",
+            "/40",
+            "a/40",
+            "12/40/1",
+            "-1/40",
+            "4294967296/40",
+        ] {
+            assert!(
+                matches!(row(other), Err(Error::InvalidCursor { cursor }) if cursor == other),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_sheet_names_the_sheets_of_the_workbook() {
+        let error = unreadable(XlsxError::NoSheet {
+            sheet: Some("Orders".into()),
+            sheets: vec!["Customers".into(), "Plans".into()],
+        });
+
+        assert!(
+            matches!(&error, Error::Unreadable { record: 0, message } if message == "the workbook has no sheet \"Orders\"; its sheets are \"Customers\", \"Plans\""),
+            "{error:?}"
+        );
+    }
 
     #[test]
     fn a_cursor_is_a_position_and_the_length_of_the_text() {

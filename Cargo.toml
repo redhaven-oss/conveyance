@@ -5,8 +5,8 @@
 # app. Each is a package of its own, with its own lock file, and is never published either.
 # `scripts/check` runs their tests.
 [workspace]
-members = ["crates/csv", "prototypes", "with-tenantry"]
-default-members = [".", "crates/csv", "prototypes", "with-tenantry"]
+members = ["crates/csv", "crates/xlsx", "prototypes", "with-tenantry"]
+default-members = [".", "crates/csv", "crates/xlsx", "prototypes", "with-tenantry"]
 exclude = ["with-old-tenantry", "examples/showcase"]
 
 [workspace.package]
@@ -36,7 +36,7 @@ rust-version.workspace = true
 description = "Declared, checkpointed syncs into the models of Laravel for Rust."
 license.workspace = true
 repository.workspace = true
-keywords = ["laravel", "etl", "import", "sync", "csv"]
+keywords = ["laravel", "etl", "import", "csv", "xlsx"]
 categories = ["web-programming", "database"]
 # The tools of this repository. A user of the crate needs none of them.
 exclude = [
@@ -60,6 +60,7 @@ exclude = [
 [dependencies]
 laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
 redhaven-conveyance-csv = { version = "0.1.0", path = "crates/csv" }
+redhaven-conveyance-xlsx = { version = "0.1.0", path = "crates/xlsx" }
 # Which tenant the running work is for, from the application's tenancy package, if it has one.
 redhaven-tenant = "1"
 serde = "1"
@@ -84,6 +85,8 @@ laravel-rust = { version = "0.4", default-features = false, features = [
     "database-sqlite",
 ] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
+# `tests/run.rs` writes the workbooks of its XLSX imports.
+rust_xlsxwriter = "0.106"
 # The tests' inputs derive `Deserialize`, as an application's `#[laravel::input]` does.
 serde = { version = "1", features = ["derive"] }
 # `tests/run_model.rs` checks the model of a run in each order of its steps.
