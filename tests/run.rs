@@ -181,6 +181,7 @@ async fn an_outage_at_any_statement_resumes_with_each_record_applied_once() -> l
 async fn a_failed_attempt_keeps_its_error_until_the_run_is_done() -> laravel::Result<()> {
     let feed = ImportCustomers::of(CUSTOMERS);
     let id = start(&feed).await?;
+    let other = start(&feed).await?;
     outage(4, false);
 
     let error = resume(&feed, id)
@@ -188,20 +189,23 @@ async fn a_failed_attempt_keeps_its_error_until_the_run_is_done() -> laravel::Re
         .expect_err("the outage stops the attempt");
 
     assert!(error.is::<Outage>(), "{error}");
-    let (status, message): (String, Option<String>) = db::table("conveyance_runs")
-        .select(["status", "error"])
-        .first()
-        .await?
-        .unwrap();
+    let row = |id| async move {
+        db::table("conveyance_runs")
+            .select(["status", "error"])
+            .filter(col("id").eq(id))
+            .first::<(String, Option<String>)>()
+            .await
+    };
+    let (status, message) = row(id).await?.unwrap();
     assert_eq!(status, "failed");
     assert_eq!(message.as_deref(), Some("the test stopped this statement"));
+    assert_eq!(row(other).await?, Some(("pending".to_owned(), None)));
 
     let report = resume(&feed, id).await?;
 
     assert_eq!(counts(&report), (6, 3, 3));
     assert_eq!(report.attempts, 2);
-    let error: Option<String> = db::table("conveyance_runs").value("error").await?;
-    assert_eq!(error, None);
+    assert_eq!(row(id).await?, Some(("done".to_owned(), None)));
     Ok(())
 }
 
