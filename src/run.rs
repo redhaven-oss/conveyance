@@ -353,10 +353,14 @@ async fn fetch<F: Feed>(
         });
     }
     let moved = Progress {
+        status: progress.status.clone(),
         cursor: Some(read.cursor.clone()),
         exhausted: read.end,
         fetched,
-        ..progress.clone()
+        applied: progress.applied,
+        written: progress.written,
+        rejected: progress.rejected,
+        attempts: progress.attempts,
     };
     let staged = db::transaction(async |_| {
         let claimed = db::table(RUNS)
@@ -424,10 +428,14 @@ async fn apply<F: Feed>(
         }
     }
     let moved = Progress {
+        status: progress.status.clone(),
+        cursor: progress.cursor.clone(),
+        exhausted: progress.exhausted,
+        fetched: progress.fetched,
         applied: last,
         written: progress.written + count(accepted.len()),
         rejected: progress.rejected + count(rejected.len()),
-        ..progress.clone()
+        attempts: progress.attempts,
     };
     let batch = Batch::of(tenant.id(), id, progress.applied + 1);
     let applied = db::transaction(async |_| {
@@ -483,7 +491,13 @@ async fn finish<F: Feed>(
         .await?;
     let done = Progress {
         status: "done".to_owned(),
-        ..progress.clone()
+        cursor: progress.cursor.clone(),
+        exhausted: progress.exhausted,
+        fetched: progress.fetched,
+        applied: progress.applied,
+        written: progress.written,
+        rejected: progress.rejected,
+        attempts: progress.attempts,
     };
 
     Ok((finished > 0).then_some(done))

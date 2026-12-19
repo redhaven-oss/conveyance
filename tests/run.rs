@@ -356,3 +356,114 @@ async fn a_cursor_that_the_source_didn_t_write_stops_the_run() -> laravel::Resul
     );
     Ok(())
 }
+
+/// An input whose fields have the names of the header row, so the feed keeps the default input.
+#[laravel::input]
+struct ContactInput {
+    #[validate(required, max_length(16))]
+    id: String,
+    #[validate(required, email)]
+    email: String,
+}
+
+type Seen = std::sync::Arc<std::sync::Mutex<Vec<(Option<String>, laravel::str::Uuid, u64, usize)>>>;
+
+/// A feed with the default input and the default batch size. Its write keeps what each batch was.
+struct ImportContacts {
+    text: String,
+    seen: Seen,
+}
+
+impl Feed for ImportContacts {
+    const NAME: &'static str = "contacts";
+    type Source = Csv;
+    type Input = ContactInput;
+
+    fn source(&self) -> Csv {
+        Csv::text(self.text.as_str())
+    }
+
+    fn write(
+        &self,
+        rows: Vec<ContactInput>,
+        batch: &Batch,
+    ) -> impl Future<Output = laravel::Result<()>> + Send {
+        let ids: Vec<u64> = rows
+            .iter()
+            .map(|row| row.id.trim_start_matches('P').parse().unwrap())
+            .collect();
+        let first = batch.first();
+        assert_eq!(ids, (first..first + count(&ids)).collect::<Vec<_>>());
+        assert!(rows.iter().all(|row| row.email.ends_with("@example.com")));
+        self.seen.lock().unwrap().push((
+            batch.tenant().map(str::to_owned),
+            batch.run(),
+            first,
+            rows.len(),
+        ));
+        std::future::ready(Ok(()))
+    }
+}
+
+fn count(ids: &[u64]) -> u64 {
+    u64::try_from(ids.len()).unwrap()
+}
+
+#[laravel::test(app = common::create)]
+async fn a_feed_has_the_default_input_and_batches_of_500_numbered_from_1() -> laravel::Result<()> {
+    let rows: Vec<String> = (1..=1001)
+        .map(|row| format!("P{row},p{row}@example.com"))
+        .collect();
+    let text = format!("id,email\n{}\n", rows.join("\n"));
+    let feed = ImportContacts {
+        text,
+        seen: Seen::default(),
+    };
+
+    let report = run(&feed).await?;
+
+    assert_eq!(counts(&report), (1001, 1001, 0));
+    assert_eq!(
+        *feed.seen.lock().unwrap(),
+        [
+            (None, report.run, 1, 500),
+            (None, report.run, 501, 500),
+            (None, report.run, 1001, 1),
+        ]
+    );
+    let in_a_tenant = ImportContacts {
+        text: "id,email\nP1,p1@example.com\n".to_owned(),
+        seen: Seen::default(),
+    };
+    let report = within(tenant("acme"), run(&in_a_tenant)).await?;
+    assert_eq!(
+        *in_a_tenant.seen.lock().unwrap(),
+        [(Some("acme".to_owned()), report.run, 1, 1)]
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_moves_only_its_own_checkpoint() -> laravel::Result<()> {
+    let feed = ImportCustomers::of(CUSTOMERS);
+    let first = start(&feed).await?;
+    let second = start(&feed).await?;
+
+    resume(&feed, first).await?;
+
+    let row = |id| async move {
+        db::table("conveyance_runs")
+            .select(["status", "cursor", "fetched", "applied", "attempts"])
+            .filter(col("id").eq(id))
+            .first::<(String, Option<String>, i64, i64, i64)>()
+            .await
+    };
+    assert_eq!(row(first).await?.unwrap().0, "done");
+    assert_eq!(
+        row(second).await?,
+        Some(("pending".to_owned(), None, 0, 0, 0))
+    );
+    let report = resume(&feed, second).await?;
+    assert_eq!(counts(&report), (6, 3, 3));
+    Ok(())
+}
