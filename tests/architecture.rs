@@ -15,12 +15,18 @@ const LAYERS: [&str; 7] = [
 
 /// The framework's surfaces and the crates of `crates/`, with the only modules that use each one,
 /// and what the others do instead.
-const SURFACES: [(&str, &[&str], &str); 9] = [
+const SURFACES: [(&str, &[&str], &str); 10] = [
     (
         "redhaven_conveyance_csv",
         &["source"],
         "`src/source.rs` is the one way in to `redhaven-conveyance-csv`. Add what you need to its \
          `Csv`, and give the other modules its `Records`.",
+    ),
+    (
+        "redhaven_conveyance_parquet",
+        &["source"],
+        "`src/source.rs` is the one way in to `redhaven-conveyance-parquet`. Add what you need to \
+         its `Parquet`, and give the other modules its `Records`.",
     ),
     (
         "redhaven_conveyance_xlsx",
@@ -44,7 +50,7 @@ const SURFACES: [(&str, &[&str], &str); 9] = [
     (
         "laravel::task",
         &["source"],
-        "Only `src/source.rs` starts a task: the blocking read of a file or a workbook, which reads no tenant. \
+        "Only `src/source.rs` starts a task: the blocking read of a file, which reads no tenant. \
          Any other task starts outside the tenant, so a run does its work in the caller's task. \
          Read the tenant with `Tenant::of` first, and pass the `Tenant` or plain values in.",
     ),

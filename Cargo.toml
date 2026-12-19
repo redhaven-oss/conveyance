@@ -5,8 +5,8 @@
 # app. Each is a package of its own, with its own lock file, and is never published either.
 # `scripts/check` runs their tests.
 [workspace]
-members = ["crates/csv", "crates/xlsx", "prototypes", "with-tenantry"]
-default-members = [".", "crates/csv", "crates/xlsx", "prototypes", "with-tenantry"]
+members = ["crates/csv", "crates/parquet", "crates/xlsx", "prototypes", "with-tenantry"]
+default-members = [".", "crates/csv", "crates/parquet", "crates/xlsx", "prototypes", "with-tenantry"]
 exclude = ["with-old-tenantry", "examples/showcase"]
 
 [workspace.package]
@@ -36,7 +36,7 @@ rust-version.workspace = true
 description = "Declared, checkpointed syncs into the models of Laravel for Rust."
 license.workspace = true
 repository.workspace = true
-keywords = ["laravel", "etl", "import", "csv", "xlsx"]
+keywords = ["laravel", "etl", "csv", "xlsx", "parquet"]
 categories = ["web-programming", "database"]
 # The tools of this repository. A user of the crate needs none of them.
 exclude = [
@@ -60,6 +60,7 @@ exclude = [
 [dependencies]
 laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
 redhaven-conveyance-csv = { version = "0.1.0", path = "crates/csv" }
+redhaven-conveyance-parquet = { version = "0.1.0", path = "crates/parquet" }
 redhaven-conveyance-xlsx = { version = "0.1.0", path = "crates/xlsx" }
 # Which tenant the running work is for, from the application's tenancy package, if it has one.
 redhaven-tenant = "1"
@@ -79,11 +80,14 @@ database-sqlite = ["laravel-rust/database-sqlite"]
 features = ["database-sqlite"]
 
 [dev-dependencies]
+# `tests/run.rs` writes the files of its Parquet imports with Arrow's writer.
+arrow-array = "60"
 laravel-rust = { version = "0.4", default-features = false, features = [
     "database-mysql",
     "database-postgres",
     "database-sqlite",
 ] }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 # `tests/run.rs` writes the workbooks of its XLSX imports.
 rust_xlsxwriter = "0.106"
