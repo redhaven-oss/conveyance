@@ -8,7 +8,7 @@ Conveyance moves records from a source into the models of a Laravel for Rust app
 
 Conveyance 0.1 does:
 
-- Read a CSV, from a file or from a text.
+- Read a CSV, a sheet of an XLSX workbook, or a Parquet file, from a file or from memory.
 - Validate each record with a `#[laravel::input]` struct, the same rules that a request's input has.
 - Hand each batch of valid inputs to the feed's `write`, which writes the application's models.
 - Put each rejected record in the quarantine, with its errors.
@@ -18,7 +18,7 @@ Conveyance 0.1 does:
 
 Conveyance 0.1 doesn't:
 
-- Read XLSX, Parquet, S3, SFTP, a REST API, or another database. `Source` is the trait for each, and `ROADMAP.md` lists them.
+- Read S3, SFTP, a REST API, or another database. `Source` is the trait for each, and `ROADMAP.md` lists them.
 - Queue a run. The application's job calls `resume`, as the showcase's `ResumeImport` does. The framework has no job that a package can give with a generic feed, and a job needs the feed's fields, which only the application knows.
 - Schedule a run. The application's scheduler starts one.
 - Transform across records, such as a join or a sum. A feed's `write` gets a batch, and can do what it likes with it.
@@ -45,6 +45,7 @@ Conveyance 0.1 doesn't:
 | `struct Records` | A page: the records, the next cursor, and whether the source ended. |
 | `struct Csv` | The CSV source: `Csv::file(path)` and `Csv::text(text)`. Its cursor is `next/length`, so a file that changed length fails with `SourceChanged`. |
 | `struct Xlsx` | The XLSX source: `Xlsx::file(path)` and `Xlsx::bytes(bytes)`, with `.sheet(name)`. Its cursor is `row/length`, so a file that changed length fails with `SourceChanged`. |
+| `struct Parquet` | The Parquet source: `Parquet::file(path)` and `Parquet::bytes(bytes)`. Its cursor is `group/row/length`, so a read decodes only the row groups of its records, and a file that changed length fails with `SourceChanged`. |
 | `struct Record` | The fields of one record. `text` and `number` give the JSON of a field, and `to_json` all of them. |
 | `trait Input` | A `#[laravel::input]` struct: `Validate + DeserializeOwned`. Each one implements it. |
 | `struct Batch` | What `write` knows of its batch: the tenant, the run, and the number of its first record. |
@@ -53,7 +54,7 @@ Conveyance 0.1 doesn't:
 | `create_tables!` | Writes the migration of the three tables. |
 | `enum Error` | Each reason why Conveyance stopped work. Each message names its fix. |
 
-The code lives in seven modules, in this order of use: `record`, `error`, `source`, `input`, `feed`, `tenant`, `run`. `tests/architecture.rs` holds the order. The CSV parser is `crates/csv`, and the XLSX reader is `crates/xlsx`. Neither needs anything of the framework, and `src/source.rs` is the way in to both.
+The code lives in seven modules, in this order of use: `record`, `error`, `source`, `input`, `feed`, `tenant`, `run`. `tests/architecture.rs` holds the order. The CSV parser is `crates/csv`, the XLSX reader is `crates/xlsx`, and the Parquet reader is `crates/parquet`. None needs anything of the framework, and `src/source.rs` is the way in to each.
 
 ## A run
 
@@ -68,7 +69,7 @@ Each transaction moves the checkpoint with a compare-and-set as its first statem
 
 The compare-and-set is first so that MariaDB's `innodb_snapshot_isolation` never fails the transaction: no read in the transaction comes before its write to the run. CI runs the tests with it on and off.
 
-A source that changes before the checkpoint is the one case that the checkpoint can't see. `Csv` and `Xlsx` store the length of the file in their cursor, and a resume fails with `SourceChanged` when the length differs. A change that keeps the length passes. A source of another kind needs a mark of its own, such as an `ETag`.
+A source that changes before the checkpoint is the one case that the checkpoint can't see. `Csv`, `Xlsx`, and `Parquet` store the length of the file in their cursor, and a resume fails with `SourceChanged` when the length differs. A change that keeps the length passes. A source of another kind needs a mark of its own, such as an `ETag`.
 
 `tests/run_model.rs` is a Stateright model of a run, with one to three workers, crashes, and errors at each step. It checks that no record is staged twice, that each is applied once, and that a done run applied each record of its source. Its `AWAITS` lists the `.await`s of each function of `src/run.rs` that it models, and `tests/architecture.rs` fails when the code differs. `tests/oracle/` runs random imports with crashes on a real database and checks the same rules, across five scopes.
 

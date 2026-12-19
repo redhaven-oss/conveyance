@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use laravel::db::{self, col, values};
 use laravel::http::StatusCode;
-use redhaven_conveyance::{Batch, Csv, Error, Feed, Report, Xlsx, resume, run, start};
+use redhaven_conveyance::{Batch, Csv, Error, Feed, Parquet, Report, Xlsx, resume, run, start};
 
 fn expected_customers(tenant: &str) -> Vec<(String, String, String, i64)> {
     vec![
@@ -543,6 +543,210 @@ async fn a_missing_workbook_stops_the_run_and_names_the_file() -> laravel::Resul
     assert!(
         matches!(conveyance(&error), Error::Unreadable { record: 0, message } if message.contains("missing.xlsx")),
         "{error}"
+    );
+    Ok(())
+}
+
+/// The customers of a Parquet file.
+struct ImportParquet {
+    source: Parquet,
+    batch: usize,
+}
+
+impl Feed for ImportParquet {
+    const NAME: &'static str = "customers";
+    type Source = Parquet;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Parquet {
+        self.source.clone()
+    }
+
+    fn input(&self, record: &redhaven_conveyance::Record) -> serde_json::Value {
+        ImportCustomers::of(CUSTOMERS).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await
+    }
+
+    fn batch_size(&self) -> usize {
+        self.batch
+    }
+}
+
+/// A Parquet file of the customers of a CSV text, a column of text for each column of the CSV,
+/// in row groups of two rows.
+fn parquet(text: &str) -> Vec<u8> {
+    let mut lines = text.lines().map(|line| line.split(',').collect::<Vec<_>>());
+    let headers = lines.next().unwrap();
+    let rows: Vec<_> = lines.collect();
+    let columns = headers.iter().enumerate().map(|(column, name)| {
+        let values: Vec<&str> = rows.iter().map(|row| row[column]).collect();
+        let values: arrow_array::ArrayRef =
+            std::sync::Arc::new(arrow_array::StringArray::from(values));
+        (*name, values)
+    });
+    let batch = arrow_array::RecordBatch::try_from_iter(columns).unwrap();
+    let properties = parquet::file::properties::WriterProperties::builder()
+        .set_max_row_group_row_count(Some(2))
+        .build();
+    let mut bytes = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut bytes, batch.schema(), Some(properties)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    bytes
+}
+
+fn parquet_file(name: &str, text: &str) -> String {
+    let directory = format!("{}/run", env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = format!("{directory}/{name}.parquet");
+    std::fs::write(&path, parquet(text)).unwrap();
+    path
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_of_a_parquet_file_gives_the_rows_and_quarantine_of_the_csv() -> laravel::Result<()> {
+    let path = parquet_file("customers", CUSTOMERS);
+    let bytes = parquet(CUSTOMERS);
+    let tenants = [
+        "file-1", "file-2", "file-3", "file-7", "memory-1", "memory-2", "memory-3", "memory-7",
+    ];
+    for tenant_id in tenants {
+        let (place, batch) = tenant_id.split_once('-').unwrap();
+        let source = match place {
+            "file" => Parquet::file(&path),
+            _ => Parquet::bytes(bytes.clone()),
+        };
+        let feed = ImportParquet {
+            source,
+            batch: batch.parse().unwrap(),
+        };
+
+        let report = within(tenant(tenant_id), run(&feed)).await?;
+
+        assert_eq!(counts(&report), (6, 3, 3), "{tenant_id}");
+    }
+    let rows = customers().await?;
+    let rejected = quarantine().await?;
+    for tenant_id in tenants {
+        let of_the_tenant: Vec<_> = rows
+            .iter()
+            .filter(|row| row.0 == tenant_id)
+            .cloned()
+            .collect();
+        assert_eq!(of_the_tenant, expected_customers(tenant_id), "{tenant_id}");
+        let of_the_tenant: Vec<_> = rejected
+            .iter()
+            .filter(|row| row.0 == tenant_id)
+            .cloned()
+            .collect();
+        assert_eq!(of_the_tenant, expected_quarantine(tenant_id), "{tenant_id}");
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_of_a_parquet_file_resumes_after_each_row_group() -> laravel::Result<()> {
+    let bytes = parquet(CUSTOMERS);
+    let length = bytes.len();
+    let mut checkpoints = std::collections::BTreeSet::new();
+    for at in 0..40 {
+        let tenant_id = format!("at-{at}");
+        let feed = ImportParquet {
+            source: Parquet::bytes(bytes.clone()),
+            batch: 2,
+        };
+        let id = within(tenant(&tenant_id), start(&feed)).await?;
+        let outages = outage(at, false);
+        let stopped = within(tenant(&tenant_id), resume(&feed, id)).await;
+        outages.end();
+        if let Err(error) = stopped {
+            assert!(error.is::<Outage>(), "{error}");
+            let (cursor,): (Option<String>,) = db::table("conveyance_runs")
+                .select(["cursor"])
+                .filter(col("id").eq(id))
+                .first()
+                .await?
+                .unwrap();
+            checkpoints.insert(cursor);
+        }
+
+        let report = within(tenant(&tenant_id), resume(&feed, id)).await?;
+
+        assert_eq!(counts(&report), (6, 3, 3), "{tenant_id}");
+        let rows = customers().await?;
+        let of_the_tenant: Vec<_> = rows
+            .iter()
+            .filter(|row| row.0 == tenant_id)
+            .cloned()
+            .collect();
+        assert_eq!(of_the_tenant, expected_customers(&tenant_id), "{tenant_id}");
+    }
+
+    let expected: std::collections::BTreeSet<_> = [None]
+        .into_iter()
+        .chain((1..=3).map(|group| Some(format!("{group}/0/{length}"))))
+        .collect();
+    assert_eq!(checkpoints, expected);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_of_a_parquet_file_stops_when_the_file_changed() -> laravel::Result<()> {
+    let path = parquet_file("changing", CUSTOMERS);
+    let feed = ImportParquet {
+        source: Parquet::file(&path),
+        batch: 2,
+    };
+    let id = start(&feed).await?;
+    outage(5, false);
+    let stopped = resume(&feed, id)
+        .await
+        .expect_err("the outage stops the run after its first batch");
+    assert!(stopped.is::<Outage>(), "{stopped}");
+    parquet_file(
+        "changing",
+        &format!("{CUSTOMERS}C-9,linus@example.com,Linus,2\n"),
+    );
+
+    let error = resume(&feed, id).await.expect_err("the file changed");
+
+    assert!(
+        matches!(conveyance(&error), Error::SourceChanged { .. }),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_file_that_is_no_parquet_file_stops_the_run() -> laravel::Result<()> {
+    let missing = ImportParquet {
+        source: Parquet::file(format!(
+            "{}/run/missing.parquet",
+            env!("CARGO_TARGET_TMPDIR")
+        )),
+        batch: 2,
+    };
+    let csv = ImportParquet {
+        source: Parquet::bytes(CUSTOMERS.as_bytes()),
+        batch: 2,
+    };
+
+    let missing = run(&missing).await.expect_err("there is no file");
+    let csv = within(tenant("csv"), run(&csv))
+        .await
+        .expect_err("a CSV is no Parquet file");
+
+    assert!(
+        matches!(conveyance(&missing), Error::Unreadable { record: 0, message } if message.contains("missing.parquet")),
+        "{missing}"
+    );
+    assert!(
+        matches!(conveyance(&csv), Error::Unreadable { record: 0, .. }),
+        "{csv}"
     );
     Ok(())
 }
