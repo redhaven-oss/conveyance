@@ -831,7 +831,7 @@ impl Paths {
             if self.depth > 0 {
                 return;
             }
-            path[0] = "crate".to_owned();
+            "crate".clone_into(&mut path[0]);
         }
         self.found.push((path, line));
     }
