@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use laravel::db::{self, col, values};
 use laravel::http::StatusCode;
-use redhaven_conveyance::{Batch, Csv, Error, Feed, Report, resume, run, start};
+use redhaven_conveyance::{Batch, Csv, Error, Feed, Report, Xlsx, resume, run, start};
 
 fn expected_customers(tenant: &str) -> Vec<(String, String, String, i64)> {
     vec![
@@ -367,6 +367,181 @@ async fn a_cursor_that_the_source_didn_t_write_stops_the_run() -> laravel::Resul
 
     assert!(
         matches!(conveyance(&error), Error::InvalidCursor { cursor } if cursor == "page-2"),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// The customers of a sheet of an XLSX workbook.
+struct ImportWorkbook {
+    source: Xlsx,
+    batch: usize,
+}
+
+impl Feed for ImportWorkbook {
+    const NAME: &'static str = "customers";
+    type Source = Xlsx;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Xlsx {
+        self.source.clone()
+    }
+
+    fn input(&self, record: &redhaven_conveyance::Record) -> serde_json::Value {
+        ImportCustomers::of(CUSTOMERS).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await
+    }
+
+    fn batch_size(&self) -> usize {
+        self.batch
+    }
+}
+
+/// A workbook with a sheet of notes, then a sheet of the customers of a CSV text. A value that is
+/// a number is a number of the sheet.
+fn workbook(text: &str) -> Vec<u8> {
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    let notes = workbook.add_worksheet().set_name("Notes").unwrap();
+    notes.write(0, 0, "Exported from the CRM").unwrap();
+    let sheet = workbook.add_worksheet().set_name("Customers").unwrap();
+    for (row, line) in (0..).zip(text.lines()) {
+        for (column, value) in (0..).zip(line.split(',')) {
+            match value.parse::<i64>() {
+                Ok(number) => sheet.write(row, column, number).unwrap(),
+                Err(_) => sheet.write(row, column, value).unwrap(),
+            };
+        }
+    }
+    workbook.save_to_buffer().unwrap()
+}
+
+fn workbook_file(name: &str, text: &str) -> String {
+    let directory = format!("{}/run", env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = format!("{directory}/{name}.xlsx");
+    std::fs::write(&path, workbook(text)).unwrap();
+    path
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_of_a_workbook_gives_the_rows_and_quarantine_of_the_csv() -> laravel::Result<()> {
+    let path = workbook_file("customers", CUSTOMERS);
+    let bytes = workbook(CUSTOMERS);
+    for batch in [1, 2, 7] {
+        let file = ImportWorkbook {
+            source: Xlsx::file(&path).sheet("Customers"),
+            batch,
+        };
+        let memory = ImportWorkbook {
+            source: Xlsx::bytes(bytes.clone()).sheet("Customers"),
+            batch,
+        };
+
+        let from_file = within(tenant(&format!("file-{batch}")), run(&file)).await?;
+        let from_memory = within(tenant(&format!("memory-{batch}")), run(&memory)).await?;
+
+        assert_eq!(counts(&from_file), (6, 3, 3), "a batch of {batch}");
+        assert_eq!(counts(&from_memory), (6, 3, 3), "a batch of {batch}");
+    }
+    let rows = customers().await?;
+    let rejected = quarantine().await?;
+    for tenant_id in [
+        "file-1", "file-2", "file-7", "memory-1", "memory-2", "memory-7",
+    ] {
+        let of_the_tenant: Vec<_> = rows
+            .iter()
+            .filter(|row| row.0 == tenant_id)
+            .cloned()
+            .collect();
+        assert_eq!(of_the_tenant, expected_customers(tenant_id), "{tenant_id}");
+        let of_the_tenant: Vec<_> = rejected
+            .iter()
+            .filter(|row| row.0 == tenant_id)
+            .cloned()
+            .collect();
+        assert_eq!(of_the_tenant, expected_quarantine(tenant_id), "{tenant_id}");
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_of_a_workbook_stops_when_the_file_changed() -> laravel::Result<()> {
+    let path = workbook_file("changing", CUSTOMERS);
+    let feed = ImportWorkbook {
+        source: Xlsx::file(&path).sheet("Customers"),
+        batch: 2,
+    };
+    let id = start(&feed).await?;
+    outage(5, false);
+    let stopped = resume(&feed, id)
+        .await
+        .expect_err("the outage stops the run after its first batch");
+    assert!(stopped.is::<Outage>(), "{stopped}");
+    workbook_file(
+        "changing",
+        &format!("{CUSTOMERS}C-9,linus@example.com,Linus,2\n"),
+    );
+
+    let error = resume(&feed, id).await.expect_err("the file changed");
+
+    assert!(
+        matches!(conveyance(&error), Error::SourceChanged { .. }),
+        "{error}"
+    );
+    assert_eq!(
+        customers().await?,
+        [
+            customer("", "C-1", "ada@example.com", 12),
+            customer("", "C-2", "grace@example.com", 3)
+        ],
+        "the first batch is written, and no record after it"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_workbook_without_the_sheet_stops_the_run_and_names_its_sheets() -> laravel::Result<()> {
+    let feed = ImportWorkbook {
+        source: Xlsx::bytes(workbook(CUSTOMERS)).sheet("Orders"),
+        batch: 2,
+    };
+
+    let error = run(&feed).await.expect_err("there is no sheet Orders");
+
+    assert!(
+        matches!(conveyance(&error), Error::Unreadable { record: 0, message } if message.contains("\"Orders\"") && message.contains("\"Notes\", \"Customers\"")),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_workbook_reads_its_first_sheet_without_a_name() -> laravel::Result<()> {
+    let feed = ImportWorkbook {
+        source: Xlsx::bytes(workbook(CUSTOMERS)),
+        batch: 2,
+    };
+
+    let report = run(&feed).await?;
+
+    assert_eq!(counts(&report), (0, 0, 0));
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_missing_workbook_stops_the_run_and_names_the_file() -> laravel::Result<()> {
+    let feed = ImportWorkbook {
+        source: Xlsx::file(format!("{}/run/missing.xlsx", env!("CARGO_TARGET_TMPDIR"))),
+        batch: 2,
+    };
+
+    let error = run(&feed).await.expect_err("there is no file");
+
+    assert!(
+        matches!(conveyance(&error), Error::Unreadable { record: 0, message } if message.contains("missing.xlsx")),
         "{error}"
     );
     Ok(())

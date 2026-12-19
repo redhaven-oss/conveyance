@@ -147,12 +147,16 @@ A failed attempt keeps its error in the run's `error` column, and the status `fa
 
 ## Sources
 
-`Csv` is the one source of 0.1:
+Conveyance reads CSV and XLSX:
 
 - `Csv::file(path)` opens the file at each read, and seeks to the checkpoint.
 - `Csv::text(text)` reads a text in memory.
+- `Xlsx::file(path)` reads the first sheet of a workbook, and `Xlsx::file(path).sheet("Customers")` the sheet of that name. It opens the file at each read.
+- `Xlsx::bytes(bytes)` reads a workbook in memory.
 
-Each record names its values by the header row. A record with more values than the header names the rest by their place, from `headers + 1`. The cursor holds the byte position and the length of the text. A file whose length changed fails with `Error::SourceChanged`, which says to start a new run.
+Each record names its values by the header row. A record with more values than the header names the rest by their place, from `headers + 1`. A `Csv` cursor holds the byte position and the length of the text. An `Xlsx` cursor holds the row and the length of the file. A file whose length changed fails with `Error::SourceChanged`, which says to start a new run.
+
+The header row of a sheet is its first row with a value. A row without a value is no record. Each value of a sheet is the text of its cell: a number as its shortest decimal, such as `12` or `12.5`, `true` or `false`, a date as ISO 8601, such as `2024-02-29` or `2024-02-29T13:05:09`, a duration as its whole seconds, such as `PT93630S`, and an error as its code, such as `#DIV/0!`. A formula is the value that the file stores for it. A sheet that the workbook lacks fails with `Error::Unreadable`, which names the workbook's sheets.
 
 `Source` is the trait for another source: `read(cursor, limit)` returns a page of records, the next cursor, and whether the source ended. The cursor is the whole state, and the run stores it.
 
@@ -206,6 +210,8 @@ A test without the tenancy package passes work that fails in production, such as
 ## Limits
 
 - A source that changes before the checkpoint passes, if the change keeps what the cursor checks. `Csv` checks only the length of the text. So a file that changed in place with the same length gives the run records that its first reads didn't see. Keep a source unchanged until its run is done.
+- An `Xlsx` read parses the sheet from its first row up to its page, so a sheet of many rows reads in time that grows with its rows times its batches. Give a large sheet a large `batch_size`, or export it to CSV.
+- An `Xlsx` value is the value that the file stores. Conveyance calculates no formula, so a formula's value is what the program that saved the file calculated, or nothing. A duration loses its fraction of a second.
 - A `Csv` record is text. `Record::number` reads an integer or a decimal, and nothing else, such as `1,200` or `$12`. Map such a value in `input` yourself.
 - A batch can hold two records of one key. One upsert of both fails on PostgreSQL with "ON CONFLICT DO UPDATE command cannot affect row a second time". `write` keeps the last record of each key, as the example does. Across batches, the later batch wins.
 - Two runs that write the same rows at the same time can deadlock on MySQL and MariaDB. The database stops one, and its attempt fails. The next resume goes on from its checkpoint. A queued job retries by itself.

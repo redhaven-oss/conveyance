@@ -12,7 +12,7 @@ Three rules hold for each gap:
 
 | Gap | What it is | Conveyance's part |
 | --- | --- | --- |
-| G-1 | XLSX files. | Open. |
+| G-1 | XLSX files. | Done. |
 | G-2 | Parquet files. | Open. |
 | G-3 | Files on S3. | Open. |
 | G-4 | Files on SFTP. | Open. |
@@ -29,7 +29,8 @@ Three rules hold for each gap:
 - **Before.** A feed reads CSV alone. An application exports an XLSX file to CSV first.
 - **What it has now.** `Csv::file` and `Csv::text`. `Source` is the trait that a new source implements.
 - **Stays.** Formulas. The source reads each cell's cached value, as the file stores it.
-- **Done when.** `Xlsx::file(path).sheet("Customers")` reads a sheet's rows by the header row, in a crate `crates/xlsx`. Its cursor is the row and the file's length, and a changed file fails with `SourceChanged`. `tests/run.rs` runs the customers' import from an XLSX file, with the same rows and quarantine as the CSV.
+- **Done.** `Xlsx::file`, `Xlsx::bytes`, and `Xlsx::sheet`, in `src/source.rs`, with the reader in `crates/xlsx`. `tests/run.rs` runs the customers' import from a workbook, from a file and from memory, with the rows and quarantine of the CSV, and stops it when the file changed.
+- **Was done when.** `Xlsx::file(path).sheet("Customers")` reads a sheet's rows by the header row, in a crate `crates/xlsx`. Its cursor is the row and the file's length, and a changed file fails with `SourceChanged`. `tests/run.rs` runs the customers' import from an XLSX file, with the same rows and quarantine as the CSV.
 
 ### G-2: Parquet files
 
@@ -98,7 +99,7 @@ Partly closed: the macro.
 
 ### G-11: A change mark beyond the length
 
-- **Before.** `Csv` checks the length of its text. A file that changed in place with the same length passes.
+- **Before.** `Csv` and `Xlsx` check the length of their file. A file that changed in place with the same length passes.
 - **What it has now.** `SourceChanged` and the length in the cursor.
 - **Stays.** A source that changes while a run reads it fails. The run doesn't restart by itself.
 - **Done when.** `Csv` stores a hash of the bytes before the checkpoint in its cursor, or the file's modification time, and a test changes one byte of a file in the middle of a run.
