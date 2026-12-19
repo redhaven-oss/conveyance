@@ -68,6 +68,8 @@ serde = "1"
 # A staged record, a rejected row's errors, and the text that a feed's input decodes from.
 serde_json = "1"
 thiserror = "2"
+# The local copy of a file on a disk of `laravel::storage`, for the run that reads it.
+tempfile = "3"
 
 # An application's own `laravel-rust` selects the database driver. The framework doesn't compile
 # without one, so a build of this crate alone selects one here.

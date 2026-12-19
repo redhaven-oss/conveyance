@@ -751,6 +751,201 @@ async fn a_file_that_is_no_parquet_file_stops_the_run() -> laravel::Result<()> {
     Ok(())
 }
 
+/// The customers of any source, in batches of two. Its write runs `then` after the first batch.
+struct ImportFrom<S> {
+    source: S,
+    then: Option<(&'static str, Vec<u8>)>,
+    batches: std::sync::atomic::AtomicUsize,
+}
+
+impl<S> ImportFrom<S> {
+    fn of(source: S) -> Self {
+        Self {
+            source,
+            then: None,
+            batches: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl<S: redhaven_conveyance::Source + Clone + 'static> Feed for ImportFrom<S> {
+    const NAME: &'static str = "customers";
+    type Source = S;
+    type Input = CustomerInput;
+
+    fn source(&self) -> S {
+        self.source.clone()
+    }
+
+    fn input(&self, record: &redhaven_conveyance::Record) -> serde_json::Value {
+        ImportCustomers::of(CUSTOMERS).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await?;
+        let batches = self
+            .batches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let (0, Some((path, contents))) = (batches, &self.then) {
+            laravel::storage::disk("local")?
+                .put(path, contents.clone())
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn batch_size(&self) -> usize {
+        2
+    }
+}
+
+async fn rows_of(
+    tenant_id: &str,
+) -> laravel::Result<(
+    Vec<(String, String, String, i64)>,
+    Vec<(String, i64, Vec<String>)>,
+)> {
+    let rows = customers()
+        .await?
+        .into_iter()
+        .filter(|row| row.0 == tenant_id)
+        .collect();
+    let rejected = quarantine()
+        .await?
+        .into_iter()
+        .filter(|row| row.0 == tenant_id)
+        .collect();
+    Ok((rows, rejected))
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_reads_each_kind_of_file_from_a_disk() -> laravel::Result<()> {
+    let disk = laravel::storage::fake("local")?;
+    disk.put("imports/customers.csv", CUSTOMERS).await?;
+    disk.put("imports/customers.xlsx", workbook(CUSTOMERS))
+        .await?;
+    disk.put("imports/customers.parquet", parquet(CUSTOMERS))
+        .await?;
+
+    let csv = within(
+        tenant("csv"),
+        run(&ImportFrom::of(Csv::disk("local", "imports/customers.csv"))),
+    )
+    .await?;
+    let xlsx = within(
+        tenant("xlsx"),
+        run(&ImportFrom::of(
+            Xlsx::disk("local", "imports/customers.xlsx").sheet("Customers"),
+        )),
+    )
+    .await?;
+    let parquet = within(
+        tenant("parquet"),
+        run(&ImportFrom::of(Parquet::disk(
+            "local",
+            "imports/customers.parquet",
+        ))),
+    )
+    .await?;
+
+    for (tenant_id, report) in [("csv", csv), ("xlsx", xlsx), ("parquet", parquet)] {
+        assert_eq!(counts(&report), (6, 3, 3), "{tenant_id}");
+        assert_eq!(
+            rows_of(tenant_id).await?,
+            (
+                expected_customers(tenant_id),
+                expected_quarantine(tenant_id)
+            ),
+            "{tenant_id}"
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_resume_reads_its_copy_of_a_file_on_a_disk() -> laravel::Result<()> {
+    let disk = laravel::storage::fake("local")?;
+    disk.put("imports/customers.csv", CUSTOMERS).await?;
+    let feed = ImportFrom {
+        then: Some((
+            "imports/customers.csv",
+            b"Customer ID,Email,Name,Seats\n".to_vec(),
+        )),
+        ..ImportFrom::of(Csv::disk("local", "imports/customers.csv"))
+    };
+
+    let report = run(&feed).await?;
+
+    assert_eq!(counts(&report), (6, 3, 3));
+    assert_eq!(
+        rows_of("").await?,
+        (expected_customers(""), expected_quarantine(""))
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_resume_after_a_file_on_a_disk_changed_stops_the_run() -> laravel::Result<()> {
+    let disk = laravel::storage::fake("local")?;
+    disk.put("imports/customers.csv", CUSTOMERS).await?;
+    let feed = ImportFrom::of(Csv::disk("local", "imports/customers.csv"));
+    let id = start(&feed).await?;
+    outage(5, false);
+    let stopped = resume(&feed, id)
+        .await
+        .expect_err("the outage stops the run after its first batch");
+    assert!(stopped.is::<Outage>(), "{stopped}");
+    let (cursor,): (Option<String>,) = db::table("conveyance_runs")
+        .select(["cursor"])
+        .filter(col("id").eq(id))
+        .first()
+        .await?
+        .unwrap();
+    let modified = disk
+        .metadata("imports/customers.csv")
+        .await?
+        .last_modified
+        .unwrap();
+    let nanos = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let marked = format!("/{}@{nanos}", CUSTOMERS.len());
+    assert!(
+        cursor
+            .as_deref()
+            .is_some_and(|cursor| cursor.ends_with(&marked)),
+        "{cursor:?}"
+    );
+    disk.put("imports/customers.csv", CUSTOMERS.replace("Ada", "Eva"))
+        .await?;
+
+    let error = resume(&feed, id)
+        .await
+        .expect_err("the file changed in place");
+
+    assert!(
+        matches!(conveyance(&error), Error::SourceChanged { change } if change.contains("time of last change")),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_missing_file_on_a_disk_stops_the_run_and_names_the_disk_and_the_file()
+-> laravel::Result<()> {
+    laravel::storage::fake("local")?;
+    let feed = ImportFrom::of(Parquet::disk("local", "imports/missing.parquet"));
+
+    let error = run(&feed).await.expect_err("the disk has no such file");
+
+    assert!(
+        matches!(conveyance(&error), Error::Unreadable { record: 0, message } if message == r#"the disk "local" has no file "imports/missing.parquet""#),
+        "{error}"
+    );
+    Ok(())
+}
+
 /// An input whose fields have the names of the header row, so the feed keeps the default input.
 #[laravel::input]
 struct ContactInput {
