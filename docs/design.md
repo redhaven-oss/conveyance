@@ -1,0 +1,138 @@
+# Design
+
+This file records the design of Conveyance 0.1: what it does, its types, how it reads the tenant, and why a feed is a struct with a trait, not a builder. `ROADMAP.md` lists what it doesn't do yet.
+
+## Scope
+
+Conveyance moves records from a source into the models of a Laravel for Rust application. One sync is a feed. One pass of a feed over its source is a run.
+
+Conveyance 0.1 does:
+
+- Read a CSV, from a file or from a text.
+- Validate each record with a `#[laravel::input]` struct, the same rules that a request's input has.
+- Hand each batch of valid inputs to the feed's `write`, which writes the application's models.
+- Put each rejected record in the quarantine, with its errors.
+- Keep each run in the database: its status, its counts, its checkpoint, and its last error.
+- Resume a run after any stop, from its last committed batch. Each record is applied once.
+- Keep each tenant's runs apart, through `redhaven-tenant`.
+
+Conveyance 0.1 doesn't:
+
+- Read XLSX, Parquet, S3, SFTP, a REST API, or another database. `Source` is the trait for each, and `ROADMAP.md` lists them.
+- Queue a run. The application's job calls `resume`, as the showcase's `ResumeImport` does. The framework has no job that a package can give with a generic feed, and a job needs the feed's fields, which only the application knows.
+- Schedule a run. The application's scheduler starts one.
+- Transform across records, such as a join or a sum. A feed's `write` gets a batch, and can do what it likes with it.
+- Delete the rows that a source no longer has. A sync that mirrors a source needs that, and `ROADMAP.md` lists it.
+
+## The words
+
+- A **feed** is a declared sync: a struct that implements `Feed`.
+- A **source** gives a feed's records, a page at a time, with a cursor.
+- A **record** is one row of a source: its fields by name, as text.
+- An **input** is the `#[laravel::input]` struct that a record fills. Its rules validate the record.
+- A **run** is one pass of a feed over its source, with an ID.
+- **Staging** holds the records that a run read and hasn't applied yet.
+- The **quarantine** holds the records that their input rejected, with the errors.
+- A **checkpoint** is the run's place: the source's cursor, and how many records it read and applied.
+- The **audit trail** is the run's row in `conveyance_runs`, its staged records, and its quarantine.
+
+## The types
+
+| Item | What it is |
+| --- | --- |
+| `trait Feed` | `NAME`, `CENTRAL`, `type Source`, `type Input`, `source()`, `input(&Record) -> Value`, `write(Vec<Input>, &Batch)`, `batch_size()`. |
+| `trait Source` | `read(cursor, limit) -> Records`. A source is stateless: the cursor is the whole state, and the run stores it. |
+| `struct Records` | A page: the records, the next cursor, and whether the source ended. |
+| `struct Csv` | The CSV source: `Csv::file(path)` and `Csv::text(text)`. Its cursor is `next/length`, so a file that changed length fails with `SourceChanged`. |
+| `struct Record` | The fields of one record. `text` and `number` give the JSON of a field, and `to_json` all of them. |
+| `trait Input` | A `#[laravel::input]` struct: `Validate + DeserializeOwned`. Each one implements it. |
+| `struct Batch` | What `write` knows of its batch: the tenant, the run, and the number of its first record. |
+| `struct Report` | What a run did: `read`, `written`, `rejected`, `attempts`. |
+| `start`, `resume`, `run` | `start` makes a run in the work's tenant and returns its ID. `resume` runs it to its end. `run` is both. |
+| `create_tables!` | Writes the migration of the three tables. |
+| `enum Error` | Each reason why Conveyance stopped work. Each message names its fix. |
+
+The code lives in seven modules, in this order of use: `record`, `error`, `source`, `input`, `feed`, `tenant`, `run`. `tests/architecture.rs` holds the order. The CSV parser is `crates/csv`, which needs nothing of the framework, and `src/source.rs` is the way in to it.
+
+## A run
+
+A run has two phases for each batch, and each phase is one transaction:
+
+1. **Fetch.** Read a page from the source at the checkpoint's cursor. Insert its records into staging, and move the checkpoint past them, with the new cursor.
+2. **Apply.** Read the staged records past the applied count. Validate each with the input. Call the feed's `write` with the valid ones, insert the others into the quarantine, and move the applied count past them.
+
+After the last page, the run is done.
+
+Each transaction moves the checkpoint with a compare-and-set as its first statement: an update of the run's row whose filter names the counts that the worker read. When the update moves no row, another worker moved the checkpoint first. The worker rolls back, reads the checkpoint again, and goes on from there. So two workers of one run never stage or apply a batch twice, and each sees the other's work.
+
+The compare-and-set is first so that MariaDB's `innodb_snapshot_isolation` never fails the transaction: no read in the transaction comes before its write to the run. CI runs the tests with it on and off.
+
+A source that changes before the checkpoint is the one case that the checkpoint can't see. `Csv` stores the length of the file in its cursor, and a resume fails with `SourceChanged` when the length differs. A change that keeps the length passes. A source of another kind needs a mark of its own, such as an `ETag`.
+
+`tests/run_model.rs` is a Stateright model of a run, with one to three workers, crashes, and errors at each step. It checks that no record is staged twice, that each is applied once, and that a done run applied each record of its source. Its `AWAITS` lists the `.await`s of each function of `src/run.rs` that it models, and `tests/architecture.rs` fails when the code differs. `tests/oracle/` runs random imports with crashes on a real database and checks the same rules, across five scopes.
+
+## The tenant
+
+Conveyance holds tenant data. It never depends on a tenancy package. It depends on `redhaven-tenant = "1"`, the agreement between a tenancy package and the packages that hold tenant data. Only `with-tenantry/` and `with-old-tenantry/` name Tenantry, and `tests/architecture.rs` checks that the manifest of `redhaven-conveyance` doesn't.
+
+Conveyance uses three items of `redhaven-tenant`:
+
+1. `current()` before any SQL. `start` and `resume` read it first, in `src/tenant.rs`, and find the run's tenant from it and from the feed's `CENTRAL`. The crate docs give the whole rule. Work outside a tenant is `Error::Outside`, so a queued job that lost its tenant fails before it writes.
+2. `tenancy()`, to know whether the program has a tenancy package. Without one, the tenants' work is the work of no tenant.
+3. `tenant_table!`, for each of the three tables, with the column `tenant_id`. So the tenancy package deletes a tenant's runs, staging, and quarantine with the tenant.
+
+Conveyance never enters a scope. It never calls `enter`, and `tests/architecture.rs` fails when `src/` names it. The application's tenancy package puts the work in its tenant, and a queued job carries the tenant with the package's middleware, such as Tenantry's `in_tenant`.
+
+A spawned task loses the tenant. `clippy.toml` bans each spawn of `laravel::task`, `tokio::task`, and `std::thread` in Conveyance's own code, and each reason names the fix: read the tenant first, with `Tenant::of::<F>()` in `src/tenant.rs`, and pass it into the task, or give a thread only plain values. A run that must go on later is a queued job of the application, with the tenancy package's middleware. `src/source.rs` has the one exception, the blocking read of a file, which gets a path and a cursor. `clippy.toml` bans `redhaven_tenant::enter` too.
+
+The rows that `write` writes are the application's. A model's `upsert` runs no hooks, so with one database for all tenants, `write` sets the tenant column from `Batch::tenant`.
+
+Tenantry 0.12.0 says nothing through `redhaven-tenant`. Its provider sets a section of the config, and Conveyance finds it, so `start` and `resume` fail with `Error::OldTenantry` before any SQL. `with-old-tenantry/` checks it.
+
+## A trait or a builder
+
+The task names two ways to declare a feed:
+
+- A struct and a trait: `struct ImportCustomers { path }` and `impl Feed for ImportCustomers`.
+- A builder: `Sync::from(source).map(..).validate::<Input>().upsert_by(..)`.
+
+`prototypes/` has both, on one realistic CSV: a CRM's export of customers, with a bad email, seats that aren't a number, seats out of range, and a customer twice. `prototypes/src/declared.rs` is the trait, and `prototypes/src/pipeline.rs` is the builder. Both run on the same engine, since the builder's `Pipeline` implements `Feed`. `prototypes/tests/compare.rs` runs both, and checks that they leave the same customers and the same quarantine.
+
+### The trait
+
+```rust
+impl Feed for ImportCustomers {
+    const NAME: &'static str = "customers";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv { Csv::file(&self.path) }
+    fn input(&self, record: &Record) -> Value { json!({ "email": record.text("Email"), .. }) }
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> { .. }
+}
+```
+
+### The builder
+
+```rust
+struct Customers;
+impl Name for Customers { const NAME: &'static str = "customers"; }
+
+let pipeline = Sync::from(Csv::text(CUSTOMERS))
+    .map(|record: &Record| json!({ "email": record.text("Email"), .. }))
+    .validate::<CustomerInput>()
+    .upsert_by::<Customers>("customers", &["tenant_id", "external_id"], &["email", "name", "seats"]);
+```
+
+### What the prototypes showed
+
+1. **A queued run needs the feed again.** A run stops and resumes, often in a job on another worker. The job holds the feed. A struct derives `Serialize` and `Deserialize`, and the job holds it. A builder holds a closure, which no job can serialize. So the job's `handle` builds the pipeline again, from the same code, and the builder's parts move into a function of their own: a named feed in all but name.
+2. **A run's name is a type's.** Each run stores its feed's name, so that `resume` finds only the runs of its feed. The engine reads it as `F::NAME`, a `const`, before any SQL and with no value. A builder's name would be a value, unless the builder carries a type for it. The prototype carries `Customers: Name`, a struct with one `const`: the half of the trait that the builder meant to save.
+3. **`Sync` is taken.** `std::marker::Sync` is in each prelude. The prototype names the trait in full in each bound of the module. An application that imports `Sync` does the same.
+4. **The builder's write is generic, and the trait's is the application's.** `upsert_by` turns each input into columns with `serde_json`, and sets each value by its JSON type. A `Decimal`, a date, or a JSON column would each need a case. The trait's `write` is the application's own code, with `values!`, a model, or any other write. A generic upsert of a model would need the framework's hidden `__query::<M>()`, which a package shouldn't use.
+5. **The builder hides two choices.** A batch can hold a key twice, and one upsert of both fails on PostgreSQL. The trait's `write` shows the last-row-wins choice. The builder makes it inside `upsert_by`, where a reader doesn't see it. The tenant column is the same: the trait's `write` sets it from `Batch::tenant`, and the builder sets `tenant_id` by its name.
+6. **Both read the same.** The builder is 10 lines at the call, and the trait is 40, with the write. The builder's line count is smaller only while the write is a plain upsert.
+
+### The choice
+
+Conveyance 0.1 ships the trait. A feed is a struct that a job serializes, and the trait is the least code that the engine needs from it. The builder is in `prototypes/` and not in the crate. `ROADMAP.md` lists it: it can come back as a helper that writes the `write` of a plain upsert, inside a struct's `impl Feed`, once the framework has a public generic upsert of a model.

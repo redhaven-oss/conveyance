@@ -1,0 +1,7 @@
+Customer ID,Email,Name,Seats
+C-1,ada@example.com,Ada Lovelace,12
+C-2,grace@example.com,Grace Hopper,3
+C-3,not an email,Edsger Dijkstra,4
+C-4,barbara@example.com,Barbara Liskov,many
+C-5,ken@example.com,Ken Thompson,0
+C-1,ada@analytical.example,Ada Lovelace,14

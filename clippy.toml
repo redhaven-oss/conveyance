@@ -1,0 +1,21 @@
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
+
+# A spawned task or thread starts outside each tenant: `redhaven_tenant::current()` reads `Outside`
+# there. So each reason names how Conveyance carries the tenant instead.
+disallowed-methods = [
+    { path = "laravel::task::spawn", reason = "the task loses the tenant. Read it first, with `Tenant::of::<F>()` in `src/tenant.rs`, and pass the `Tenant` into the task. A run that must go on later is a queued job of the application, whose middleware is the tenancy package's, such as Tenantry's `in_tenant`" },
+    { path = "laravel::task::background", reason = "the task loses the tenant. Read it first, with `Tenant::of::<F>()` in `src/tenant.rs`, and pass the `Tenant` into the task. A run that must go on later is a queued job of the application, whose middleware is the tenancy package's, such as Tenantry's `in_tenant`" },
+    { path = "laravel::task::spawn_blocking", reason = "the thread loses the tenant. Read it first, with `Tenant::of::<F>()` in `src/tenant.rs`, and give the thread only plain values, such as a path and a cursor. Mark the one call with `#[expect(clippy::disallowed_methods, reason = ..)]` that says so" },
+    { path = "tokio::task::spawn", reason = "the task loses the tenant. Read it first, with `Tenant::of::<F>()` in `src/tenant.rs`, and pass the `Tenant` into the task. A run that must go on later is a queued job of the application, whose middleware is the tenancy package's, such as Tenantry's `in_tenant`" },
+    { path = "tokio::task::spawn_blocking", reason = "the thread loses the tenant. Read it first, with `Tenant::of::<F>()` in `src/tenant.rs`, and give the thread only plain values, such as a path and a cursor" },
+    { path = "std::thread::spawn", reason = "the thread loses the tenant. Read it first, with `Tenant::of::<F>()` in `src/tenant.rs`, and give the thread only plain values, such as a path and a cursor" },
+    { path = "laravel::db::AssertSqlSafe", reason = "it sends text as SQL with no bound values. Build the statement with the query builder of `laravel::db`, which binds each value, as `src/run.rs` does" },
+    { path = "redhaven_tenant::enter", reason = "only a tenancy package enters a scope. Conveyance reads `redhaven_tenant::current()` and never sets it: a scope that it entered would skip the tenancy package's own setup, such as the tenant's database. A test enters a scope as a tenancy package does, with `#[expect(clippy::disallowed_methods, reason = ..)]`" },
+]
+
+disallowed-types = [
+    { path = "laravel::db::AssertSqlSafe", reason = "it sends text as SQL with no bound values. Build the statement with the query builder of `laravel::db`, which binds each value, as `src/run.rs` does" },
+]

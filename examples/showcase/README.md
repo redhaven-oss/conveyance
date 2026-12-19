@@ -1,0 +1,49 @@
+# The Conveyance showcase
+
+An application that imports the customers of a CRM's CSV export with Conveyance. A request starts a run, and a queued job of the application resumes it. Each run keeps its audit trail, and the records that its input rejects go to the quarantine.
+
+It has no tenancy package, so each run is a run of no tenant. `with-tenantry/` holds the tests of the same feed with Tenantry, in tenants.
+
+## Run it
+
+```sh
+cp .env.example .env
+cargo run -- migrate
+cargo run -- customers:import storage/imports/customers.csv
+```
+
+The command prints `Run …: 6 records, 3 written, 3 in the quarantine.`. To start a run over HTTP, run the server and a queue worker:
+
+```sh
+cargo run -- serve
+cargo run -- queue:work
+curl -X POST localhost:8000/api/imports -H 'Content-Type: application/json' -d '{"file":"customers.csv"}'
+curl localhost:8000/api/imports/<run>
+curl localhost:8000/api/imports/<run>/quarantine
+```
+
+## Test it
+
+```sh
+cargo test
+```
+
+The tests run on SQLite. `CONVEYANCE_TEST_DATABASE` names another database, as for Conveyance's own tests.
+
+## The feature map
+
+| Feature of Conveyance | Where it is |
+| --- | --- |
+| A feed: a struct and `impl Feed` | `src/feeds.rs`, `ImportCustomers` |
+| A CSV file as the source, with `Csv::file` | `src/feeds.rs`, `source` |
+| The JSON of each record's input, with `Record::text` and `Record::number` | `src/feeds.rs`, `input` |
+| A `#[laravel::input]` struct whose rules validate each record | `src/feeds.rs`, `CustomerInput` |
+| The write of a batch: an upsert, where the last record of a key wins | `src/feeds.rs`, `write` |
+| The tenant column, from `Batch::tenant` | `src/feeds.rs`, `write` |
+| The batch size | `src/feeds.rs`, `batch_size` |
+| The three tables, from `create_tables!` | `database/migrations/2026_12_19_000000_create_conveyance_tables.rs` |
+| `start`, then a queued job of the application that calls `resume` | `src/http/mod.rs`, `start`, and `src/jobs/mod.rs`, `ResumeImport` |
+| `run` in a command, and its `Report` | `src/console/mod.rs` |
+| The audit trail of a run, in `conveyance_runs` | `src/http/mod.rs`, `show` |
+| The quarantine, with each record's errors | `src/http/mod.rs`, `quarantine` |
+| A run that a test drives: the faked queue, then the job | `tests/imports.rs` |

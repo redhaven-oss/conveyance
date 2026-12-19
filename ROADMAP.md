@@ -1,0 +1,102 @@
+# Roadmap
+
+This file records the gaps of Conveyance 0.1, against the crate that the task names: syncs from files (CSV, XLSX, Parquet), S3, SFTP, REST APIs, and other databases, into the models of Laravel for Rust. For each gap, it says what Conveyance has, what stays the application's job, and when the gap is done. `docs/design.md` gives the design that each gap keeps.
+
+Three rules hold for each gap:
+
+1. A source is a `Source`: a stateless `read(cursor, limit)`, whose cursor is its whole state. The run stores the cursor, so each source resumes the same way, and `tests/run_model.rs` holds for it.
+2. Code that needs nothing of the framework goes in a crate of `crates/`, as `crates/csv` does. One module of `src/` is the way in to it.
+3. Conveyance never depends on a tenancy package, and never enters a scope. A gap that needs the tenant reads `redhaven_tenant::current()`.
+
+## The gaps
+
+| Gap | What it is | Conveyance's part |
+| --- | --- | --- |
+| G-1 | XLSX files. | Open. |
+| G-2 | Parquet files. | Open. |
+| G-3 | Files on S3. | Open. |
+| G-4 | Files on SFTP. | Open. |
+| G-5 | REST APIs, with pages. | Open. |
+| G-6 | Another database. | Open. |
+| G-7 | A queued job of Conveyance's own. | Stays the application's, until the framework has a generic job. |
+| G-8 | The pruning of staged records. | Open. |
+| G-9 | The builder of `docs/design.md`. | Closed by decision for 0.1. |
+| G-10 | A sync that deletes what its source no longer has. | Open. |
+| G-11 | A change mark of a source beyond its length. | Open. |
+
+### G-1: XLSX files
+
+- **Before.** A feed reads CSV alone. An application exports an XLSX file to CSV first.
+- **What it has now.** `Csv::file` and `Csv::text`. `Source` is the trait that a new source implements.
+- **Stays.** Formulas. The source reads each cell's cached value, as the file stores it.
+- **Done when.** `Xlsx::file(path).sheet("Customers")` reads a sheet's rows by the header row, in a crate `crates/xlsx`. Its cursor is the row and the file's length, and a changed file fails with `SourceChanged`. `tests/run.rs` runs the customers' import from an XLSX file, with the same rows and quarantine as the CSV.
+
+### G-2: Parquet files
+
+- **Before.** No Parquet.
+- **What it has now.** As G-1.
+- **Stays.** Nested columns. A record's values are text, so a list or a struct column is its JSON text.
+- **Done when.** `Parquet::file(path)` reads row groups, and its cursor is the row group and the row. A record's values are each column's value as text. A test resumes after each row group.
+
+### G-3: Files on S3
+
+- **Before.** A file is a path on the server.
+- **What it has now.** `Csv::file` opens the file at each read, and seeks to the checkpoint.
+- **Stays.** Credentials. The application's `laravel::storage` disk holds them.
+- **Done when.** A CSV, XLSX, or Parquet source reads from a disk of `laravel::storage`, with a ranged read from the checkpoint. The cursor holds the object's `ETag`, and a changed object fails with `SourceChanged`. A test runs against a fake disk.
+
+### G-4: Files on SFTP
+
+- **Before.** No SFTP.
+- **What it has now.** As G-3.
+- **Stays.** Keys and host keys. The application's config holds them.
+- **Done when.** A disk or a source reads from SFTP, with a read from the checkpoint's offset, and the cursor holds the file's size and modification time. A test runs against an SFTP server in CI.
+
+### G-5: REST APIs
+
+- **Before.** No HTTP source.
+- **What it has now.** A cursor of any text, which a page of an API can hold.
+- **Stays.** Each API's own pages and auth. A feed names how to read the next page.
+- **Done when.** `Rest` reads pages with `laravel::http`, by a cursor, a page number, or a `Link` header. A record is a JSON object, flattened to its fields. A failed request fails the attempt, and the next resume reads the same page. A test runs against a fake server, with a crash between pages.
+
+### G-6: Another database
+
+- **Before.** No database source.
+- **What it has now.** As G-5.
+- **Stays.** Changes after the run read past them. A database source reads in key order, so a row that changes behind the cursor waits for the next run.
+- **Done when.** `Table::on(connection, table).by("id")` reads rows in key order, with the last key as the cursor. `tests/oracle/` runs it against random rows.
+
+### G-7: A queued job of Conveyance's own
+
+- **Before.** The application writes a job, such as the showcase's `ResumeImport`, whose `handle` calls `resume`.
+- **What it has now.** `start` returns the run's ID, and `resume` is safe to call from many workers at once. The README shows the job.
+- **Stays.** The job. The framework's `#[job]` needs a concrete type, and the job needs the feed's fields, which only the application knows. The job carries its tenant with the tenancy package's middleware.
+- **Done when.** The framework has a job that a package can give for any `Serialize` type, or a hook around every job. Then `redhaven_conveyance::Resume<F>` is that job.
+
+### G-8: The pruning of staged records
+
+- **Before.** Each run's staged records stay in `conveyance_staging`.
+- **What it has now.** The README's limits say to delete them by `run_id`.
+- **Stays.** How long to keep them. That is the application's.
+- **Done when.** `redhaven_conveyance::prune(older_than)` deletes the staged records of done runs, in the work's tenant, in batches. A test checks that it keeps the staging of each run that isn't done.
+
+### G-9: The builder
+
+- **Before.** The task names a builder: `Sync::from(source).map(..).validate::<Input>().upsert_by(..)`.
+- **What it has now.** `prototypes/src/pipeline.rs` is the builder, on the same engine. `docs/design.md` weighs it against the trait, and chooses the trait.
+- **Stays.** A feed is a struct, for its job.
+- **Done when.** Closed by decision for 0.1. A helper that writes the `write` of a plain upsert, inside a struct's `impl Feed`, can come once the framework has a public, generic upsert of a model.
+
+### G-10: A sync that deletes what its source no longer has
+
+- **Before.** A run writes the rows of its source. A row that the source no longer has stays.
+- **What it has now.** `Batch::run`, so a `write` can stamp each row with its run.
+- **Stays.** Which rows a feed owns. The feed names them.
+- **Done when.** A feed's `finish(&Run)` runs in the transaction that ends the run, and can delete the rows that no batch of the run wrote. `tests/run_model.rs` models it, and a crash before the end deletes nothing.
+
+### G-11: A change mark beyond the length
+
+- **Before.** `Csv` checks the length of its text. A file that changed in place with the same length passes.
+- **What it has now.** `SourceChanged` and the length in the cursor.
+- **Stays.** A source that changes while a run reads it fails. The run doesn't restart by itself.
+- **Done when.** `Csv` stores a hash of the bytes before the checkpoint in its cursor, or the file's modification time, and a test changes one byte of a file in the middle of a run.

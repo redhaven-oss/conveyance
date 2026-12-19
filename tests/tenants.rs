@@ -1,0 +1,241 @@
+//! A program with a tenancy package: this test binary submits a `Tenancy`, and enters each scope
+//! itself, as a tenancy package does. `redhaven_tenant::tenancy()` is the same in each test of a
+//! binary, so the tests of a program without one are in other files.
+
+mod common;
+
+use common::*;
+use laravel::http::StatusCode;
+use redhaven_conveyance::{Error, resume, run, start};
+use redhaven_tenant::{Current, Tenancy};
+
+redhaven_tenant::tenancy!(Tenancy::new("conveyance-tests"));
+
+#[test]
+fn the_tenancy_package_finds_conveyance_s_tables_and_their_tenant_column() {
+    let mut tables: Vec<_> = redhaven_tenant::tenant_tables()
+        .map(|table| (table.table(), table.column()))
+        .collect();
+    tables.sort_unstable();
+
+    assert_eq!(
+        tables,
+        [
+            ("conveyance_quarantine", "tenant_id"),
+            ("conveyance_runs", "tenant_id"),
+            ("conveyance_staging", "tenant_id"),
+        ]
+    );
+    assert_eq!(
+        redhaven_tenant::tenancy().map(Tenancy::name),
+        Some("conveyance-tests")
+    );
+}
+
+fn of_the_tenant<T: Clone>(rows: &[T], tenant: &str, id: impl Fn(&T) -> &str) -> Vec<T> {
+    rows.iter()
+        .filter(|row| id(row) == tenant)
+        .cloned()
+        .collect()
+}
+
+#[laravel::test(app = common::create)]
+async fn two_tenants_run_one_feed_and_each_has_its_own_rows() -> laravel::Result<()> {
+    const GLOBEX: &str = "Customer ID,Email,Name,Seats\nC-1,hedy@globex.example,Hedy Lamarr,2\n";
+    let longest = "a".repeat(63);
+
+    let acme = within(tenant("acme"), run(&ImportCustomers::of(CUSTOMERS))).await?;
+    let globex = within(tenant("globex"), run(&ImportCustomers::of(GLOBEX))).await?;
+    let long = within(tenant(&longest), run(&ImportCustomers::of(GLOBEX))).await?;
+
+    assert_eq!((acme.read, acme.written, acme.rejected), (6, 3, 3));
+    assert_eq!((globex.read, globex.written, globex.rejected), (1, 1, 0));
+    assert_eq!(long.written, 1);
+    assert_eq!(
+        customers().await?,
+        [
+            customer(&longest, "C-1", "hedy@globex.example", 2),
+            customer("acme", "C-1", "ada@analytical.example", 14),
+            customer("acme", "C-2", "grace@example.com", 3),
+            customer("globex", "C-1", "hedy@globex.example", 2),
+        ]
+    );
+    let quarantined = quarantine().await?;
+    assert_eq!(of_the_tenant(&quarantined, "acme", |row| &row.0).len(), 3);
+    assert_eq!(quarantined.len(), 3);
+    let staged = staged().await?;
+    assert_eq!(of_the_tenant(&staged, "acme", |row| &row.0).len(), 6);
+    assert_eq!(of_the_tenant(&staged, "globex", |row| &row.0).len(), 1);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_tenant_resumes_only_its_own_runs() -> laravel::Result<()> {
+    let feed = ImportCustomers::of(CUSTOMERS);
+    let id = within(tenant("acme"), start(&feed)).await?;
+
+    let error = within(tenant("globex"), resume(&feed, id))
+        .await
+        .expect_err("the run is acme's");
+
+    assert!(
+        matches!(conveyance(&error), Error::UnknownRun { feed: "customers" }),
+        "{error}"
+    );
+    assert_eq!(error.status(), StatusCode::NOT_FOUND);
+    assert_eq!(customers().await?, []);
+    let report = within(tenant("acme"), resume(&feed, id)).await?;
+    assert_eq!(report.written, 3);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_feed_in_the_wrong_place_is_an_error_before_any_sql() -> laravel::Result<()> {
+    let attempts = attempts();
+    let customers_feed = ImportCustomers::of(CUSTOMERS);
+    let plans = ImportPlans { text: CUSTOMERS };
+
+    let mut errors = Vec::new();
+    let error = within(tenant("acme"), start(&plans)).await.unwrap_err();
+    assert!(
+        matches!(conveyance(&error), Error::CentralInTenant { feed: "plans" }),
+        "{error}"
+    );
+    errors.push(error);
+    let error = within(Current::Central, start(&customers_feed))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            conveyance(&error),
+            Error::TenantInCentral { feed: "customers" }
+        ),
+        "{error}"
+    );
+    errors.push(error);
+    for feed in [
+        within(Current::Outside, start(&customers_feed)).await,
+        within(Current::Outside, start(&plans)).await,
+    ] {
+        let error = feed.unwrap_err();
+        assert!(
+            matches!(conveyance(&error), Error::Outside { .. }),
+            "{error}"
+        );
+        errors.push(error);
+    }
+    for (id, length) in [(String::new(), 0), ("a".repeat(64), 64)] {
+        let error = within(tenant(&id), run(&customers_feed)).await.unwrap_err();
+        assert!(
+            matches!(
+                conveyance(&error),
+                Error::InvalidTenant { feed: "customers", length: found } if *found == length
+            ),
+            "{error}"
+        );
+        errors.push(error);
+    }
+
+    for error in errors {
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+    }
+    assert_eq!(*attempts.lock().unwrap(), Vec::<String>::new());
+    assert_eq!(runs().await?, []);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_central_feed_runs_in_central() -> laravel::Result<()> {
+    let report = within(Current::Central, run(&ImportPlans { text: CUSTOMERS })).await?;
+
+    assert_eq!((report.read, report.written, report.rejected), (6, 3, 3));
+    let tenants: Vec<_> = runs().await?.into_iter().map(|row| row.0).collect();
+    assert_eq!(tenants, [""]);
+    Ok(())
+}
+
+#[test]
+fn each_error_of_the_tenant_says_what_happened_and_names_the_fix() {
+    let messages = [
+        Error::Outside { feed: "customers" },
+        Error::CentralInTenant { feed: "plans" },
+        Error::TenantInCentral { feed: "customers" },
+        Error::InvalidTenant {
+            feed: "customers",
+            length: 64,
+        },
+        Error::UnknownScope { feed: "customers" },
+    ]
+    .map(|error| error.to_string());
+
+    assert_eq!(
+        messages,
+        [
+            "the work on a run of `customers` is in no tenant and not in central; run it in its \
+             tenant with the tenancy package: a queued job carries its tenant, and a task keeps \
+             it only when the tenancy package spawns it",
+            "the feed `plans` is central, and the work on its run is in a tenant; run the call in \
+             central with the tenancy package, or remove `const CENTRAL: bool = true` from the \
+             feed so that each tenant has its own runs",
+            "the feed `customers` belongs to a tenant, and the work on its run is in central; run \
+             the call in the run's tenant with the tenancy package, or give the feed \
+             `const CENTRAL: bool = true` if it belongs to the platform",
+            "the work on a run of `customers` is in a tenant whose ID has 64 characters, and a \
+             tenant's ID has 1 to 63; give each tenant an ID of 1 to 63 characters",
+            "the work on a run of `customers` is in a scope of `redhaven-tenant` that this \
+             version of Conveyance doesn't know; update `redhaven-conveyance`",
+        ]
+    );
+}
+
+#[laravel::test(app = common::create)]
+async fn a_task_that_loses_the_scope_is_outside_and_writes_nothing() -> laravel::Result<()> {
+    let attempts = attempts();
+
+    let (framework, plain) = within(tenant("acme"), async {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test shows what each ban of clippy.toml stops"
+        )]
+        let framework =
+            laravel::task::spawn(async { run(&ImportCustomers::of(CUSTOMERS)).await.err() });
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test shows what each ban of clippy.toml stops"
+        )]
+        let plain = tokio::spawn(async { run(&ImportCustomers::of(CUSTOMERS)).await.err() });
+        (framework.await, plain.await)
+    })
+    .await;
+
+    for error in [framework?, plain.unwrap()] {
+        let error = error.expect("the task is outside");
+        assert!(
+            matches!(conveyance(&error), Error::Outside { feed: "customers" }),
+            "{error}"
+        );
+    }
+    assert_eq!(*attempts.lock().unwrap(), Vec::<String>::new());
+    assert_eq!(runs().await?, []);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_task_that_carries_the_tenant_in_runs_in_it() -> laravel::Result<()> {
+    let tenant_id = within(tenant("acme"), async { redhaven_tenant::current() }).await;
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test carries the tenant into a task, as clippy.toml's reason says"
+    )]
+    let task = laravel::task::spawn(async move {
+        let feed = ImportCustomers::of(CUSTOMERS);
+        within(tenant_id, run(&feed)).await
+    });
+
+    let report = task.await??;
+    assert_eq!(report.written, 3);
+    let tenants: Vec<_> = runs().await?.into_iter().map(|row| row.0).collect();
+    assert_eq!(tenants, ["acme"]);
+    Ok(())
+}

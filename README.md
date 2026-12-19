@@ -1,0 +1,219 @@
+# Conveyance
+
+Declared, checkpointed syncs into the models of Laravel for Rust.
+
+A feed declares one sync: its source, the `#[laravel::input]` struct that each record fills, and how a batch of valid inputs is written to the application's models. A run is one pass of a feed over its source. Each run commits a checkpoint after each batch. So a run that stops at any step resumes after its last committed batch, and applies each record once. Each run keeps its audit trail, and the records that its input rejects go to the quarantine, with their errors.
+
+Conveyance holds tenant data. It reads the tenant of the running work through `redhaven-tenant`, so each tenant has its own runs, with any tenancy package or none.
+
+[`docs/design.md`](docs/design.md) gives the design, and [`ROADMAP.md`](ROADMAP.md) what is still missing. [`examples/showcase`](examples/showcase) is an application that uses each feature.
+
+## Installation
+
+```toml
+[dependencies]
+redhaven-conveyance = "0.1"
+```
+
+Conveyance uses the database driver that the application's `laravel-rust` selects. It needs Laravel for Rust 0.4 and Rust 1.99.
+
+Add a migration with Conveyance's three tables:
+
+```rust
+// database/migrations/2026_12_19_000000_create_conveyance_tables.rs
+redhaven_conveyance::create_tables!();
+```
+
+- `conveyance_runs`: each run, its status, its counts, its checkpoint, and its last error.
+- `conveyance_staging`: the records that each run read.
+- `conveyance_quarantine`: the records that their input rejected, with their errors.
+
+## A feed
+
+A feed is a struct that implements `Feed`. Its fields are what one sync needs, such as the path of a file.
+
+```rust
+use std::collections::BTreeMap;
+
+use laravel::db::{self, values};
+use redhaven_conveyance::{Batch, Csv, Feed, Record};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[laravel::input]
+pub struct CustomerInput {
+    #[validate(required, max_length(64))]
+    pub external_id: String,
+    #[validate(required, email)]
+    pub email: String,
+    #[validate(between(1, 10_000))]
+    pub seats: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ImportCustomers {
+    pub path: String,
+}
+
+impl Feed for ImportCustomers {
+    const NAME: &'static str = "customers";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::file(&self.path)
+    }
+
+    fn input(&self, record: &Record) -> Value {
+        json!({
+            "external_id": record.text("Customer ID"),
+            "email": record.text("Email"),
+            "seats": record.number("Seats"),
+        })
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        let mut last = BTreeMap::new();
+        for row in rows {
+            last.insert(row.external_id.clone(), row);
+        }
+        let tenant = batch.tenant().unwrap_or_default();
+        let rows: Vec<_> = last
+            .into_values()
+            .map(|row| values! {
+                tenant_id: tenant,
+                external_id: row.external_id,
+                email: row.email,
+                seats: row.seats,
+            })
+            .collect();
+        db::table("customers")
+            .upsert(rows, ["tenant_id", "external_id"], ["email", "seats"])
+            .await?;
+        Ok(())
+    }
+}
+```
+
+- `NAME` is the feed's stored name. Each run keeps it, so a change of the name hides the feed's runs.
+- `input` gives the JSON that the input decodes from. By default, it is each value as a string, by its name. `Record::number` gives a number when the text is one, and the text otherwise, so the input's rules reject it.
+- `write` gets the valid inputs of one batch, in the order of their records. It runs in the transaction that moves the checkpoint. So a batch that fails moves nothing, and a resume writes the same rows again.
+- `batch_size` is 500 by default.
+
+## Runs
+
+```rust
+// In a command, or anywhere that can wait for the end:
+let report = redhaven_conveyance::run(&feed).await?;
+
+// In a request: start the run, and queue the application's job that resumes it.
+let run = redhaven_conveyance::start(&feed).await?;
+ResumeImport { feed, run }.dispatch().await?;
+```
+
+`start` makes a run and reads nothing yet. `resume` runs it to its end, from its checkpoint, and returns its `Report`: `read`, `written`, `rejected`, and `attempts`. A resume of a done run returns its report and writes nothing.
+
+The queued job is the application's:
+
+```rust
+#[derive(Queueable)]
+pub struct ResumeImport {
+    pub feed: ImportCustomers,
+    pub run: Uuid,
+}
+
+#[job]
+impl ResumeImport {
+    pub async fn handle(self) -> laravel::Result<()> {
+        redhaven_conveyance::resume(&self.feed, self.run).await?;
+        Ok(())
+    }
+}
+```
+
+A job that fails goes back on the queue, and its next attempt resumes the run. Two workers can resume one run at the same time. Each batch moves the checkpoint with a compare-and-set, so the second worker finds it moved and goes on from there. Neither stages nor applies a batch twice.
+
+A failed attempt keeps its error in the run's `error` column, and the status `failed`. The next resume claims the run again. A done run clears the error.
+
+## Sources
+
+`Csv` is the one source of 0.1:
+
+- `Csv::file(path)` opens the file at each read, and seeks to the checkpoint.
+- `Csv::text(text)` reads a text in memory.
+
+Each record names its values by the header row. A record with more values than the header names the rest by their place, from `headers + 1`. The cursor holds the byte position and the length of the text. A file whose length changed fails with `Error::SourceChanged`, which says to start a new run.
+
+`Source` is the trait for another source: `read(cursor, limit)` returns a page of records, the next cursor, and whether the source ended. The cursor is the whole state, and the run stores it.
+
+## The audit trail and the quarantine
+
+The run's row in `conveyance_runs` is its audit trail: its feed, status, counts, attempts, last error, and the times it started and ended. Its staged records stay in `conveyance_staging`, by their number. Each rejected record is in `conveyance_quarantine`, with its number, its fields, and the errors of its input, by field. A ragged record or a value of the wrong type gets an error of its own, under `record` or its field.
+
+Each table has `tenant_id`, which holds the run's tenant, and is empty for a run of no tenant. Read them with a filter on it.
+
+## Tenants
+
+Conveyance reads where the work is with `redhaven_tenant::current()`, before any SQL. The [crate docs](src/lib.rs) give the whole rule. In short:
+
+- Without a tenancy package, work in a tenant has the tenant's runs, and all other work has the runs of no tenant.
+- With a tenancy package, a feed has the tenant's runs in a tenant. A feed with `const CENTRAL: bool = true` belongs to the platform, and runs only in central.
+- Work in no tenant and not in central fails with `Error::Outside`. A task from `tokio::spawn` or `laravel::task::spawn` starts there, and so does a queued job on a worker. Give the job its tenant, as with Tenantry's `in_tenant`.
+- A run of another tenant is `Error::UnknownRun`, a 404.
+
+Conveyance names its three tables with `tenant_table!`, so the tenancy package deletes a tenant's runs, staging, and quarantine with the tenant. Conveyance never enters a scope itself.
+
+The rows that `write` writes are the application's. A model's `upsert` runs no hooks, so with one database for all tenants, `write` sets the tenant column itself, from `Batch::tenant`.
+
+Conveyance needs Tenantry 0.12.1 or later. With the provider of an earlier Tenantry, each `start` and `resume` fails with `Error::OldTenantry`, before any SQL.
+
+## Testing
+
+Test a feed as any other code of the application. `run` returns when the run is done, so a test asserts on the rows right after it. A test of a request fakes the queue, then runs the job:
+
+```rust
+let queue = laravel::queue::fake();
+app.post("/api/imports").json(json!({ "file": "customers.csv" })).await.assert_status(202);
+for job in queue.pushed::<ResumeImport>() {
+    app.job(job.job().clone()).await.assert_succeeded();
+}
+```
+
+A test without the tenancy package passes work that fails in production, such as work outside a tenant. So test a feed's work in tenants in a test that uses the tenancy package.
+
+### Conveyance's own tests
+
+`cargo test` runs them on SQLite. `CONVEYANCE_TEST_DATABASE` names a PostgreSQL, MySQL, or MariaDB database instead. [`CONTRIBUTING.md`](CONTRIBUTING.md) says how to start each server.
+
+- `tests/run.rs`: a run's counts, rows, and quarantine, each batch size, and an outage at each statement.
+- `tests/production.rs`: eight workers resume one run at the same time, in the `production` environment.
+- `tests/tenants.rs` and `tests/no_tenancy.rs`: each scope, with a tenancy package and without one.
+- `tests/run_model.rs`: a Stateright model of a run, with crashes and errors at each step.
+- `tests/oracle/`: random imports in five scopes with outages, on the test database.
+- `with-tenantry/` and `with-old-tenantry/`: Conveyance with Tenantry, and with Tenantry 0.12.0.
+- `prototypes/`: the trait and the builder of `docs/design.md`, on one CSV.
+
+## Limits
+
+- A source that changes before the checkpoint passes, if the change keeps what the cursor checks. `Csv` checks only the length of the text. So a file that changed in place with the same length gives the run records that its first reads didn't see. Keep a source unchanged until its run is done.
+- A `Csv` record is text. `Record::number` reads an integer or a decimal, and nothing else, such as `1,200` or `$12`. Map such a value in `input` yourself.
+- A batch can hold two records of one key. One upsert of both fails on PostgreSQL with "ON CONFLICT DO UPDATE command cannot affect row a second time". `write` keeps the last record of each key, as the example does. Across batches, the later batch wins.
+- Two runs that write the same rows at the same time can deadlock on MySQL and MariaDB. The database stops one, and its attempt fails. The next resume goes on from its checkpoint. A queued job retries by itself.
+- Each run's staged records stay in `conveyance_staging` after the run is done. Delete them yourself, by `run_id`, once the audit trail needs them no more.
+- A run applies one batch in one transaction, with the feed's `write`. A large `batch_size` holds the transaction longer, and the locks of its rows.
+- `resume` of a run whose feed changed its `Input` or its `write` applies the rest of the source with the new code. The earlier batches keep what the old code wrote.
+- A source reads each page apart. A source whose order changes between reads, such as a query without `order_by`, gives some records twice and others never.
+- `laravel::db::using_connection` to another database inside a tenant writes the runs there. The tenancy package deletes a tenant's rows on the application's connection, or with the tenant's database. So the rows on the other database stay. Delete them yourself.
+
+### Framework limits
+
+Conveyance can't close these gaps. Each one needs a change in the framework.
+
+| What is missing in the framework | Result |
+| --- | --- |
+| A `database` feature that compiles without a driver. | Conveyance alone builds only with one of its driver features. In an application, the application's `laravel-rust` gives the driver. |
+| A job that a package can give for any type, and a hook around every job. | Conveyance has no job of its own. The application's job calls `resume`, and carries its tenant with the tenancy package's middleware. |
+| A context value that belongs to one task. | A spawned task starts outside the tenant. `clippy.toml` bans each spawn in Conveyance's code. |
+| Model hooks on `upsert`. | `write` sets the tenant column itself, from `Batch::tenant`. |
+| A public, generic upsert of a model. The framework's `__query::<M>()` is outside its public API. | No builder that upserts a model for you. A feed's `write` names its table, as `docs/design.md` says. |
+| A way to remove a statement hook from `db::manager().before_executing`. | Conveyance's tests turn their outage hooks off with a flag. No user of the crate sees it. |

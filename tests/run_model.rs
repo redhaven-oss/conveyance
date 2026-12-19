@@ -1,0 +1,606 @@
+//! A model of a run with two workers: its claims, the reads of its source, its staged batches,
+//! its applied batches, and its end. Stateright checks the properties in each order of their
+//! steps, with a crash of a worker or an error of a statement at any step, and a resume after it.
+//!
+//! A step is the code of one task between two `.await`s, so a step runs whole. The doc of each
+//! step names the functions that it models. `tests/architecture.rs` checks that they exist, and
+//! that `AWAITS` has the `.await`s that they have in src/.
+//!
+//! A transaction is one step. Its first statement is the update of the run's row, which locks the
+//! row. A second transaction of the run waits for the lock, then finds the checkpoint moved, and
+//! changes nothing. SQLite runs one transaction at a time.
+//!
+//! A `fault!` scenario breaks its properties: a fault that the code still has. It fails when the
+//! model no longer breaks them.
+//!
+//! The source has three records. The second is invalid, so its input rejects it. A record keeps
+//! its ID when the source changes, so a property can follow it.
+
+use std::collections::BTreeSet;
+
+use stateright::{Checker, Expectation, Model, Property};
+
+/// The `async fn`s of src/ that the functions of the model call, and that the model has no step
+/// of their own for, each with why. `tests/architecture.rs` fails on a call of any other `async fn`
+/// of src/ that no doc of the model names.
+#[expect(dead_code, reason = "tests/architecture.rs reads it")]
+const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[(
+    "input::check",
+    "Runs the rules of one record's input, in the `Load` step. It reads and writes nothing of the \
+     run.",
+)];
+
+/// The calls that each function of the model awaits, in the order of its code. Another task can
+/// run at each `.await`, so the steps of the model follow them. `tests/architecture.rs` reads the
+/// same list from src/, and fails when the code changes. Then change the model first, and this
+/// list after it.
+#[expect(dead_code, reason = "tests/architecture.rs reads it")]
+const AWAITS: &[(&str, &[&str])] = &[
+    ("run::advance", &["apply", "fetch", "finish", "reread"]),
+    (
+        "run::apply",
+        &[
+            "get",
+            "check",
+            "transaction(Ok)",
+            "update",
+            "write",
+            "insert",
+        ],
+    ),
+    ("run::claim", &["update", "reread"]),
+    ("run::fail", &["update"]),
+    (
+        "run::fetch",
+        &["read", "transaction(Ok)", "update", "insert"],
+    ),
+    ("run::finish", &["update"]),
+    ("run::reread", &["first"]),
+    ("run::resume", &["claim", "advance", "fail"]),
+    ("run::start", &["insert"]),
+];
+
+/// The status of the run's row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Status {
+    Pending,
+    Running,
+    Failed,
+    Done,
+}
+
+/// A cursor of the source: the position after the last record that the run staged, and the
+/// length of the source at that read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Cursor {
+    position: usize,
+    length: usize,
+}
+
+/// The progress of a run: its row, or what a worker read of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Progress {
+    status: Status,
+    cursor: Option<Cursor>,
+    exhausted: bool,
+    fetched: usize,
+    applied: usize,
+    written: usize,
+    rejected: usize,
+}
+
+/// Where a worker is in `run::resume`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Step {
+    /// Between two attempts. It starts one while it has attempts left.
+    Idle,
+    /// `run::claim`: the update of the row to `running`, unless it is `done`.
+    Claim,
+    /// `run::reread` in `run::claim`. An error here returns before `run::fail`.
+    ReadClaim,
+    /// `run::reread` in `run::advance`: the worker reads the progress again.
+    Reread,
+    /// `run::fetch`: the read of a batch from the source, outside a transaction.
+    Read,
+    /// `run::fetch`: the transaction that moves `fetched` and stages the batch.
+    Stage {
+        page: Vec<u8>,
+        cursor: Cursor,
+        end: bool,
+        source: Vec<u8>,
+    },
+    /// `run::apply`: the read of the staged records after `applied`.
+    Load,
+    /// `run::apply`: the transaction that moves `applied`, writes the valid records, and puts the
+    /// others in the quarantine.
+    Apply { numbers: Vec<usize> },
+    /// `run::finish`: the update of the row to `done`.
+    Finish,
+    /// `run::fail`: the update of the row to `failed`, unless it is `done`.
+    Fail,
+    /// `run::resume` returned the report.
+    Returned,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Worker {
+    step: Step,
+    attempts: usize,
+    progress: Option<Progress>,
+}
+
+/// How the source changes in the middle of a run, once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Change {
+    /// A new record before the others.
+    Prepend,
+    /// The first record leaves.
+    RemoveFirst,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct State {
+    source: Vec<u8>,
+    changed: bool,
+    /// The source at the read of the run's first staged batch.
+    read_from: Option<Vec<u8>>,
+    row: Progress,
+    was_done: bool,
+    /// The ID of the record of each staged number, from 1.
+    staging: Vec<u8>,
+    /// How many times a write got each record, by its ID.
+    writes: [u8; 4],
+    /// How many times the quarantine got each record, by its ID.
+    quarantined: [u8; 4],
+    workers: Vec<Worker>,
+    faults: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Action {
+    Step(usize),
+    Crash(usize),
+    Error(usize),
+    Change(Change),
+}
+
+/// The record of ID 2 is invalid.
+const INVALID: u8 = 2;
+
+struct Run {
+    workers: usize,
+    attempts: usize,
+    batch: usize,
+    faults: usize,
+    changes: &'static [Change],
+    /// The source tells a change by its length, as `Csv` does.
+    tells: bool,
+}
+
+impl Progress {
+    /// The worker's next step from its progress, as `run::advance` chooses it.
+    fn next(&self) -> Step {
+        if self.status == Status::Done {
+            Step::Returned
+        } else if self.applied < self.fetched {
+            Step::Load
+        } else if self.exhausted {
+            Step::Finish
+        } else {
+            Step::Read
+        }
+    }
+}
+
+impl Worker {
+    fn can_step(&self) -> bool {
+        match self.step {
+            Step::Returned => false,
+            Step::Idle => self.attempts > 0,
+            _ => true,
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        !self.can_step()
+    }
+}
+
+impl Model for Run {
+    type State = State;
+    type Action = Action;
+
+    /// `run::start` has made the run's row, which is `pending`.
+    fn init_states(&self) -> Vec<State> {
+        let worker = Worker {
+            step: Step::Idle,
+            attempts: self.attempts,
+            progress: None,
+        };
+        vec![State {
+            source: vec![1, 2, 3],
+            changed: false,
+            read_from: None,
+            row: Progress {
+                status: Status::Pending,
+                cursor: None,
+                exhausted: false,
+                fetched: 0,
+                applied: 0,
+                written: 0,
+                rejected: 0,
+            },
+            was_done: false,
+            staging: Vec::new(),
+            writes: [0; 4],
+            quarantined: [0; 4],
+            workers: vec![worker; self.workers],
+            faults: 0,
+        }]
+    }
+
+    fn actions(&self, state: &State, actions: &mut Vec<Action>) {
+        for (index, worker) in state.workers.iter().enumerate() {
+            if !worker.can_step() {
+                continue;
+            }
+            actions.push(Action::Step(index));
+            if worker.step != Step::Idle && state.faults < self.faults {
+                actions.push(Action::Crash(index));
+                actions.push(Action::Error(index));
+            }
+        }
+        if !state.changed && state.workers.iter().any(|worker| !worker.is_finished()) {
+            actions.extend(self.changes.iter().copied().map(Action::Change));
+        }
+    }
+
+    fn next_state(&self, last: &State, action: Action) -> Option<State> {
+        let mut state = last.clone();
+        match action {
+            Action::Change(change) => {
+                match change {
+                    Change::Prepend => state.source.insert(0, 0),
+                    Change::RemoveFirst => {
+                        state.source.remove(0);
+                    }
+                }
+                state.changed = true;
+            }
+            Action::Crash(index) => {
+                let worker = &mut state.workers[index];
+                worker.step = Step::Idle;
+                worker.progress = None;
+                state.faults += 1;
+            }
+            Action::Error(index) => {
+                let worker = &mut state.workers[index];
+                worker.step = match worker.step {
+                    Step::Claim | Step::ReadClaim | Step::Fail => Step::Idle,
+                    _ => Step::Fail,
+                };
+                worker.progress = None;
+                state.faults += 1;
+            }
+            Action::Step(index) => self.step(&mut state, index),
+        }
+        Some(state)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        let mut properties = vec![
+            Property::<Self>::always("no record is staged twice", |_, state| {
+                let unique: BTreeSet<_> = state.staging.iter().collect();
+                unique.len() == state.staging.len()
+            }),
+            Property::<Self>::always("each record is applied at most once", |_, state| {
+                (0..4).all(|id| state.writes[id] + state.quarantined[id] <= 1)
+            }),
+            Property::<Self>::always("only a valid record is written", |_, state| {
+                state.writes[usize::from(INVALID)] == 0
+                    && (0..4).all(|id| id == usize::from(INVALID) || state.quarantined[id] == 0)
+            }),
+            Property::<Self>::always("the counts of the run match its rows", |_, state| {
+                let written: usize = state.writes.iter().map(|&n| usize::from(n)).sum();
+                let rejected: usize = state.quarantined.iter().map(|&n| usize::from(n)).sum();
+                state.row.fetched == state.staging.len()
+                    && state.row.applied <= state.row.fetched
+                    && state.row.written == written
+                    && state.row.rejected == rejected
+                    && written + rejected == state.row.applied
+            }),
+            Property::<Self>::always(
+                "a run that is done applied each record of its source once",
+                |_, state| {
+                    if state.row.status != Status::Done {
+                        return true;
+                    }
+                    let read = state.read_from.clone().unwrap_or_default();
+                    state.staging == read
+                        && read.iter().all(|&id| {
+                            let id = usize::from(id);
+                            state.writes[id] + state.quarantined[id] == 1
+                        })
+                },
+            ),
+            Property::<Self>::always("a run that is done stays done", |_, state| {
+                !state.was_done || state.row.status == Status::Done
+            }),
+            Property::<Self>::always("a worker that returned found the run done", |_, state| {
+                state
+                    .workers
+                    .iter()
+                    .all(|worker| worker.step != Step::Returned || state.row.status == Status::Done)
+            }),
+            Property::<Self>::always("each worker can finish", |_, state| {
+                let returned = |worker: &Worker| worker.step == Step::Returned;
+                let gave_up = |worker: &Worker| worker.step == Step::Idle && worker.attempts == 0;
+                state
+                    .workers
+                    .iter()
+                    .all(|worker| returned(worker) || gave_up(worker))
+                    || state.workers.iter().any(Worker::can_step)
+            }),
+            Property::<Self>::sometimes("a run is done", |_, state| {
+                state.row.status == Status::Done
+            }),
+        ];
+        if self.faults > 0 {
+            properties.push(Property::<Self>::sometimes(
+                "a run is done after a fault",
+                |_, state| state.faults > 0 && state.row.status == Status::Done,
+            ));
+        }
+
+        properties
+    }
+}
+
+impl Run {
+    fn step(&self, state: &mut State, index: usize) {
+        let mut worker = state.workers[index].clone();
+        worker.step = match std::mem::replace(&mut worker.step, Step::Idle) {
+            Step::Idle => {
+                worker.attempts -= 1;
+                Step::Claim
+            }
+            Step::Claim => {
+                if state.row.status != Status::Done {
+                    state.row.status = Status::Running;
+                }
+                Step::ReadClaim
+            }
+            Step::ReadClaim | Step::Reread => {
+                let progress = state.row;
+                worker.progress = Some(progress);
+                progress.next()
+            }
+            Step::Read => self.read(state, &worker),
+            Step::Stage {
+                page,
+                cursor,
+                end,
+                source,
+            } => {
+                let progress = worker.progress.as_mut().expect("a read progress");
+                if state.row.fetched == progress.fetched && state.row.status != Status::Done {
+                    if state.row.fetched == 0 {
+                        state.read_from = Some(source);
+                    }
+                    state.row.cursor = Some(cursor);
+                    state.row.exhausted = end;
+                    state.row.fetched += page.len();
+                    state.staging.extend(&page);
+                    progress.cursor = Some(cursor);
+                    progress.exhausted = end;
+                    progress.fetched += page.len();
+                    progress.next()
+                } else {
+                    Step::Reread
+                }
+            }
+            Step::Load => {
+                let progress = worker.progress.expect("a read progress");
+                let numbers = (progress.applied + 1..=state.staging.len())
+                    .take(self.batch)
+                    .collect();
+                Step::Apply { numbers }
+            }
+            Step::Apply { numbers } => {
+                let progress = worker.progress.as_mut().expect("a read progress");
+                if state.row.applied == progress.applied && state.row.status != Status::Done {
+                    let last = numbers.last().copied().unwrap_or(progress.applied);
+                    for number in numbers {
+                        let id = state.staging[number - 1];
+                        if id == INVALID {
+                            state.quarantined[usize::from(id)] += 1;
+                            progress.rejected += 1;
+                        } else {
+                            state.writes[usize::from(id)] += 1;
+                            progress.written += 1;
+                        }
+                    }
+                    progress.applied = last;
+                    state.row.applied = last;
+                    state.row.written = progress.written;
+                    state.row.rejected = progress.rejected;
+                    progress.next()
+                } else {
+                    Step::Reread
+                }
+            }
+            Step::Finish => {
+                let progress = worker.progress.as_mut().expect("a read progress");
+                let row = state.row;
+                if row.applied == progress.applied
+                    && row.fetched == progress.fetched
+                    && row.exhausted
+                    && row.status != Status::Done
+                {
+                    state.row.status = Status::Done;
+                    state.was_done = true;
+                }
+                // `finish` returns no progress, so `advance` reads the row again, done or not.
+                Step::Reread
+            }
+            Step::Fail => {
+                if state.row.status != Status::Done {
+                    state.row.status = Status::Failed;
+                }
+                worker.progress = None;
+                Step::Idle
+            }
+            Step::Returned => Step::Returned,
+        };
+        state.workers[index] = worker;
+    }
+
+    /// The read of a batch at the worker's cursor. A source that tells a change fails the read,
+    /// as `Csv` does with `Error::SourceChanged`.
+    fn read(&self, state: &State, worker: &Worker) -> Step {
+        let progress = worker.progress.expect("a read progress");
+        let length = state.source.len();
+        let position = match progress.cursor {
+            None => 0,
+            Some(cursor) if self.tells && cursor.length != length => return Step::Fail,
+            Some(cursor) => cursor.position,
+        };
+        let page: Vec<u8> = state
+            .source
+            .iter()
+            .copied()
+            .skip(position)
+            .take(self.batch)
+            .collect();
+        let next = (position + page.len()).min(length);
+        Step::Stage {
+            end: next >= length,
+            source: state.source.clone(),
+            page,
+            cursor: Cursor {
+                position: next,
+                length,
+            },
+        }
+    }
+}
+
+fn check(run: Run) {
+    run.checker().spawn_bfs().join().assert_properties();
+}
+
+/// Checks that the model breaks each property of `faults`, and keeps each other one. A fault of
+/// the code that a later change fixes.
+fn check_fault(run: Run, faults: &[&str]) {
+    let expected: BTreeSet<&str> = run
+        .properties()
+        .iter()
+        .filter(|property| {
+            property.expectation != Expectation::Always || faults.contains(&property.name)
+        })
+        .map(|property| property.name)
+        .collect();
+
+    let checker = run.checker().spawn_bfs().join();
+    let found: BTreeSet<&str> = checker.discoveries().keys().copied().collect();
+    assert_eq!(
+        found, expected,
+        "\nThe model no longer breaks only {faults:?}. If the code doesn't have the fault now, \
+         move this scenario from `fault!` to `scenario!`.\n"
+    );
+}
+
+/// A test of a run with workers, in batches of one record and of two.
+macro_rules! scenario {
+    ($name:ident, workers: $workers:expr, attempts: $attempts:expr, faults: $faults:expr, changes: $changes:expr) => {
+        mod $name {
+            use super::*;
+
+            #[test]
+            fn in_batches_of_one() {
+                check(Run {
+                    workers: $workers,
+                    attempts: $attempts,
+                    batch: 1,
+                    faults: $faults,
+                    changes: $changes,
+                    tells: true,
+                });
+            }
+
+            #[test]
+            fn in_batches_of_two() {
+                check(Run {
+                    workers: $workers,
+                    attempts: $attempts,
+                    batch: 2,
+                    faults: $faults,
+                    changes: $changes,
+                    tells: true,
+                });
+            }
+        }
+    };
+}
+
+/// A scenario of a source that doesn't tell a change, which breaks the properties `$faults`: a
+/// fault that the code still has.
+macro_rules! fault {
+    ($name:ident, workers: $workers:expr, changes: $changes:expr, $faults:expr) => {
+        mod $name {
+            use super::*;
+
+            #[test]
+            fn in_batches_of_one() {
+                let run = Run {
+                    workers: $workers,
+                    attempts: 1,
+                    batch: 1,
+                    faults: 0,
+                    changes: $changes,
+                    tells: false,
+                };
+                check_fault(run, &$faults);
+            }
+
+            #[test]
+            fn in_batches_of_two() {
+                let run = Run {
+                    workers: $workers,
+                    attempts: 1,
+                    batch: 2,
+                    faults: 0,
+                    changes: $changes,
+                    tells: false,
+                };
+                check_fault(run, &$faults);
+            }
+        }
+    };
+}
+
+scenario!(one_worker, workers: 1, attempts: 3, faults: 2, changes: &[]);
+scenario!(two_workers, workers: 2, attempts: 2, faults: 2, changes: &[]);
+scenario!(three_workers, workers: 3, attempts: 2, faults: 1, changes: &[]);
+scenario!(two_workers_without_a_fault, workers: 2, attempts: 1, faults: 0, changes: &[]);
+scenario!(
+    a_file_that_changes_in_the_middle_of_a_run,
+    workers: 2,
+    attempts: 2,
+    faults: 1,
+    changes: &[Change::Prepend, Change::RemoveFirst]
+);
+
+// A source whose cursor is a position, and that doesn't tell a change, repeats a record when one
+// comes before the cursor, and loses one when one leaves. `Csv` tells by the length of the file.
+// The README says so in its limits.
+fault!(
+    a_source_that_changes_and_does_not_tell,
+    workers: 1,
+    changes: &[Change::Prepend, Change::RemoveFirst],
+    [
+        "no record is staged twice",
+        "each record is applied at most once",
+        "a run that is done applied each record of its source once",
+    ]
+);

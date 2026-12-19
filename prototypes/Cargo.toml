@@ -1,0 +1,26 @@
+[package]
+name = "redhaven-conveyance-prototypes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The two prototypes of a feed that docs/design.md compares, on one CSV import. Never published."
+license.workspace = true
+repository.workspace = true
+# A member of the workspace that holds design work, not a library for users.
+publish = false
+
+[dependencies]
+laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
+redhaven-conveyance = { path = ".." }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+laravel-rust = { version = "0.4", default-features = false, features = [
+    "database-mysql",
+    "database-postgres",
+    "database-sqlite",
+] }
+
+[lints]
+workspace = true
