@@ -6,8 +6,7 @@ mod common;
 use std::sync::Mutex;
 
 use common::*;
-use laravel::queue::{IntoMiddleware, Queueable, job};
-use laravel::str::Uuid;
+use laravel::queue::Next;
 use laravel::testing::prelude::*;
 use redhaven_conveyance::{Report, resume, start};
 use redhaven_tenantry::{TenantId, central, in_tenant, run, tenants};
@@ -133,26 +132,29 @@ async fn a_request_runs_in_the_tenant_of_its_domain_and_one_that_names_no_tenant
 /// What each job saw: the outcome of its resume.
 static OUTCOMES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
-/// A job that resumes a run of `ImportCustomers`, in its tenant when it carries one. It is the
-/// application's job: Conveyance has no job of its own.
-#[derive(Queueable)]
-struct ResumeImport {
-    label: String,
-    run: Uuid,
-    tenant_id: Option<TenantId>,
+/// Keeps the outcome of the job's resume, by the job's label. The resume fails the job, so the
+/// outcome is the job's error, if any.
+#[laravel::queue::middleware]
+async fn keep_outcome(next: Next, label: String) -> laravel::Result<()> {
+    let done = next.run().await;
+    let outcome = match &done {
+        Ok(()) => "done".to_owned(),
+        Err(error) => match error.downcast_ref::<redhaven_conveyance::Error>() {
+            Some(error) => format!("{error:?}"),
+            None => error.to_string(),
+        },
+    };
+    OUTCOMES.lock().unwrap().push((label, outcome));
+    done
 }
 
-#[job]
-impl ResumeImport {
-    fn middleware(&self) -> impl IntoMiddleware {
-        self.tenant_id.clone().map(in_tenant)
+redhaven_conveyance::resume_job! {
+    /// The job of `resume_job!` for `ImportCustomers`, in its tenant when it carries one.
+    pub struct ResumeImport(ImportCustomers) {
+        pub label: String,
+        pub tenant_id: Option<TenantId>,
     }
-
-    async fn handle(self) -> laravel::Result<()> {
-        let done = resume(&ImportCustomers, self.run).await;
-        OUTCOMES.lock().unwrap().push((self.label, outcome(done)));
-        Ok(())
-    }
+    middleware = |job| (keep_outcome(job.label.clone()), job.tenant_id.clone().map(in_tenant));
 }
 
 fn outcomes_of(label: &str) -> Vec<String> {
@@ -162,7 +164,7 @@ fn outcomes_of(label: &str) -> Vec<String> {
 }
 
 #[laravel::test]
-async fn a_job_with_in_tenant_resumes_its_tenant_s_run_and_a_job_without_it_is_outside() {
+async fn the_job_of_resume_job_with_in_tenant_resumes_its_tenant_s_run_and_without_it_is_outside() {
     for mode in MODES {
         let deployment = Deployment::new("jobs", mode);
         let app = deployment.app(|app| app);
@@ -171,35 +173,36 @@ async fn a_job_with_in_tenant_resumes_its_tenant_s_run_and_a_job_without_it_is_o
             .run(app, async || {
                 create_acme_and_globex().await?;
                 let id = run(tenant_id("acme"), || start(&ImportCustomers)).await?;
-                let carried = format!("carried {mode:?}");
-                let lost = format!("lost {mode:?}");
-                let elsewhere = format!("elsewhere {mode:?}");
+                let job = |label: &str, tenant: Option<&str>| ResumeImport {
+                    feed: ImportCustomers,
+                    run: id,
+                    label: format!("{label} {mode:?}"),
+                    tenant_id: tenant.map(tenant_id),
+                };
 
-                let job = ResumeImport {
-                    label: lost.clone(),
-                    run: id,
-                    tenant_id: None,
-                };
-                worker.job(job).await.assert_succeeded();
-                let job = ResumeImport {
-                    label: elsewhere.clone(),
-                    run: id,
-                    tenant_id: Some(tenant_id("globex")),
-                };
-                worker.job(job).await.assert_succeeded();
-                let job = ResumeImport {
-                    label: carried.clone(),
-                    run: id,
-                    tenant_id: Some(tenant_id("acme")),
-                };
-                worker.job(job).await.assert_succeeded();
+                worker
+                    .job(job("lost", None))
+                    .await
+                    .assert_failed_with::<redhaven_conveyance::Error>();
+                worker
+                    .job(job("elsewhere", Some("globex")))
+                    .await
+                    .assert_failed_with::<redhaven_conveyance::Error>();
+                worker
+                    .job(job("carried", Some("acme")))
+                    .await
+                    .assert_succeeded();
 
-                assert_eq!(outcomes_of(&lost), ["Outside { feed: \"customers\" }"]);
+                let outcomes = |label: &str| outcomes_of(&format!("{label} {mode:?}"));
+                assert_eq!(outcomes("lost"), ["Outside { feed: \"customers\" }"]);
                 assert_eq!(
-                    outcomes_of(&elsewhere),
+                    outcomes("elsewhere"),
                     ["UnknownRun { feed: \"customers\" }"]
                 );
-                assert_eq!(outcomes_of(&carried), ["(3, 2, 1)"]);
+                assert_eq!(outcomes("carried"), ["done"]);
+                let report = run(tenant_id("acme"), || resume(&ImportCustomers, id)).await?;
+                assert_eq!(counts(&report), (3, 2, 1));
+                assert_eq!(report.attempts, 1);
                 Ok(())
             })
             .await;

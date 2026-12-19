@@ -18,7 +18,7 @@ Three rules hold for each gap:
 | G-4 | Files on SFTP. | Open. |
 | G-5 | REST APIs, with pages. | Open. |
 | G-6 | Another database. | Open. |
-| G-7 | A queued job of Conveyance's own. | Stays the application's, until the framework has a generic job. |
+| G-7 | A queued job of Conveyance's own. | Partly closed: the macro. `resume_job!` writes the job for one feed. A generic `Resume<F>` waits for the framework. |
 | G-8 | The pruning of staged records. | Open. |
 | G-9 | The builder of `docs/design.md`. | Closed by decision for 0.1. |
 | G-10 | A sync that deletes what its source no longer has. | Open. |
@@ -68,10 +68,12 @@ Three rules hold for each gap:
 
 ### G-7: A queued job of Conveyance's own
 
-- **Before.** The application writes a job, such as the showcase's `ResumeImport`, whose `handle` calls `resume`.
-- **What it has now.** `start` returns the run's ID, and `resume` is safe to call from many workers at once. The README shows the job.
-- **Stays.** The job. The framework's `#[job]` needs a concrete type, and the job needs the feed's fields, which only the application knows. The job carries its tenant with the tenancy package's middleware.
-- **Done when.** The framework has a job that a package can give for any `Serialize` type, or a hook around every job. Then `redhaven_conveyance::Resume<F>` is that job.
+Partly closed: the macro.
+
+- **Before.** The application wrote a job by hand, such as the showcase's `ResumeImport`, whose `handle` called `resume`.
+- **What it has now.** `resume_job!(ResumeImport, ImportCustomers)` writes the job in the application's crate. The job holds the feed and the run's ID, and its `handle` calls `resume`. Its long form takes the job's attributes, fields of its own, the options of `#[job(..)]`, and its middleware. So the job carries its tenant with the tenancy package's middleware, which the application names, and Conveyance never names Tenantry. `tests/job.rs` runs the job with a faked queue, and `with-tenantry/tests/tenantry.rs` runs it with Tenantry's `in_tenant`.
+- **Stays.** A generic `Resume<F>`: the framework's `#[job]` needs a concrete type, and the feed is the application's. The macro writes the job's `middleware` method itself, because `#[job]` can't read a method that another crate's `macro_rules!` passes on to it. So the macro takes no `failed`, `unique_id`, or `debounce_id`, and a job that needs one is written by hand.
+- **Done when.** The framework has a job that a package can give for any `Serialize` type, or a hook around every job. Then `redhaven_conveyance::Resume<F>` is that job, and `resume_job!` writes a type alias of it. A `#[job]` whose methods resolve across crates' hygiene lets the macro pass on `failed` and the others.
 
 ### G-8: The pruning of staged records
 

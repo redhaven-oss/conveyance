@@ -9,13 +9,13 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 7] = [
-    "record", "error", "source", "input", "feed", "tenant", "run",
+const LAYERS: [&str; 8] = [
+    "record", "error", "source", "input", "feed", "tenant", "run", "job",
 ];
 
 /// The framework's surfaces and the crates of `crates/`, with the only modules that use each one,
 /// and what the others do instead.
-const SURFACES: [(&str, &[&str], &str); 8] = [
+const SURFACES: [(&str, &[&str], &str); 9] = [
     (
         "redhaven_conveyance_csv",
         &["source"],
@@ -41,6 +41,13 @@ const SURFACES: [(&str, &[&str], &str); 8] = [
         "Only `src/source.rs` starts a task: the blocking read of a file, which reads no tenant. \
          Any other task starts outside the tenant, so a run does its work in the caller's task. \
          Read the tenant with `Tenant::of` first, and pass the `Tenant` or plain values in.",
+    ),
+    (
+        "laravel::queue",
+        &["job"],
+        "Only `src/job.rs` names the queue: `resume_job!` writes the application's job, which \
+         calls `resume`. A run itself never queues work, since a queued job starts outside the \
+         tenant. The application's job carries the tenant with the tenancy package's middleware.",
     ),
     (
         "redhaven_tenant",

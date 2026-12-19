@@ -34,8 +34,9 @@
 //! [`create_tables!`]. Conveyance uses the database driver that the application's `laravel-rust`
 //! selects.
 //!
-//! A run that should go on in the background is a queued job of the application: its `handle`
-//! calls [`resume`] with the run's ID, and the job runs again when the worker fails it.
+//! A run that should go on in the background is a queued job of the application. [`resume_job!`]
+//! writes it: it holds the feed and the run's ID, and its `handle` calls [`resume`]. The job runs
+//! again when the worker fails it.
 //!
 //! # Tenants
 //!
@@ -62,7 +63,7 @@
 //!   [`Error::CentralInTenant`].
 //! - Work in no tenant and not in central is [`Error::Outside`]. A task from `tokio::spawn` or
 //!   `laravel::task::spawn` starts there, and so does a queued job on a worker. Give the job its
-//!   tenant, as with Tenantry's `in_tenant`.
+//!   tenant, with the `middleware` of [`resume_job!`] and Tenantry's `in_tenant`.
 //! - A scope that a later 1.x of `redhaven-tenant` adds is [`Error::UnknownScope`], with a tenancy
 //!   package or without one.
 //! - A tenant's ID has 1 to 63 characters. Any other ID is [`Error::InvalidTenant`].
@@ -114,6 +115,7 @@
 mod error;
 mod feed;
 mod input;
+mod job;
 mod record;
 mod run;
 mod source;
