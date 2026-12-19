@@ -247,8 +247,8 @@ impl Xlsx {
     #[must_use]
     pub fn sheet(self, name: impl Into<Arc<str>>) -> Self {
         Self {
+            workbook: self.workbook,
             sheet: Some(name.into()),
-            ..self
         }
     }
 }
