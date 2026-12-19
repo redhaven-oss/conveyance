@@ -42,7 +42,7 @@ The tests run on SQLite. `CONVEYANCE_TEST_DATABASE` names another database, as f
 | The tenant column, from `Batch::tenant` | `src/feeds.rs`, `write` |
 | The batch size | `src/feeds.rs`, `batch_size` |
 | The three tables, from `create_tables!` | `database/migrations/2026_12_19_000000_create_conveyance_tables.rs` |
-| `start`, then a queued job of the application that calls `resume` | `src/http/mod.rs`, `start`, and `src/jobs/mod.rs`, `ResumeImport` |
+| `start`, then the queued job of `resume_job!`, which calls `resume` | `src/http/mod.rs`, `start`, and `src/jobs/mod.rs`, `ResumeImport` |
 | `run` in a command, and its `Report` | `src/console/mod.rs` |
 | The audit trail of a run, in `conveyance_runs` | `src/http/mod.rs`, `show` |
 | The quarantine, with each record's errors | `src/http/mod.rs`, `quarantine` |

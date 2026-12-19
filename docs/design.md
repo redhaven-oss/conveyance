@@ -19,7 +19,7 @@ Conveyance 0.1 does:
 Conveyance 0.1 doesn't:
 
 - Read SFTP, a REST API, or another database. `Source` is the trait for each, and `ROADMAP.md` lists them.
-- Queue a run. The application's job calls `resume`, as the showcase's `ResumeImport` does. The framework has no job that a package can give with a generic feed, and a job needs the feed's fields, which only the application knows.
+- Queue a run of its own. `resume_job!` writes the application's job for one feed, in the application's crate, as the showcase's `ResumeImport` shows. Its `handle` calls `resume`. The framework has no job that a package can give with a generic feed, so there is no `Resume<F>`. The job's middleware is the application's, so Conveyance never names a tenancy package.
 - Schedule a run. The application's scheduler starts one.
 - Transform across records, such as a join or a sum. A feed's `write` gets a batch, and can do what it likes with it.
 - Delete the rows that a source no longer has. A sync that mirrors a source needs that, and `ROADMAP.md` lists it.
@@ -53,9 +53,10 @@ Conveyance 0.1 doesn't:
 | `struct Report` | What a run did: `read`, `written`, `rejected`, `attempts`. |
 | `start`, `resume`, `run` | `start` makes a run in the work's tenant and returns its ID. `resume` runs it to its end. `run` is both. |
 | `create_tables!` | Writes the migration of the three tables. |
+| `resume_job!` | Writes the application's queued job that resumes a run of one feed. |
 | `enum Error` | Each reason why Conveyance stopped work. Each message names its fix. |
 
-The code lives in seven modules, in this order of use: `record`, `error`, `source`, `input`, `feed`, `tenant`, `run`. `tests/architecture.rs` holds the order. The CSV parser is `crates/csv`, the XLSX reader is `crates/xlsx`, and the Parquet reader is `crates/parquet`. None needs anything of the framework, and `src/source.rs` is the way in to each.
+The code lives in eight modules, in this order of use: `record`, `error`, `source`, `input`, `feed`, `tenant`, `run`, `job`. `tests/architecture.rs` holds the order. The CSV parser is `crates/csv`, the XLSX reader is `crates/xlsx`, and the Parquet reader is `crates/parquet`. None needs anything of the framework, and `src/source.rs` is the way in to each.
 
 ## A run
 
@@ -84,7 +85,7 @@ Conveyance uses three items of `redhaven-tenant`:
 2. `tenancy()`, to know whether the program has a tenancy package. Without one, the tenants' work is the work of no tenant.
 3. `tenant_table!`, for each of the three tables, with the column `tenant_id`. So the tenancy package deletes a tenant's runs, staging, and quarantine with the tenant.
 
-Conveyance never enters a scope. It never calls `enter`, and `tests/architecture.rs` fails when `src/` names it. The application's tenancy package puts the work in its tenant, and a queued job carries the tenant with the package's middleware, such as Tenantry's `in_tenant`.
+Conveyance never enters a scope. It never calls `enter`, and `tests/architecture.rs` fails when `src/` names it. The application's tenancy package puts the work in its tenant, and a queued job carries the tenant with the package's middleware, such as Tenantry's `in_tenant`. `resume_job!` takes that middleware from the application, and writes the job's `middleware` method around it.
 
 A spawned task loses the tenant. `clippy.toml` bans each spawn of `laravel::task`, `tokio::task`, and `std::thread` in Conveyance's own code, and each reason names the fix: read the tenant first, with `Tenant::of::<F>()` in `src/tenant.rs`, and pass it into the task, or give a thread only plain values. A run that must go on later is a queued job of the application, with the tenancy package's middleware. `src/source.rs` has the one exception, the blocking read of a file, which gets a path and a cursor. `clippy.toml` bans `redhaven_tenant::enter` too.
 
