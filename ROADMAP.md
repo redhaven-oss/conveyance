@@ -14,7 +14,7 @@ Three rules hold for each gap:
 | --- | --- | --- |
 | G-1 | XLSX files. | Done. |
 | G-2 | Parquet files. | Done. |
-| G-3 | Files on S3. | Open. |
+| G-3 | Files on S3. | Done, with a whole download per resume. |
 | G-4 | Files on SFTP. | Open. |
 | G-5 | REST APIs, with pages. | Open. |
 | G-6 | Another database. | Open. |
@@ -44,8 +44,9 @@ Three rules hold for each gap:
 
 - **Before.** A file is a path on the server.
 - **What it has now.** `Csv::file` opens the file at each read, and seeks to the checkpoint.
-- **Stays.** Credentials. The application's `laravel::storage` disk holds them.
-- **Done when.** A CSV, XLSX, or Parquet source reads from a disk of `laravel::storage`, with a ranged read from the checkpoint. The cursor holds the object's `ETag`, and a changed object fails with `SourceChanged`. A test runs against a fake disk.
+- **Done.** `Csv::disk`, `Xlsx::disk`, and `Parquet::disk` read a file on any disk of `laravel::storage`: S3, Laravel Cloud, read-through, or local. A resume copies the file once, with `Disk::read_stream`, to a temporary local disk, and reads the copy. The cursor holds the file's length and its time of last change, and a file that changed fails with `SourceChanged`. A resume takes the feed's source once, so its reads share the copy. `tests/run.rs` runs each kind of file from a fake disk, changes the file during a resume, and changes it in place, with the same length, between resumes.
+- **Stays.** Credentials: the application's `laravel::storage` disk holds them. A ranged read and the `ETag`: the public API of `laravel::storage` has neither, so each resume downloads the whole file, and the mark is the time of last change. A file too large to download at each resume is the application's to split, or to copy to a local disk first, for `Csv::file`.
+- **Was done when.** A CSV, XLSX, or Parquet source reads from a disk of `laravel::storage`, with a ranged read from the checkpoint. The cursor holds the object's `ETag`, and a changed object fails with `SourceChanged`. A test runs against a fake disk.
 
 ### G-4: Files on SFTP
 
@@ -100,7 +101,7 @@ Partly closed: the macro.
 
 ### G-11: A change mark beyond the length
 
-- **Before.** `Csv`, `Xlsx`, and `Parquet` check the length of their file. A file that changed in place with the same length passes.
+- **Before.** `Csv`, `Xlsx`, and `Parquet` check the length of their file. A file that changed in place with the same length passes, unless it is on a disk, whose time of last change is in the cursor.
 - **What it has now.** `SourceChanged` and the length in the cursor.
 - **Stays.** A source that changes while a run reads it fails. The run doesn't restart by itself.
 - **Done when.** `Csv` stores a hash of the bytes before the checkpoint in its cursor, or the file's modification time, and a test changes one byte of a file in the middle of a run.

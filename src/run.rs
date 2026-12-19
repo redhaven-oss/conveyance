@@ -317,10 +317,11 @@ async fn advance<F: Feed>(
     id: Uuid,
     mut progress: Progress,
 ) -> laravel::Result<Report> {
+    let source = feed.source();
     loop {
         let moved = match progress.next() {
             Next::Apply => apply(feed, tenant, id, &progress).await?,
-            Next::Fetch => fetch(feed, tenant, id, &progress).await?,
+            Next::Fetch => fetch(feed, &source, tenant, id, &progress).await?,
             Next::Finish => finish::<F>(tenant, id, &progress).await?,
             Next::Done => return Ok(progress.report(id)),
         };
@@ -333,15 +334,13 @@ async fn advance<F: Feed>(
 
 async fn fetch<F: Feed>(
     feed: &F,
+    source: &F::Source,
     tenant: &Tenant,
     id: Uuid,
     progress: &Progress,
 ) -> laravel::Result<Option<Progress>> {
     let limit = feed.batch_size().max(1);
-    let read = feed
-        .source()
-        .read(progress.cursor.as_deref(), limit)
-        .await?;
+    let read = source.read(progress.cursor.as_deref(), limit).await?;
     let fetched = progress.fetched + count(read.records.len());
     let mut rows = Vec::with_capacity(read.records.len());
     for (number, record) in (progress.fetched + 1..).zip(&read.records) {

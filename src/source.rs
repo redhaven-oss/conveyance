@@ -1,6 +1,10 @@
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
+
+use laravel::config::filesystems::LocalDisk;
+use laravel::storage::NotFound;
 
 use redhaven_conveyance_csv::{Error as CsvError, Page};
 use redhaven_conveyance_parquet::{Error as ParquetError, Page as Groups, Position};
@@ -19,7 +23,10 @@ use crate::record::Record;
 ///
 /// A source gives the same records from a cursor until a run stages them. A record that changes
 /// before that is lost, or read twice. [`Csv`], [`Xlsx`], and [`Parquet`] fail a read with
-/// [`Error::SourceChanged`] when the length of their file changed.
+/// [`Error::SourceChanged`] when the length of their file changed, or, on a disk, its time of last
+/// change.
+///
+/// A resume takes the feed's source once, and reads it for each batch.
 pub trait Source: Send + Sync {
     /// Reads at most `limit` records after `cursor`.
     ///
@@ -58,7 +65,8 @@ impl Records {
     }
 }
 
-/// A CSV text with a header row: a file, or a text in memory.
+/// A CSV text with a header row: a file, a file on a disk of the application's storage, or a text
+/// in memory.
 ///
 /// Each record names its values by the header row. Its cursor is the byte position after the
 /// last record read, and the length of the text. A file whose length differs from the cursor's
@@ -68,44 +76,50 @@ impl Records {
 /// use redhaven_conveyance::Csv;
 ///
 /// let file = Csv::file("storage/app/imports/customers.csv");
+/// let stored = Csv::disk("s3", "imports/customers.csv");
 /// let text = Csv::text("Customer ID,Email\nC-1,ada@example.com\n");
 /// ```
 #[derive(Clone, Debug)]
 pub struct Csv {
-    text: Text,
-}
-
-#[derive(Clone, Debug)]
-enum Text {
-    File(PathBuf),
-    Memory(Arc<str>),
+    text: Place<Arc<str>>,
 }
 
 impl Csv {
     /// The CSV file at `path`. Each read opens the file again.
     pub fn file(path: impl Into<PathBuf>) -> Self {
         Self {
-            text: Text::File(path.into()),
+            text: Place::File(path.into()),
+        }
+    }
+
+    /// The CSV file at `path` on the disk `disk` of `laravel::storage`, such as an S3 bucket.
+    ///
+    /// A resume copies the file to a temporary file once, and reads the copy. A clone of the
+    /// source has no copy yet. The cursor holds the file's time of last change, as the disk
+    /// reports it.
+    pub fn disk(disk: impl Into<Arc<str>>, path: impl Into<Arc<str>>) -> Self {
+        Self {
+            text: Place::Disk(Stored::on(disk.into(), path.into())),
         }
     }
 
     /// A CSV text in memory.
     pub fn text(text: impl Into<Arc<str>>) -> Self {
         Self {
-            text: Text::Memory(text.into()),
+            text: Place::Memory(text.into()),
         }
     }
 }
 
 impl Source for Csv {
     async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
+        let (text, cursor, mark) = self.text.local(cursor).await?;
         let from = cursor.map(position).transpose()?;
-        let page = match &self.text {
-            Text::Memory(text) => {
+        let page = match text {
+            Local::Memory(text) => {
                 redhaven_conveyance_csv::read(Cursor::new(text.as_bytes()), start(from), limit)
             }
-            Text::File(path) => {
-                let path = path.clone();
+            Local::File(path) => {
                 let from = start(from);
                 #[expect(
                     clippy::disallowed_methods,
@@ -136,7 +150,7 @@ impl Source for Csv {
             .into());
         }
 
-        Ok(records(page))
+        Ok(marked(records(page), mark))
     }
 }
 
@@ -200,7 +214,8 @@ fn refused(error: CsvError) -> Error {
     }
 }
 
-/// A sheet of an XLSX workbook with a header row: a file, or a workbook in memory.
+/// A sheet of an XLSX workbook with a header row: a file, a file on a disk of the application's
+/// storage, or a workbook in memory.
 ///
 /// Each record names its values by the header row: the first row of the sheet with a value. A row
 /// without a value is no record. Each value is the text of its cell: a number as its shortest
@@ -213,24 +228,32 @@ fn refused(error: CsvError) -> Error {
 ///
 /// let first = Xlsx::file("storage/app/imports/customers.xlsx");
 /// let named = Xlsx::file("storage/app/imports/crm.xlsx").sheet("Customers");
+/// let stored = Xlsx::disk("s3", "imports/crm.xlsx").sheet("Customers");
 /// ```
 #[derive(Clone, Debug)]
 pub struct Xlsx {
-    workbook: Workbook,
+    workbook: Place<Arc<[u8]>>,
     sheet: Option<Arc<str>>,
-}
-
-#[derive(Clone, Debug)]
-enum Workbook {
-    File(PathBuf),
-    Memory(Arc<[u8]>),
 }
 
 impl Xlsx {
     /// The first sheet of the XLSX file at `path`. Each read opens the file again.
     pub fn file(path: impl Into<PathBuf>) -> Self {
         Self {
-            workbook: Workbook::File(path.into()),
+            workbook: Place::File(path.into()),
+            sheet: None,
+        }
+    }
+
+    /// The first sheet of the XLSX file at `path` on the disk `disk` of `laravel::storage`, such
+    /// as an S3 bucket.
+    ///
+    /// A resume copies the file to a temporary file once, and reads the copy. A clone of the
+    /// source has no copy yet. The cursor holds the file's time of last change, as the disk
+    /// reports it.
+    pub fn disk(disk: impl Into<Arc<str>>, path: impl Into<Arc<str>>) -> Self {
+        Self {
+            workbook: Place::Disk(Stored::on(disk.into(), path.into())),
             sheet: None,
         }
     }
@@ -238,7 +261,7 @@ impl Xlsx {
     /// The first sheet of an XLSX workbook in memory.
     pub fn bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
         Self {
-            workbook: Workbook::Memory(bytes.into()),
+            workbook: Place::Memory(bytes.into()),
             sheet: None,
         }
     }
@@ -256,8 +279,8 @@ impl Xlsx {
 
 impl Source for Xlsx {
     async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
+        let (workbook, cursor, mark) = self.workbook.local(cursor).await?;
         let from = cursor.map(row).transpose()?;
-        let workbook = self.workbook.clone();
         let sheet = self.sheet.clone();
         let next = from.map_or(0, |(row, _)| row);
         #[expect(
@@ -268,10 +291,10 @@ impl Source for Xlsx {
         let read = laravel::task::spawn_blocking(move || {
             let sheet = sheet.as_deref();
             match workbook {
-                Workbook::Memory(bytes) => {
+                Local::Memory(bytes) => {
                     redhaven_conveyance_xlsx::read(Cursor::new(bytes), sheet, next, limit)
                 }
-                Workbook::File(path) => {
+                Local::File(path) => {
                     let file =
                         std::fs::File::open(&path).map_err(|error| XlsxError::Unreadable {
                             message: format!("{}: {error}", path.display()),
@@ -293,7 +316,7 @@ impl Source for Xlsx {
             .into());
         }
 
-        Ok(sheet_records(page))
+        Ok(marked(sheet_records(page), mark))
     }
 }
 
@@ -343,7 +366,7 @@ fn unreadable(error: XlsxError) -> Error {
     Error::Unreadable { record: 0, message }
 }
 
-/// A Parquet file: a file, or a file in memory.
+/// A Parquet file: a file, a file on a disk of the application's storage, or a file in memory.
 ///
 /// Each record names its values by the file's columns. Each value is the text of its column's
 /// value: a number as its decimal, a decimal with its scale, a date, a time, and a timestamp as
@@ -356,38 +379,44 @@ fn unreadable(error: XlsxError) -> Error {
 /// use redhaven_conveyance::Parquet;
 ///
 /// let file = Parquet::file("storage/app/imports/customers.parquet");
+/// let stored = Parquet::disk("s3", "imports/customers.parquet");
 /// ```
 #[derive(Clone, Debug)]
 pub struct Parquet {
-    file: Columns,
-}
-
-#[derive(Clone, Debug)]
-enum Columns {
-    File(PathBuf),
-    Memory(Arc<[u8]>),
+    file: Place<Arc<[u8]>>,
 }
 
 impl Parquet {
     /// The Parquet file at `path`. Each read opens the file again.
     pub fn file(path: impl Into<PathBuf>) -> Self {
         Self {
-            file: Columns::File(path.into()),
+            file: Place::File(path.into()),
+        }
+    }
+
+    /// The Parquet file at `path` on the disk `disk` of `laravel::storage`, such as an S3 bucket.
+    ///
+    /// A resume copies the file to a temporary file once, and reads the copy. A clone of the
+    /// source has no copy yet. The cursor holds the file's time of last change, as the disk
+    /// reports it.
+    pub fn disk(disk: impl Into<Arc<str>>, path: impl Into<Arc<str>>) -> Self {
+        Self {
+            file: Place::Disk(Stored::on(disk.into(), path.into())),
         }
     }
 
     /// A Parquet file in memory.
     pub fn bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
         Self {
-            file: Columns::Memory(bytes.into()),
+            file: Place::Memory(bytes.into()),
         }
     }
 }
 
 impl Source for Parquet {
     async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
+        let (file, cursor, mark) = self.file.local(cursor).await?;
         let from = cursor.map(group).transpose()?;
-        let file = self.file.clone();
         let position = from.map_or_else(Position::default, |(position, _)| position);
         #[expect(
             clippy::disallowed_methods,
@@ -395,10 +424,8 @@ impl Source for Parquet {
                       the file and the position"
         )]
         let read = laravel::task::spawn_blocking(move || match file {
-            Columns::Memory(bytes) => {
-                redhaven_conveyance_parquet::read_bytes(bytes, position, limit)
-            }
-            Columns::File(path) => {
+            Local::Memory(bytes) => redhaven_conveyance_parquet::read_bytes(bytes, position, limit),
+            Local::File(path) => {
                 let file =
                     std::fs::File::open(&path).map_err(|error| ParquetError::Unreadable {
                         message: format!("{}: {error}", path.display()),
@@ -419,7 +446,7 @@ impl Source for Parquet {
             .into());
         }
 
-        Ok(group_records(page))
+        Ok(marked(group_records(page), mark))
     }
 }
 
@@ -468,9 +495,186 @@ fn not_parquet(error: ParquetError) -> Error {
     }
 }
 
+#[derive(Clone, Debug)]
+enum Place<M> {
+    File(PathBuf),
+    Memory(M),
+    Disk(Stored),
+}
+
+enum Local<M> {
+    File(PathBuf),
+    Memory(M),
+}
+
+impl<M: Clone> Place<M> {
+    async fn local<'a>(
+        &self,
+        cursor: Option<&'a str>,
+    ) -> laravel::Result<(Local<M>, Option<&'a str>, Option<Arc<str>>)> {
+        match self {
+            Self::File(path) => Ok((Local::File(path.clone()), cursor, None)),
+            Self::Memory(memory) => Ok((Local::Memory(memory.clone()), cursor, None)),
+            Self::Disk(stored) => {
+                let copy = stored.copy().await?;
+                let cursor = cursor.map(|cursor| copy.unmarked(cursor)).transpose()?;
+                Ok((
+                    Local::File(copy.path.clone()),
+                    cursor,
+                    Some(Arc::clone(&copy.mark)),
+                ))
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Stored {
+    disk: Arc<str>,
+    path: Arc<str>,
+    copy: Arc<Mutex<Option<Arc<Copy>>>>,
+}
+
+#[derive(Debug)]
+struct Copy {
+    path: PathBuf,
+    mark: Arc<str>,
+    _directory: tempfile::TempDir,
+}
+
+impl Clone for Stored {
+    fn clone(&self) -> Self {
+        Self::on(Arc::clone(&self.disk), Arc::clone(&self.path))
+    }
+}
+
+impl Stored {
+    fn on(disk: Arc<str>, path: Arc<str>) -> Self {
+        Self {
+            disk,
+            path,
+            copy: Arc::default(),
+        }
+    }
+
+    async fn copy(&self) -> laravel::Result<Arc<Copy>> {
+        let copied = self.copy.lock().ok().and_then(|copy| copy.clone());
+        if let Some(copy) = copied {
+            return Ok(copy);
+        }
+        let file = laravel::storage::disk(&self.disk)?
+            .read_stream(&self.path)
+            .await
+            .map_err(|error| match error.downcast_ref::<NotFound>() {
+                Some(_) => Error::Unreadable {
+                    record: 0,
+                    message: format!("the disk \"{}\" has no file \"{}\"", self.disk, self.path),
+                }
+                .into(),
+                None => error,
+            })?;
+        let mark = file
+            .metadata
+            .last_modified
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .map_or_else(|| "-".to_owned(), |since| since.as_nanos().to_string());
+        let directory = tempfile::tempdir()?;
+        laravel::storage::build(LocalDisk::new(directory.path()))?
+            .write_stream("copy", file.stream)
+            .await?;
+        let copy = Arc::new(Copy {
+            path: directory.path().join("copy"),
+            mark: mark.into(),
+            _directory: directory,
+        });
+        if let Ok(mut slot) = self.copy.lock() {
+            *slot = Some(Arc::clone(&copy));
+        }
+        Ok(copy)
+    }
+}
+
+impl Copy {
+    fn unmarked<'a>(&self, cursor: &'a str) -> Result<&'a str, Error> {
+        let (cursor, mark) = cursor
+            .rsplit_once('@')
+            .ok_or_else(|| Error::InvalidCursor {
+                cursor: cursor.to_owned(),
+            })?;
+        if mark != &*self.mark {
+            return Err(Error::SourceChanged {
+                change: format!(
+                    "its time of last change was {mark}, and is {}, in nanoseconds since 1970",
+                    self.mark
+                ),
+            });
+        }
+        Ok(cursor)
+    }
+}
+
+fn marked(records: Records, mark: Option<Arc<str>>) -> Records {
+    match mark {
+        Some(mark) => Records {
+            records: records.records,
+            cursor: format!("{}@{mark}", records.cursor),
+            end: records.end,
+        },
+        None => records,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn copy(mark: &str) -> Copy {
+        let directory = tempfile::tempdir().unwrap();
+        Copy {
+            path: directory.path().join("copy"),
+            mark: mark.into(),
+            _directory: directory,
+        }
+    }
+
+    #[test]
+    fn the_cursor_of_a_copy_ends_with_its_mark() {
+        let read = marked(
+            Records::new(vec![Record::new([("a", "1")])], "12/40".into(), true),
+            Some("1734630000123456789".into()),
+        );
+
+        assert_eq!(read.cursor, "12/40@1734630000123456789");
+        assert_eq!(read.records, [Record::new([("a", "1")])]);
+        assert!(read.end);
+        assert_eq!(
+            copy("1734630000123456789").unmarked(&read.cursor).ok(),
+            Some("12/40")
+        );
+        assert_eq!(copy("-").unmarked("12/40@-").ok(), Some("12/40"));
+        assert_eq!(copy("5").unmarked("a@b@5").ok(), Some("a@b"));
+    }
+
+    #[test]
+    fn a_cursor_without_a_mark_is_kept_as_it_is() {
+        let read = marked(Records::new(Vec::new(), "12/40".into(), false), None);
+
+        assert_eq!(read.cursor, "12/40");
+        assert!(!read.end);
+    }
+
+    #[test]
+    fn a_copy_of_another_mark_is_a_change_of_the_source() {
+        let error = copy("6").unmarked("12/40@5").unwrap_err();
+
+        assert!(
+            matches!(&error, Error::SourceChanged { change } if change == "its time of last change was 5, and is 6, in nanoseconds since 1970"),
+            "{error:?}"
+        );
+        assert!(
+            matches!(copy("6").unmarked("12/40"), Err(Error::InvalidCursor { cursor }) if cursor == "12/40"),
+        );
+    }
 
     #[test]
     fn a_cursor_of_a_parquet_file_is_a_row_group_a_row_and_the_length_of_the_file() {
