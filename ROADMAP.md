@@ -13,7 +13,7 @@ Three rules hold for each gap:
 | Gap | What it is | Conveyance's part |
 | --- | --- | --- |
 | G-1 | XLSX files. | Done. |
-| G-2 | Parquet files. | Open. |
+| G-2 | Parquet files. | Done. |
 | G-3 | Files on S3. | Open. |
 | G-4 | Files on SFTP. | Open. |
 | G-5 | REST APIs, with pages. | Open. |
@@ -37,7 +37,8 @@ Three rules hold for each gap:
 - **Before.** No Parquet.
 - **What it has now.** As G-1.
 - **Stays.** Nested columns. A record's values are text, so a list or a struct column is its JSON text.
-- **Done when.** `Parquet::file(path)` reads row groups, and its cursor is the row group and the row. A record's values are each column's value as text. A test resumes after each row group.
+- **Done.** `Parquet::file` and `Parquet::bytes`, in `src/source.rs`, with the reader in `crates/parquet`, on the `parquet` crate without Arrow. `tests/run.rs` runs the customers' import from a Parquet file, from a file and from memory, with the rows and quarantine of the CSV, and stops a run at each statement: it resumes from the start of each row group.
+- **Was done when.** `Parquet::file(path)` reads row groups, and its cursor is the row group and the row. A record's values are each column's value as text. A test resumes after each row group.
 
 ### G-3: Files on S3
 
@@ -99,7 +100,7 @@ Partly closed: the macro.
 
 ### G-11: A change mark beyond the length
 
-- **Before.** `Csv` and `Xlsx` check the length of their file. A file that changed in place with the same length passes.
+- **Before.** `Csv`, `Xlsx`, and `Parquet` check the length of their file. A file that changed in place with the same length passes.
 - **What it has now.** `SourceChanged` and the length in the cursor.
 - **Stays.** A source that changes while a run reads it fails. The run doesn't restart by itself.
 - **Done when.** `Csv` stores a hash of the bytes before the checkpoint in its cursor, or the file's modification time, and a test changes one byte of a file in the middle of a run.

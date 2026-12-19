@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use redhaven_conveyance_csv::{Error as CsvError, Page};
+use redhaven_conveyance_parquet::{Error as ParquetError, Page as Groups, Position};
 use redhaven_conveyance_xlsx::{Error as XlsxError, Page as Sheet};
 
 use crate::error::Error;
@@ -17,7 +18,7 @@ use crate::record::Record;
 /// once they are staged.
 ///
 /// A source gives the same records from a cursor until a run stages them. A record that changes
-/// before that is lost, or read twice. [`Csv`] and [`Xlsx`] fail a read with
+/// before that is lost, or read twice. [`Csv`], [`Xlsx`], and [`Parquet`] fail a read with
 /// [`Error::SourceChanged`] when the length of their file changed.
 pub trait Source: Send + Sync {
     /// Reads at most `limit` records after `cursor`.
@@ -342,9 +343,164 @@ fn unreadable(error: XlsxError) -> Error {
     Error::Unreadable { record: 0, message }
 }
 
+/// A Parquet file: a file, or a file in memory.
+///
+/// Each record names its values by the file's columns. Each value is the text of its column's
+/// value: a number as its decimal, a decimal with its scale, a date, a time, and a timestamp as
+/// ISO 8601, bytes as base64, a list, a map, or a struct as its JSON text, and a null as an empty
+/// value. Its cursor is the row group and the row after the last record read, and the length of
+/// the file. A read decodes only the row groups of its records. A file whose length differs from
+/// the cursor's fails the read with [`Error::SourceChanged`].
+///
+/// ```
+/// use redhaven_conveyance::Parquet;
+///
+/// let file = Parquet::file("storage/app/imports/customers.parquet");
+/// ```
+#[derive(Clone, Debug)]
+pub struct Parquet {
+    file: Columns,
+}
+
+#[derive(Clone, Debug)]
+enum Columns {
+    File(PathBuf),
+    Memory(Arc<[u8]>),
+}
+
+impl Parquet {
+    /// The Parquet file at `path`. Each read opens the file again.
+    pub fn file(path: impl Into<PathBuf>) -> Self {
+        Self {
+            file: Columns::File(path.into()),
+        }
+    }
+
+    /// A Parquet file in memory.
+    pub fn bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
+        Self {
+            file: Columns::Memory(bytes.into()),
+        }
+    }
+}
+
+impl Source for Parquet {
+    async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
+        let from = cursor.map(group).transpose()?;
+        let file = self.file.clone();
+        let position = from.map_or_else(Position::default, |(position, _)| position);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the read needs no tenant: the run read it before, and the thread gets only \
+                      the file and the position"
+        )]
+        let read = laravel::task::spawn_blocking(move || match file {
+            Columns::Memory(bytes) => {
+                redhaven_conveyance_parquet::read_bytes(bytes, position, limit)
+            }
+            Columns::File(path) => {
+                let file =
+                    std::fs::File::open(&path).map_err(|error| ParquetError::Unreadable {
+                        message: format!("{}: {error}", path.display()),
+                    })?;
+                redhaven_conveyance_parquet::read(file, position, limit)
+            }
+        });
+        let page = read.await?.map_err(not_parquet)?;
+        if let Some((_, length)) = from
+            && length != page.length
+        {
+            return Err(Error::SourceChanged {
+                change: format!(
+                    "its length was {length} bytes, and is {} bytes",
+                    page.length
+                ),
+            }
+            .into());
+        }
+
+        Ok(group_records(page))
+    }
+}
+
+fn group(cursor: &str) -> Result<(Position, u64), Error> {
+    let invalid = || Error::InvalidCursor {
+        cursor: cursor.to_owned(),
+    };
+    let mut parts = cursor.split('/');
+    let (Some(group), Some(row), Some(length), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid());
+    };
+    let group = group.parse().map_err(|_| invalid())?;
+    let row = row.parse().map_err(|_| invalid())?;
+    let length = length.parse().map_err(|_| invalid())?;
+    Ok((Position { group, row }, length))
+}
+
+fn group_records(page: Groups) -> Records {
+    let Groups {
+        headers,
+        records,
+        next,
+        end,
+        length,
+    } = page;
+
+    Records {
+        records: named(&headers, records),
+        cursor: format!("{}/{}/{length}", next.group, next.row),
+        end,
+    }
+}
+
+fn not_parquet(error: ParquetError) -> Error {
+    match error {
+        ParquetError::Unreadable { message } => Error::Unreadable { record: 0, message },
+        ParquetError::PastTheEnd { position, groups } => Error::SourceChanged {
+            change: format!(
+                "the run read up to row {} of row group {}, and the source has {groups} row groups \
+                 now",
+                position.row, position.group
+            ),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cursor_of_a_parquet_file_is_a_row_group_a_row_and_the_length_of_the_file() {
+        assert_eq!(
+            group("2/1/40").ok(),
+            Some((Position { group: 2, row: 1 }, 40))
+        );
+        for other in [
+            "", "2", "2/1", "2/1/", "/1/40", "2//40", "a/1/40", "2/a/40", "2/1/a", "2/1/40/1",
+            "-1/1/40",
+        ] {
+            assert!(
+                matches!(group(other), Err(Error::InvalidCursor { cursor }) if cursor == other),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_position_past_the_end_of_a_parquet_file_is_a_change_of_the_source() {
+        let error = not_parquet(ParquetError::PastTheEnd {
+            position: Position { group: 3, row: 1 },
+            groups: 2,
+        });
+
+        assert!(
+            matches!(&error, Error::SourceChanged { change } if change == "the run read up to row 1 of row group 3, and the source has 2 row groups now"),
+            "{error:?}"
+        );
+    }
 
     #[test]
     fn a_cursor_of_a_sheet_is_a_row_and_the_length_of_the_file() {
