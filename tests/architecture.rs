@@ -14,8 +14,8 @@ const LAYERS: [&str; 7] = [
 ];
 
 /// The framework's surfaces and the crates of `crates/`, with the only modules that use each one,
-/// and what the others do instead.
-const SURFACES: [(&str, &[&str], &str); 10] = [
+/// and what the others do instead. A path is on the longest surface that it starts with.
+const SURFACES: [(&str, &[&str], &str); 12] = [
     (
         "redhaven_conveyance_csv",
         &["source"],
@@ -59,6 +59,18 @@ const SURFACES: [(&str, &[&str], &str); 10] = [
         &["tenant"],
         "Only `src/tenant.rs` reads `redhaven-tenant`: where the work is, and whether the program \
          has a tenancy package. Add what you need to it, and give the other modules its `Tenant`.",
+    ),
+    (
+        "laravel::storage",
+        &["source"],
+        "Only `src/source.rs` reaches the application's storage: it copies the file of a source on \
+         a disk. Add what you need to its `Stored`, and give the other modules its `Records`.",
+    ),
+    (
+        "laravel::config::filesystems::LocalDisk",
+        &["source"],
+        "Only `src/source.rs` builds a local disk: the temporary disk of a file's copy, which reads \
+         no config. Add what you need to its `Stored`.",
     ),
     (
         "laravel::config",
@@ -125,11 +137,16 @@ fn only_its_owners_use_each_framework_surface() {
     for (module, paths) in &source.modules {
         for (path, line) in paths {
             let path = path.join("::");
-            for (surface, owners, why) in SURFACES {
-                let on_surface = path == surface || path.starts_with(&format!("{surface}::"));
-                if on_surface && !owners.contains(&module.as_str()) {
-                    broken.push(format!("src/{module}.rs:{line} uses `{surface}`. {why}"));
-                }
+            let on = SURFACES
+                .iter()
+                .filter(|(surface, ..)| {
+                    path == *surface || path.starts_with(&format!("{surface}::"))
+                })
+                .max_by_key(|(surface, ..)| surface.len());
+            if let Some((surface, owners, why)) = on
+                && !owners.contains(&module.as_str())
+            {
+                broken.push(format!("src/{module}.rs:{line} uses `{surface}`. {why}"));
             }
         }
     }

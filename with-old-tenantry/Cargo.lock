@@ -3098,6 +3098,7 @@ dependencies = [
  "redhaven-tenant",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 
