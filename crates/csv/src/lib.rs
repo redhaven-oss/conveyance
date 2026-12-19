@@ -105,10 +105,8 @@ pub fn read<R: Read + Seek>(mut text: R, from: u64, limit: usize) -> Result<Page
         .map(str::to_owned)
         .collect();
     let mut start = reader.position().clone();
-    if from > start.byte() {
-        start.set_byte(from);
-        reader.seek(start).map_err(|error| unreadable(0, &error))?;
-    }
+    start.set_byte(from.max(start.byte()));
+    reader.seek(start).map_err(|error| unreadable(0, &error))?;
 
     let mut records = Vec::new();
     let mut record = csv::StringRecord::new();
@@ -219,6 +217,15 @@ mod tests {
         let page = read(Cursor::new("a,b\n1\n1,2,3\n"), 0, 5).unwrap();
 
         assert_eq!(page.records, [vec!["1"], vec!["1", "2", "3"]]);
+    }
+
+    #[test]
+    fn a_read_at_the_end_of_the_text_has_no_records_and_ends() {
+        let length = TEXT.len() as u64;
+        let page = read(Cursor::new(TEXT), length, 1).unwrap();
+
+        assert_eq!(page.records, Vec::<Vec<String>>::new());
+        assert_eq!((page.next, page.end, page.length), (length, true, length));
     }
 
     #[test]
