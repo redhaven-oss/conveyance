@@ -1,0 +1,321 @@
+#![allow(
+    dead_code,
+    unused_imports,
+    reason = "each test file uses a part of this module"
+)]
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use laravel::config::database::ConnectionConfig;
+use laravel::db::{self, Values, col, values};
+use laravel::foundation::ApplicationBuilder;
+use laravel::testing::prelude::*;
+use redhaven_conveyance::{Batch, Csv, Feed, Record};
+use redhaven_tenant::{Current, Id};
+use serde_json::{Value, json};
+
+pub mod deployment;
+
+laravel::db::migrations!(pub fn migrations = "tests/migrations");
+
+/// An application with one database, which has Conveyance's tables and `customers`.
+pub fn create() -> Application {
+    configure().refresh_database().create()
+}
+
+pub fn configure() -> ApplicationBuilder {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_migrations(migrations())
+        .with_config(|config, _| {
+            config.database.default = "app".into();
+            config.database.add_connection("app", database());
+        })
+}
+
+/// The database of the application. `CONVEYANCE_TEST_DATABASE` holds the URL of a PostgreSQL,
+/// MySQL, or MariaDB database. Without it, the connection gets a new, empty SQLite database.
+pub fn database() -> ConnectionConfig {
+    match std::env::var("CONVEYANCE_TEST_DATABASE") {
+        Ok(url) => ConnectionConfig::new(url),
+        Err(_) => memory(),
+    }
+}
+
+/// A new, empty SQLite database in memory. Each connection of a pool would have its own, so the
+/// pool has one.
+pub fn memory() -> ConnectionConfig {
+    let mut connection = ConnectionConfig::new("sqlite::memory:");
+    connection.max_connections = 1;
+    connection
+}
+
+/// Runs `work` in `scope`, as a tenancy package does. Conveyance itself never enters a scope.
+pub async fn within<T>(scope: Current, work: impl Future<Output = T>) -> T {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test enters each scope, as a tenancy package does"
+    )]
+    redhaven_tenant::enter(scope, work).await
+}
+
+pub fn tenant(id: &str) -> Current {
+    Current::Tenant(Id::from(id))
+}
+
+/// The input of a customer: what a record of the customers' CSV fills.
+#[laravel::input]
+pub struct CustomerInput {
+    #[validate(required, max_length(64))]
+    pub external_id: String,
+    #[validate(required, email)]
+    pub email: String,
+    #[validate(required, max_length(255))]
+    pub name: String,
+    #[validate(between(1, 10_000))]
+    pub seats: i64,
+}
+
+/// The CSV of the customers of a CRM's export, as a feed reads it.
+pub const CUSTOMERS: &str = "\
+Customer ID,Email,Name,Seats
+C-1,ada@example.com,Ada Lovelace,12
+C-2,grace@example.com,Grace Hopper,3
+C-3,not an email,Edsger Dijkstra,4
+C-4,barbara@example.com,Barbara Liskov,many
+C-5,ken@example.com,Ken Thompson,0
+C-1,ada@analytical.example,Ada Lovelace,14
+";
+
+/// The customers of a CSV text, upserted by their external ID.
+pub struct ImportCustomers {
+    pub text: &'static str,
+    pub batch: usize,
+}
+
+impl ImportCustomers {
+    pub fn of(text: &'static str) -> Self {
+        Self { text, batch: 2 }
+    }
+}
+
+impl Feed for ImportCustomers {
+    const NAME: &'static str = "customers";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::text(self.text)
+    }
+
+    fn input(&self, record: &Record) -> Value {
+        json!({
+            "external_id": record.text("Customer ID"),
+            "email": record.text("Email"),
+            "name": record.text("Name"),
+            "seats": record.number("Seats"),
+        })
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await
+    }
+
+    fn batch_size(&self) -> usize {
+        self.batch
+    }
+}
+
+/// The customers of the platform, of no tenant: a central feed.
+pub struct ImportPlans {
+    pub text: &'static str,
+}
+
+impl Feed for ImportPlans {
+    const NAME: &'static str = "plans";
+    const CENTRAL: bool = true;
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::text(self.text)
+    }
+
+    fn input(&self, record: &Record) -> Value {
+        ImportCustomers::of(self.text).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await
+    }
+}
+
+/// Upserts the last customer of each external ID of the batch, with the batch's tenant.
+pub async fn write_customers(rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+    let tenant = batch.tenant().unwrap_or_default();
+    let mut last = BTreeMap::new();
+    for row in rows {
+        last.insert(row.external_id.clone(), row);
+    }
+    let rows: Vec<Values> = last
+        .into_values()
+        .map(|row| {
+            values! {
+                tenant_id: tenant,
+                external_id: row.external_id,
+                email: row.email,
+                name: row.name,
+                seats: row.seats,
+            }
+        })
+        .collect();
+    db::table("customers")
+        .upsert(
+            rows,
+            ["tenant_id", "external_id"],
+            ["email", "name", "seats"],
+        )
+        .await?;
+    Ok(())
+}
+
+/// The tenant, the external ID, the email, and the seats of each customer, in the order of the
+/// tenants and the IDs.
+pub async fn customers() -> laravel::Result<Vec<(String, String, String, i64)>> {
+    db::table("customers")
+        .select(["tenant_id", "external_id", "email", "seats"])
+        .order_by("tenant_id")
+        .order_by("external_id")
+        .get()
+        .await
+}
+
+/// A row of `customers`.
+pub fn customer(tenant: &str, id: &str, email: &str, seats: i64) -> (String, String, String, i64) {
+    (tenant.to_owned(), id.to_owned(), email.to_owned(), seats)
+}
+
+/// The tenant, the status, and the counts of each run: fetched, applied, written, and rejected.
+pub async fn runs() -> laravel::Result<Vec<(String, String, i64, i64, i64, i64)>> {
+    db::table("conveyance_runs")
+        .select([
+            "tenant_id",
+            "status",
+            "fetched",
+            "applied",
+            "written",
+            "rejected",
+        ])
+        .order_by("tenant_id")
+        .order_by("id")
+        .get()
+        .await
+}
+
+/// The tenant and the number of each record in the quarantine, with the fields of its errors.
+pub async fn quarantine() -> laravel::Result<Vec<(String, i64, Vec<String>)>> {
+    let rows: Vec<(String, i64, Value)> = db::table("conveyance_quarantine")
+        .select(["tenant_id", "number", "errors"])
+        .order_by("tenant_id")
+        .order_by("number")
+        .get()
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(tenant, number, errors)| {
+            let fields = errors.as_object().unwrap().keys().cloned().collect();
+            (tenant, number, fields)
+        })
+        .collect())
+}
+
+/// The tenant and the number of each staged record.
+pub async fn staged() -> laravel::Result<Vec<(String, i64)>> {
+    db::table("conveyance_staging")
+        .select(["tenant_id", "number"])
+        .order_by("tenant_id")
+        .order_by("number")
+        .get()
+        .await
+}
+
+/// The SQL of each statement that tries to reach the database from now on, and each transaction
+/// or savepoint that tries to start. The hooks run before the database, so a statement that fails
+/// is here too.
+pub fn attempts() -> Arc<Mutex<Vec<String>>> {
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    db::manager().before_executing({
+        let attempts = Arc::clone(&attempts);
+        move |query| {
+            attempts.lock().unwrap().push(query.sql.clone());
+            Ok(())
+        }
+    });
+    db::manager().before_starting_transaction({
+        let attempts = Arc::clone(&attempts);
+        move |connection, level| {
+            let transaction = format!("a transaction of `{connection}` at level {level}");
+            attempts.lock().unwrap().push(transaction);
+            Ok(())
+        }
+    });
+    attempts
+}
+
+/// The error of a statement that an outage stopped.
+#[derive(Debug, thiserror::Error)]
+#[error("the test stopped this statement")]
+pub struct Outage;
+
+/// Stops the statement `at` from now on, counted from 0, and each later one while `rest` is true,
+/// before they reach the database, as an outage does. The outage lasts until its `end`.
+pub fn outage(at: usize, rest: bool) -> Outages {
+    let outages = Outages {
+        seen: Arc::new(Mutex::new(0)),
+        over: Arc::new(AtomicBool::new(false)),
+    };
+    db::manager().before_executing({
+        let seen = Arc::clone(&outages.seen);
+        let over = Arc::clone(&outages.over);
+        move |_| {
+            if over.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let mut seen = seen.lock().unwrap();
+            let this = *seen;
+            *seen += 1;
+            if this == at || (rest && this > at) {
+                return Err(Outage.into());
+            }
+            Ok(())
+        }
+    });
+    outages
+}
+
+/// An outage of [`outage`].
+pub struct Outages {
+    seen: Arc<Mutex<usize>>,
+    over: Arc<AtomicBool>,
+}
+
+impl Outages {
+    /// How many statements the outage saw.
+    pub fn seen(&self) -> usize {
+        *self.seen.lock().unwrap()
+    }
+
+    /// Ends the outage: each later statement reaches the database.
+    pub fn end(&self) {
+        self.over.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The Conveyance error in `error`.
+pub fn conveyance(error: &laravel::Error) -> &redhaven_conveyance::Error {
+    error
+        .downcast_ref::<redhaven_conveyance::Error>()
+        .unwrap_or_else(|| panic!("a Conveyance error, not: {error}"))
+}

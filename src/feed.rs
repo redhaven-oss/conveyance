@@ -1,0 +1,171 @@
+use laravel::str::Uuid;
+use serde_json::Value;
+
+use crate::input::Input;
+use crate::record::Record;
+use crate::source::Source;
+
+const BATCH: usize = 500;
+
+/// A declared sync: where its records come from, how each becomes an input, and how a batch of
+/// valid inputs is written to the application's models.
+///
+/// A feed is a plain struct that implements this trait. Its fields are what one sync needs, such
+/// as the path of a file. A run is one pass of a feed over its source, from [`start`](crate::start)
+/// and [`resume`](crate::resume).
+///
+/// ```
+/// use laravel::db::{self, values};
+/// use redhaven_conveyance::{Batch, Csv, Feed, Record};
+/// use serde_json::{Value, json};
+///
+/// #[laravel::input]
+/// struct CustomerInput {
+///     #[validate(required, max_length(64))]
+///     external_id: String,
+///     #[validate(required, email)]
+///     email: String,
+///     #[validate(between(1, 10_000))]
+///     seats: i64,
+/// }
+///
+/// struct ImportCustomers {
+///     path: String,
+/// }
+///
+/// impl Feed for ImportCustomers {
+///     const NAME: &'static str = "customers";
+///     type Source = Csv;
+///     type Input = CustomerInput;
+///
+///     fn source(&self) -> Csv {
+///         Csv::file(&self.path)
+///     }
+///
+///     fn input(&self, record: &Record) -> Value {
+///         json!({
+///             "external_id": record.text("Customer ID"),
+///             "email": record.text("Email"),
+///             "seats": record.number("Seats"),
+///         })
+///     }
+///
+///     async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+///         let mut last = std::collections::BTreeMap::new();
+///         for row in rows {
+///             last.insert(row.external_id.clone(), row);
+///         }
+///         let tenant = batch.tenant().unwrap_or_default();
+///         let rows: Vec<_> = last
+///             .into_values()
+///             .map(|row| {
+///                 values! {
+///                     tenant_id: tenant,
+///                     external_id: row.external_id,
+///                     email: row.email,
+///                     seats: row.seats,
+///                 }
+///             })
+///             .collect();
+///         db::table("customers")
+///             .upsert(rows, ["tenant_id", "external_id"], ["email", "seats"])
+///             .await?;
+///         Ok(())
+///     }
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a feed",
+    label = "expected a feed",
+    note = "implement `redhaven_conveyance::Feed` for `{Self}`"
+)]
+pub trait Feed: Send + Sync + 'static {
+    /// The stored name of the feed, such as `"customers"`. Each run keeps it, so a change of the
+    /// name hides the feed's runs.
+    const NAME: &'static str;
+
+    /// Whether the feed is central: it belongs to the platform, and to no tenant. It is `false` by
+    /// default, so each tenant has its own runs of the feed.
+    ///
+    /// It counts only in a program with a tenancy package. There, a central feed runs only in
+    /// central, and each other feed only in a tenant. The [crate docs](crate#tenants) give the
+    /// whole rule.
+    const CENTRAL: bool = false;
+
+    /// Where the records come from.
+    type Source: Source;
+
+    /// The struct that each record fills, and whose rules validate it: a `#[laravel::input]`
+    /// struct.
+    type Input: Input;
+
+    /// The source of a run. Each read of the run calls it.
+    fn source(&self) -> Self::Source;
+
+    /// The JSON that a record's input decodes from. By default, it is [`Record::to_json`]: each
+    /// value as a string, by its name.
+    fn input(&self, record: &Record) -> Value {
+        record.to_json()
+    }
+
+    /// Writes a batch of valid inputs to the application's models, as with a model's `upsert`.
+    ///
+    /// The rows are in the order of their records. Two rows of a batch can have one key, as when a
+    /// file has a customer twice. One upsert of both fails on PostgreSQL, so keep the last row of
+    /// each key, as the example of [`Feed`] does.
+    ///
+    /// It runs in the transaction that moves the run's checkpoint past the batch. So a batch that
+    /// fails moves nothing, and a resume gives the same rows again. A batch is written once: a
+    /// second worker of the same run finds the checkpoint moved, and writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Its own error, or the database's. The run stops, and a resume writes the batch again.
+    fn write(
+        &self,
+        rows: Vec<Self::Input>,
+        batch: &Batch,
+    ) -> impl Future<Output = laravel::Result<()>> + Send;
+
+    /// How many records a read takes, and how many rows a write gets at most. It is 500 by
+    /// default, and 1 at least.
+    fn batch_size(&self) -> usize {
+        BATCH
+    }
+}
+
+/// What a [`Feed::write`] needs to know of its batch.
+#[derive(Debug)]
+pub struct Batch {
+    tenant: Option<String>,
+    run: Uuid,
+    first: u64,
+}
+
+impl Batch {
+    pub(crate) fn of(tenant: Option<String>, run: Uuid, first: u64) -> Self {
+        Self { tenant, run, first }
+    }
+
+    /// The ID of the run's tenant, or `None` for a run of no tenant.
+    ///
+    /// A write to a table that tenants share sets its tenant column to this ID, since a model's
+    /// `upsert` runs no hooks. A tenant's own database needs no such column.
+    #[must_use]
+    pub fn tenant(&self) -> Option<&str> {
+        self.tenant.as_deref()
+    }
+
+    /// The ID of the run.
+    #[must_use]
+    pub fn run(&self) -> Uuid {
+        self.run
+    }
+
+    /// The number of the first record of the batch in its source, from 1. The rows of the batch
+    /// are the valid ones of the records from there, in order.
+    #[must_use]
+    pub fn first(&self) -> u64 {
+        self.first
+    }
+}

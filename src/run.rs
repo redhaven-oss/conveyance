@@ -1,0 +1,553 @@
+use laravel::db::{self, col, values};
+use laravel::str::Uuid;
+use serde_json::Value;
+
+use crate::error::Error;
+use crate::feed::{Batch, Feed};
+use crate::input::{self, Checked};
+use crate::record::Record;
+use crate::source::Source;
+use crate::tenant::{COLUMN, QUARANTINE, RUNS, STAGING, Tenant};
+
+const LONGEST_NAME: usize = 128;
+const LONGEST_ERROR: usize = 2_000;
+
+/// Defines a migration's `migrate` function that creates Conveyance's three tables.
+///
+/// Put the macro alone in a migration file of the application. The application's migrations then
+/// create the tables on the database that they run on:
+///
+/// ```no_run
+/// // database/migrations/2026_12_19_000000_create_conveyance_tables.rs
+/// redhaven_conveyance::create_tables!();
+/// ```
+///
+/// `conveyance_runs` holds one row for each run, and Conveyance never deletes one. It is the
+/// audit trail of the feed:
+///
+/// | Column | Holds |
+/// | --- | --- |
+/// | `id` | The run's ID: a UUID of version 7, which sorts by the time it was made |
+/// | `tenant_id` | The ID of the run's tenant, of 63 characters at most. It is empty for a run of no tenant |
+/// | `feed` | The feed's stored name, of 128 characters at most |
+/// | `status` | `pending`, `running`, `failed`, or `done` |
+/// | `cursor` | The source's cursor after the last staged record, or `NULL` before the first read |
+/// | `exhausted` | Whether the source has no records after the cursor |
+/// | `fetched` | How many records the run staged |
+/// | `applied` | How many staged records the run applied: the checkpoint |
+/// | `written` | How many applied records their input accepted, and a write got |
+/// | `rejected` | How many applied records their input rejected, into the quarantine |
+/// | `attempts` | How many times `start` or `resume` claimed the run |
+/// | `error` | The error of the last attempt that failed, or `NULL` |
+/// | `started_at`, `updated_at`, `finished_at` | When the run started, last changed, and was done |
+///
+/// `conveyance_staging` holds each record that a run read, by its number in the source, from 1.
+/// `conveyance_quarantine` holds each record that its input rejected, with its errors.
+///
+/// Conveyance names the three tables and their column `tenant_id` to the tenancy package, through
+/// `redhaven-tenant`. So the tenancy package deletes the rows of a tenant that it deletes. The
+/// [crate docs](crate#tenants) say where the migration goes with a tenancy package.
+///
+/// The tables this macro creates never change. A later release that changes them adds a macro of
+/// its own, for a new migration file, and leaves this one as it is.
+#[macro_export]
+macro_rules! create_tables {
+    () => {
+        pub async fn migrate(tx: &mut ::laravel::db::Transaction<'_>) -> ::laravel::Result<()> {
+            let exact = match tx.driver() {
+                ::laravel::db::Driver::MySql => ::core::option::Option::Some("utf8mb4_0900_bin"),
+                ::laravel::db::Driver::MariaDb => ::core::option::Option::Some("utf8mb4_nopad_bin"),
+                _ => ::core::option::Option::None,
+            };
+            tx.schema()
+                .create("conveyance_runs", |table| {
+                    table.charset("utf8mb4");
+                    table.uuid("id").primary();
+                    for (column, length) in [("tenant_id", 63), ("feed", 128), ("status", 16)] {
+                        let column = table.string(column).length(length);
+                        if let ::core::option::Option::Some(collation) = exact {
+                            column.collation(collation);
+                        }
+                    }
+                    table.text("cursor").nullable();
+                    table.boolean("exhausted");
+                    for column in ["fetched", "applied", "written", "rejected"] {
+                        table.big_integer(column);
+                    }
+                    table.integer("attempts");
+                    table.text("error").nullable();
+                    table.timestamp("started_at");
+                    table.timestamp("updated_at");
+                    table.timestamp("finished_at").nullable();
+
+                    table.index(["tenant_id", "feed"]);
+                })
+                .await?;
+            tx.schema()
+                .create("conveyance_staging", |table| {
+                    table.charset("utf8mb4");
+                    let tenant = table.string("tenant_id").length(63);
+                    if let ::core::option::Option::Some(collation) = exact {
+                        tenant.collation(collation);
+                    }
+                    table.uuid("run_id");
+                    table.big_integer("number");
+                    table.jsonb("record");
+
+                    table.unique(["tenant_id", "run_id", "number"]);
+                })
+                .await?;
+            tx.schema()
+                .create("conveyance_quarantine", |table| {
+                    table.charset("utf8mb4");
+                    table.uuid("id").primary();
+                    for (column, length) in [("tenant_id", 63), ("feed", 128)] {
+                        let column = table.string(column).length(length);
+                        if let ::core::option::Option::Some(collation) = exact {
+                            column.collation(collation);
+                        }
+                    }
+                    table.uuid("run_id");
+                    table.big_integer("number");
+                    table.jsonb("record");
+                    table.jsonb("errors");
+                    table.timestamp("quarantined_at");
+
+                    table.unique(["tenant_id", "run_id", "number"]);
+                })
+                .await
+        }
+    };
+}
+
+/// What a run did, from [`run`], [`start`], or [`resume`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Report {
+    /// The run's ID.
+    pub run: Uuid,
+    /// How many records the run read from its source.
+    pub read: u64,
+    /// How many valid rows the feed's write got.
+    pub written: u64,
+    /// How many records their input rejected, into the quarantine.
+    pub rejected: u64,
+    /// How many times a call claimed the run, this one too.
+    pub attempts: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Progress {
+    status: String,
+    cursor: Option<String>,
+    exhausted: bool,
+    fetched: u64,
+    applied: u64,
+    written: u64,
+    rejected: u64,
+    attempts: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    Apply,
+    Fetch,
+    Finish,
+    Done,
+}
+
+impl Progress {
+    fn next(&self) -> Next {
+        if self.status == "done" {
+            Next::Done
+        } else if self.applied < self.fetched {
+            Next::Apply
+        } else if self.exhausted {
+            Next::Finish
+        } else {
+            Next::Fetch
+        }
+    }
+
+    fn report(&self, run: Uuid) -> Report {
+        Report {
+            run,
+            read: self.fetched,
+            written: self.written,
+            rejected: self.rejected,
+            attempts: self.attempts,
+        }
+    }
+}
+
+/// Starts a run of `feed`, and runs it to its end: [`start`], then [`resume`].
+///
+/// # Errors
+///
+/// As [`start`] and [`resume`].
+pub async fn run<F: Feed>(feed: &F) -> laravel::Result<Report> {
+    let id = start(feed).await?;
+    resume(feed, id).await
+}
+
+/// Starts a run of `feed` in the work's tenant, and returns its ID. It reads nothing yet.
+///
+/// Give the ID to a queued job of the application, whose `handle` calls [`resume`]. The job
+/// carries the tenant with the tenancy package's middleware, such as Tenantry's `in_tenant`.
+///
+/// # Errors
+///
+/// [`Error::InvalidName`], an error of the tenant, such as [`Error::Outside`], or the database's
+/// error.
+pub async fn start<F: Feed>(feed: &F) -> laravel::Result<Uuid> {
+    let tenant = check::<F>(feed)?;
+    let id = laravel::str::uuid7();
+    let now = laravel::now().timestamp();
+    db::table(RUNS)
+        .insert(values! {
+            id: id,
+            tenant_id: tenant.as_str(),
+            feed: F::NAME,
+            status: "pending",
+            cursor: None::<String>,
+            exhausted: false,
+            fetched: 0_i64,
+            applied: 0_i64,
+            written: 0_i64,
+            rejected: 0_i64,
+            attempts: 0_i64,
+            error: None::<String>,
+            started_at: now,
+            updated_at: now,
+        })
+        .await?;
+    Ok(id)
+}
+
+/// Runs the run `id` of `feed` from its checkpoint to its end, and returns what it did.
+///
+/// A run reads a batch of records from its source, and stages them. Then it validates each
+/// staged record, writes the valid ones with [`Feed::write`], and puts the others in the
+/// quarantine. Each step commits on its own, with the run's checkpoint. So a run that stops, at
+/// any step, resumes after the last batch that it committed, and applies each record once.
+///
+/// A run that is done returns its report, and does nothing. Two workers can resume one run at the
+/// same time: a step that finds the checkpoint moved commits nothing, and the worker reads the
+/// checkpoint again.
+///
+/// # Errors
+///
+/// [`Error::UnknownRun`], [`Error::InvalidName`], an error of the tenant, such as
+/// [`Error::Outside`], the error of the source or of the feed's write, or the database's error.
+/// The run keeps its checkpoint, and its `error` and `status` say what failed.
+pub async fn resume<F: Feed>(feed: &F, id: Uuid) -> laravel::Result<Report> {
+    let tenant = check::<F>(feed)?;
+    let progress = claim::<F>(&tenant, id).await?;
+    match advance(feed, &tenant, id, progress).await {
+        Ok(report) => Ok(report),
+        Err(error) => {
+            fail::<F>(&tenant, id, &error).await?;
+            Err(error)
+        }
+    }
+}
+
+fn check<F: Feed>(_: &F) -> Result<Tenant, Error> {
+    let name = F::NAME.chars().count();
+    if !(1..=LONGEST_NAME).contains(&name) {
+        return Err(Error::InvalidName { name: F::NAME });
+    }
+    Tenant::of::<F>()
+}
+
+fn of_the_run<F: Feed>(tenant: &Tenant, id: Uuid) -> db::Condition {
+    col("id").eq(id) & col(COLUMN).eq(tenant.as_str()) & col("feed").eq(F::NAME)
+}
+
+async fn claim<F: Feed>(tenant: &Tenant, id: Uuid) -> laravel::Result<Progress> {
+    db::table(RUNS)
+        .filter(of_the_run::<F>(tenant, id) & col("status").ne("done"))
+        .update(values! {
+            status: "running",
+            attempts: col("attempts") + 1,
+            updated_at: laravel::now().timestamp(),
+        })
+        .await?;
+    reread::<F>(tenant, id).await
+}
+
+async fn reread<F: Feed>(tenant: &Tenant, id: Uuid) -> laravel::Result<Progress> {
+    type Row = (String, Option<String>, bool, i64, i64, i64, i64, i64);
+    let row: Option<Row> = db::table(RUNS)
+        .select([
+            "status",
+            "cursor",
+            "exhausted",
+            "fetched",
+            "applied",
+            "written",
+            "rejected",
+            "attempts",
+        ])
+        .filter(of_the_run::<F>(tenant, id))
+        .use_write_connection()
+        .first()
+        .await?;
+    let Some((status, cursor, exhausted, fetched, applied, written, rejected, attempts)) = row
+    else {
+        return Err(Error::UnknownRun { feed: F::NAME }.into());
+    };
+    let count = |value: i64| u64::try_from(value).unwrap_or_default();
+
+    Ok(Progress {
+        status,
+        cursor,
+        exhausted,
+        fetched: count(fetched),
+        applied: count(applied),
+        written: count(written),
+        rejected: count(rejected),
+        attempts: count(attempts),
+    })
+}
+
+async fn advance<F: Feed>(
+    feed: &F,
+    tenant: &Tenant,
+    id: Uuid,
+    mut progress: Progress,
+) -> laravel::Result<Report> {
+    loop {
+        let moved = match progress.next() {
+            Next::Apply => apply(feed, tenant, id, &progress).await?,
+            Next::Fetch => fetch(feed, tenant, id, &progress).await?,
+            Next::Finish => finish::<F>(tenant, id, &progress).await?,
+            Next::Done => return Ok(progress.report(id)),
+        };
+        progress = match moved {
+            Some(moved) => moved,
+            None => reread::<F>(tenant, id).await?,
+        };
+    }
+}
+
+async fn fetch<F: Feed>(
+    feed: &F,
+    tenant: &Tenant,
+    id: Uuid,
+    progress: &Progress,
+) -> laravel::Result<Option<Progress>> {
+    let limit = feed.batch_size().max(1);
+    let read = feed
+        .source()
+        .read(progress.cursor.as_deref(), limit)
+        .await?;
+    let fetched = progress.fetched + count(read.records.len());
+    let mut rows = Vec::with_capacity(read.records.len());
+    for (number, record) in (progress.fetched + 1..).zip(&read.records) {
+        rows.push(values! {
+            tenant_id: tenant.as_str(),
+            run_id: id,
+            number: signed(number),
+            record: record.stored(),
+        });
+    }
+    let moved = Progress {
+        cursor: Some(read.cursor.clone()),
+        exhausted: read.end,
+        fetched,
+        ..progress.clone()
+    };
+    let staged = db::transaction(async |_| {
+        let claimed = db::table(RUNS)
+            .filter(
+                of_the_run::<F>(tenant, id)
+                    & col("fetched").eq(signed(progress.fetched))
+                    & col("status").ne("done"),
+            )
+            .update(values! {
+                cursor: read.cursor.as_str(),
+                exhausted: read.end,
+                fetched: signed(fetched),
+                updated_at: laravel::now().timestamp(),
+            })
+            .await?;
+        if claimed == 0 {
+            return Ok(false);
+        }
+        db::table(STAGING).insert(rows).await?;
+        Ok(true)
+    })
+    .await?;
+
+    Ok(staged.then_some(moved))
+}
+
+async fn apply<F: Feed>(
+    feed: &F,
+    tenant: &Tenant,
+    id: Uuid,
+    progress: &Progress,
+) -> laravel::Result<Option<Progress>> {
+    let limit = count(feed.batch_size().max(1));
+    let staged: Vec<(i64, Value)> = db::table(STAGING)
+        .select(["number", "record"])
+        .filter(
+            col(COLUMN).eq(tenant.as_str())
+                & col("run_id").eq(id)
+                & col("number").gt(signed(progress.applied)),
+        )
+        .order_by("number")
+        .limit(limit)
+        .use_write_connection()
+        .get()
+        .await?;
+    let mut accepted = Vec::new();
+    let mut rejected = Vec::new();
+    let mut last = progress.applied;
+    for (number, stored) in staged {
+        last = count_of(number);
+        let record = Record::from_stored(&stored)
+            .unwrap_or_else(|| Record::new([("record", stored.to_string())]));
+        match input::check::<F::Input>(feed.input(&record)).await? {
+            Checked::Accepted(row) => accepted.push(row),
+            Checked::Rejected(errors) => rejected.push(values! {
+                id: laravel::str::uuid7(),
+                tenant_id: tenant.as_str(),
+                feed: F::NAME,
+                run_id: id,
+                number: number,
+                record: stored,
+                errors: errors,
+                quarantined_at: laravel::now().timestamp(),
+            }),
+        }
+    }
+    let moved = Progress {
+        applied: last,
+        written: progress.written + count(accepted.len()),
+        rejected: progress.rejected + count(rejected.len()),
+        ..progress.clone()
+    };
+    let batch = Batch::of(tenant.id(), id, progress.applied + 1);
+    let applied = db::transaction(async |_| {
+        let claimed = db::table(RUNS)
+            .filter(
+                of_the_run::<F>(tenant, id)
+                    & col("applied").eq(signed(progress.applied))
+                    & col("status").ne("done"),
+            )
+            .update(values! {
+                applied: signed(moved.applied),
+                written: signed(moved.written),
+                rejected: signed(moved.rejected),
+                updated_at: laravel::now().timestamp(),
+            })
+            .await?;
+        if claimed == 0 {
+            return Ok(false);
+        }
+        if !accepted.is_empty() {
+            feed.write(accepted, &batch).await?;
+        }
+        if !rejected.is_empty() {
+            db::table(QUARANTINE).insert(rejected).await?;
+        }
+        Ok(true)
+    })
+    .await?;
+
+    Ok(applied.then_some(moved))
+}
+
+async fn finish<F: Feed>(
+    tenant: &Tenant,
+    id: Uuid,
+    progress: &Progress,
+) -> laravel::Result<Option<Progress>> {
+    let now = laravel::now().timestamp();
+    let finished = db::table(RUNS)
+        .filter(
+            of_the_run::<F>(tenant, id)
+                & col("applied").eq(signed(progress.applied))
+                & col("fetched").eq(signed(progress.fetched))
+                & col("exhausted").eq(true)
+                & col("status").ne("done"),
+        )
+        .update(values! {
+            status: "done",
+            error: None::<String>,
+            updated_at: now,
+            finished_at: now,
+        })
+        .await?;
+    let done = Progress {
+        status: "done".to_owned(),
+        ..progress.clone()
+    };
+
+    Ok((finished > 0).then_some(done))
+}
+
+async fn fail<F: Feed>(tenant: &Tenant, id: Uuid, error: &laravel::Error) -> laravel::Result<()> {
+    let message: String = error.to_string().chars().take(LONGEST_ERROR).collect();
+    db::table(RUNS)
+        .filter(of_the_run::<F>(tenant, id) & col("status").ne("done"))
+        .update(values! {
+            status: "failed",
+            error: message,
+            updated_at: laravel::now().timestamp(),
+        })
+        .await?;
+    Ok(())
+}
+
+fn count(length: usize) -> u64 {
+    u64::try_from(length).unwrap_or(u64::MAX)
+}
+
+fn count_of(number: i64) -> u64 {
+    u64::try_from(number).unwrap_or_default()
+}
+
+fn signed(number: u64) -> i64 {
+    i64::try_from(number).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn progress(fetched: u64, applied: u64, exhausted: bool, status: &str) -> Progress {
+        Progress {
+            status: status.to_owned(),
+            cursor: None,
+            exhausted,
+            fetched,
+            applied,
+            written: 0,
+            rejected: 0,
+            attempts: 1,
+        }
+    }
+
+    #[test]
+    fn a_run_applies_what_it_staged_before_it_reads_more_and_finishes_last() {
+        assert_eq!(progress(0, 0, false, "running").next(), Next::Fetch);
+        assert_eq!(progress(5, 0, false, "running").next(), Next::Apply);
+        assert_eq!(progress(5, 3, true, "running").next(), Next::Apply);
+        assert_eq!(progress(5, 5, false, "failed").next(), Next::Fetch);
+        assert_eq!(progress(5, 5, true, "running").next(), Next::Finish);
+        assert_eq!(progress(5, 5, true, "done").next(), Next::Done);
+        assert_eq!(progress(5, 3, false, "done").next(), Next::Done);
+    }
+
+    #[test]
+    fn a_count_and_a_stored_number_convert_at_their_edges() {
+        assert_eq!(count(7), 7);
+        assert_eq!(count_of(7), 7);
+        assert_eq!(count_of(-1), 0);
+        assert_eq!(signed(7), 7);
+        assert_eq!(signed(u64::MAX), i64::MAX);
+    }
+}

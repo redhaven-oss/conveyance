@@ -1,0 +1,5 @@
+/target
+/.env
+/database/database.sqlite*
+/storage/logs
+/storage/app

@@ -1,0 +1,358 @@
+//! A run of a feed from its start to its end, and from each point where it can stop. The program
+//! has no tenancy package, so the work outside a tenant has the runs of no tenant.
+
+mod common;
+
+use common::*;
+use laravel::db::{self, col, values};
+use laravel::http::StatusCode;
+use redhaven_conveyance::{Batch, Csv, Error, Feed, Report, resume, run, start};
+
+fn expected_customers(tenant: &str) -> Vec<(String, String, String, i64)> {
+    vec![
+        customer(tenant, "C-1", "ada@analytical.example", 14),
+        customer(tenant, "C-2", "grace@example.com", 3),
+    ]
+}
+
+fn expected_quarantine(tenant: &str) -> Vec<(String, i64, Vec<String>)> {
+    let fields = |field: &str| vec![field.to_owned()];
+    vec![
+        (tenant.to_owned(), 3, fields("email")),
+        (tenant.to_owned(), 4, fields("record")),
+        (tenant.to_owned(), 5, fields("seats")),
+    ]
+}
+
+fn counts(report: &Report) -> (u64, u64, u64) {
+    (report.read, report.written, report.rejected)
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_writes_the_valid_rows_and_quarantines_the_others() -> laravel::Result<()> {
+    let report = run(&ImportCustomers::of(CUSTOMERS)).await?;
+
+    assert_eq!(counts(&report), (6, 3, 3));
+    assert_eq!(report.attempts, 1);
+    assert_eq!(customers().await?, expected_customers(""));
+    assert_eq!(quarantine().await?, expected_quarantine(""));
+    let all: Vec<_> = (1..=6).map(|number| (String::new(), number)).collect();
+    assert_eq!(staged().await?, all);
+    assert_eq!(
+        runs().await?,
+        [(String::new(), "done".to_owned(), 6, 6, 3, 3)]
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn each_batch_size_gives_the_same_rows() -> laravel::Result<()> {
+    for batch in [1, 2, 5, 6, 7, 500] {
+        let tenant_id = format!("batch-{batch}");
+        let feed = ImportCustomers {
+            text: CUSTOMERS,
+            batch,
+        };
+
+        let report = within(tenant(&tenant_id), run(&feed)).await?;
+
+        assert_eq!(counts(&report), (6, 3, 3), "a batch of {batch}");
+    }
+    let rows = customers().await?;
+    for batch in [1, 2, 5, 6, 7, 500] {
+        let tenant_id = format!("batch-{batch}");
+        let of_the_tenant: Vec<_> = rows
+            .iter()
+            .filter(|row| row.0 == tenant_id)
+            .cloned()
+            .collect();
+        assert_eq!(
+            of_the_tenant,
+            expected_customers(&tenant_id),
+            "a batch of {batch}"
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_source_without_records_ends_the_run_at_once() -> laravel::Result<()> {
+    let report = run(&ImportCustomers::of("Customer ID,Email,Name,Seats\n")).await?;
+
+    assert_eq!(counts(&report), (0, 0, 0));
+    assert_eq!(
+        runs().await?,
+        [(String::new(), "done".to_owned(), 0, 0, 0, 0)]
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_that_is_done_resumes_as_its_report_and_writes_nothing() -> laravel::Result<()> {
+    let feed = ImportCustomers::of(CUSTOMERS);
+    let first = run(&feed).await?;
+    let attempts = attempts();
+
+    let again = resume(&feed, first.run).await?;
+
+    assert_eq!(again, first);
+    let writes: Vec<_> = attempts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|sql| !sql.to_ascii_lowercase().starts_with("select"))
+        .filter(|sql| !sql.to_ascii_lowercase().starts_with("update"))
+        .cloned()
+        .collect();
+    assert_eq!(writes, Vec::<String>::new());
+    assert_eq!(
+        runs().await?,
+        [(String::new(), "done".to_owned(), 6, 6, 3, 3)]
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn an_outage_at_any_statement_resumes_with_each_record_applied_once() -> laravel::Result<()> {
+    let mut stopped = 0;
+    for at in 0..40 {
+        let tenant_id = format!("at-{at}");
+        let feed = ImportCustomers::of(CUSTOMERS);
+        let id = within(tenant(&tenant_id), start(&feed)).await?;
+        let outages = outage(at, false);
+
+        let mut report = None;
+        let mut errors = Vec::new();
+        for _ in 0..3 {
+            match within(tenant(&tenant_id), resume(&feed, id)).await {
+                Ok(done) => {
+                    report = Some(done);
+                    break;
+                }
+                Err(error) => errors.push(error),
+            }
+        }
+        outages.end();
+
+        let report =
+            report.unwrap_or_else(|| panic!("the run of {tenant_id} never ended: {errors:?}"));
+        for error in &errors {
+            assert!(error.is::<Outage>(), "{error}");
+        }
+        stopped += errors.len();
+        assert_eq!(counts(&report), (6, 3, 3), "{tenant_id}");
+        let claimed = errors.len() - usize::from(at == 0);
+        assert_eq!(
+            report.attempts,
+            1 + u64::try_from(claimed).unwrap(),
+            "{tenant_id}"
+        );
+        let rows = customers().await?;
+        let of_the_tenant: Vec<_> = rows
+            .iter()
+            .filter(|row| row.0 == tenant_id)
+            .cloned()
+            .collect();
+        assert_eq!(of_the_tenant, expected_customers(&tenant_id));
+        let quarantined = quarantine().await?;
+        let of_the_tenant: Vec<_> = quarantined
+            .into_iter()
+            .filter(|row| row.0 == tenant_id)
+            .collect();
+        assert_eq!(of_the_tenant, expected_quarantine(&tenant_id));
+    }
+
+    assert!(stopped > 15, "the outages stopped {stopped} attempts");
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_failed_attempt_keeps_its_error_until_the_run_is_done() -> laravel::Result<()> {
+    let feed = ImportCustomers::of(CUSTOMERS);
+    let id = start(&feed).await?;
+    outage(4, false);
+
+    let error = resume(&feed, id)
+        .await
+        .expect_err("the outage stops the attempt");
+
+    assert!(error.is::<Outage>(), "{error}");
+    let (status, message): (String, Option<String>) = db::table("conveyance_runs")
+        .select(["status", "error"])
+        .first()
+        .await?
+        .unwrap();
+    assert_eq!(status, "failed");
+    assert_eq!(message.as_deref(), Some("the test stopped this statement"));
+
+    let report = resume(&feed, id).await?;
+
+    assert_eq!(counts(&report), (6, 3, 3));
+    assert_eq!(report.attempts, 2);
+    let error: Option<String> = db::table("conveyance_runs").value("error").await?;
+    assert_eq!(error, None);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_of_another_feed_or_tenant_is_unknown() -> laravel::Result<()> {
+    let feed = ImportCustomers::of(CUSTOMERS);
+    let id = start(&feed).await?;
+
+    let errors = [
+        resume(&ImportPlans { text: CUSTOMERS }, id)
+            .await
+            .unwrap_err(),
+        within(tenant("acme"), resume(&feed, id)).await.unwrap_err(),
+        resume(&feed, laravel::str::uuid7()).await.unwrap_err(),
+    ];
+
+    for error in &errors {
+        assert!(
+            matches!(
+                conveyance(error),
+                Error::UnknownRun {
+                    feed: "customers" | "plans"
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(error.status(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(
+        runs().await?,
+        [(String::new(), "pending".to_owned(), 0, 0, 0, 0)]
+    );
+    Ok(())
+}
+
+struct Unnamed;
+
+impl Feed for Unnamed {
+    const NAME: &'static str = "";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::text(CUSTOMERS)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_feed_without_a_stored_name_stops_before_any_sql() -> laravel::Result<()> {
+    let attempts = attempts();
+
+    let started = start(&Unnamed).await.unwrap_err();
+    let resumed = resume(&Unnamed, laravel::str::uuid7()).await.unwrap_err();
+
+    for error in [started, resumed] {
+        assert!(
+            matches!(conveyance(&error), Error::InvalidName { name: "" }),
+            "{error}"
+        );
+    }
+    assert_eq!(*attempts.lock().unwrap(), Vec::<String>::new());
+    Ok(())
+}
+
+/// The customers of a CSV file.
+struct ImportFile {
+    path: String,
+}
+
+impl Feed for ImportFile {
+    const NAME: &'static str = "customers";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::file(&self.path)
+    }
+
+    fn input(&self, record: &redhaven_conveyance::Record) -> serde_json::Value {
+        ImportCustomers::of(CUSTOMERS).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await
+    }
+
+    fn batch_size(&self) -> usize {
+        2
+    }
+}
+
+fn file(name: &str, text: &str) -> String {
+    let directory = format!("{}/run", env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = format!("{directory}/{name}.csv");
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_reads_a_file_and_stops_when_the_file_changed() -> laravel::Result<()> {
+    let whole = ImportFile {
+        path: file("whole", CUSTOMERS),
+    };
+    let report = run(&whole).await?;
+    assert_eq!(counts(&report), (6, 3, 3));
+
+    let path = file("changing", CUSTOMERS);
+    let feed = ImportFile { path: path.clone() };
+    let id = start(&feed).await?;
+    outage(5, false);
+    let stopped = resume(&feed, id)
+        .await
+        .expect_err("the outage stops the run after its first batch");
+    assert!(stopped.is::<Outage>(), "{stopped}");
+    std::fs::write(&path, format!("{CUSTOMERS}C-9,linus@example.com,Linus,2\n")).unwrap();
+
+    let error = resume(&feed, id).await.expect_err("the file changed");
+
+    assert!(
+        matches!(conveyance(&error), Error::SourceChanged { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("start a new run"), "{error}");
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_missing_file_stops_the_run_and_names_the_file() -> laravel::Result<()> {
+    let feed = ImportFile {
+        path: format!("{}/run/missing.csv", env!("CARGO_TARGET_TMPDIR")),
+    };
+
+    let error = run(&feed).await.expect_err("there is no file");
+
+    assert!(
+        matches!(conveyance(&error), Error::Unreadable { record: 0, message } if message.contains("missing.csv")),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_cursor_that_the_source_didn_t_write_stops_the_run() -> laravel::Result<()> {
+    let feed = ImportCustomers::of(CUSTOMERS);
+    let id = start(&feed).await?;
+    db::table("conveyance_runs")
+        .filter(col("id").eq(id))
+        .update(values! { cursor: "page-2" })
+        .await?;
+
+    let error = resume(&feed, id)
+        .await
+        .expect_err("the cursor is no CSV cursor");
+
+    assert!(
+        matches!(conveyance(&error), Error::InvalidCursor { cursor } if cursor == "page-2"),
+        "{error}"
+    );
+    Ok(())
+}
