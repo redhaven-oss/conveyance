@@ -123,13 +123,24 @@ async fn an_outage_at_any_statement_resumes_with_each_record_applied_once() -> l
 
         let mut report = None;
         let mut errors = Vec::new();
+        let mut after_the_end = 0;
         for _ in 0..3 {
             match within(tenant(&tenant_id), resume(&feed, id)).await {
                 Ok(done) => {
                     report = Some(done);
                     break;
                 }
-                Err(error) => errors.push(error),
+                Err(error) => {
+                    errors.push(error);
+                    // An error after the run's end, in the read of the done row: the next resume
+                    // finds the run done, and claims it no more.
+                    let status: Option<(String,)> = db::table("conveyance_runs")
+                        .select(["status"])
+                        .filter(col("id").eq(id))
+                        .first()
+                        .await?;
+                    after_the_end += usize::from(status.is_some_and(|(status,)| status == "done"));
+                }
             }
         }
         outages.end();
@@ -141,7 +152,7 @@ async fn an_outage_at_any_statement_resumes_with_each_record_applied_once() -> l
         }
         stopped += errors.len();
         assert_eq!(counts(&report), (6, 3, 3), "{tenant_id}");
-        let claimed = errors.len() - usize::from(at == 0);
+        let claimed = errors.len() - usize::from(at == 0) - after_the_end;
         assert_eq!(
             report.attempts,
             1 + u64::try_from(claimed).unwrap(),
@@ -448,6 +459,13 @@ async fn a_run_moves_only_its_own_checkpoint() -> laravel::Result<()> {
     let feed = ImportCustomers::of(CUSTOMERS);
     let first = start(&feed).await?;
     let second = start(&feed).await?;
+    let third = start(&feed).await?;
+    // The third run stopped after its last batch, and before its end: it read and applied each
+    // record, as the first run will.
+    db::table("conveyance_runs")
+        .filter(col("id").eq(third))
+        .update(values! { status: "failed", exhausted: true, fetched: 6, applied: 6 })
+        .await?;
 
     resume(&feed, first).await?;
 
@@ -462,6 +480,10 @@ async fn a_run_moves_only_its_own_checkpoint() -> laravel::Result<()> {
     assert_eq!(
         row(second).await?,
         Some(("pending".to_owned(), None, 0, 0, 0))
+    );
+    assert_eq!(
+        row(third).await?,
+        Some(("failed".to_owned(), None, 6, 6, 0))
     );
     let report = resume(&feed, second).await?;
     assert_eq!(counts(&report), (6, 3, 3));

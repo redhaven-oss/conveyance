@@ -474,7 +474,7 @@ async fn finish<F: Feed>(
     progress: &Progress,
 ) -> laravel::Result<Option<Progress>> {
     let now = laravel::now().timestamp();
-    let finished = db::table(RUNS)
+    db::table(RUNS)
         .filter(
             of_the_run::<F>(tenant, id)
                 & col("applied").eq(signed(progress.applied))
@@ -489,18 +489,8 @@ async fn finish<F: Feed>(
             finished_at: now,
         })
         .await?;
-    let done = Progress {
-        status: "done".to_owned(),
-        cursor: progress.cursor.clone(),
-        exhausted: progress.exhausted,
-        fetched: progress.fetched,
-        applied: progress.applied,
-        written: progress.written,
-        rejected: progress.rejected,
-        attempts: progress.attempts,
-    };
 
-    Ok((finished > 0).then_some(done))
+    Ok(None)
 }
 
 async fn fail<F: Feed>(tenant: &Tenant, id: Uuid, error: &laravel::Error) -> laravel::Result<()> {

@@ -439,11 +439,9 @@ impl Run {
                 {
                     state.row.status = Status::Done;
                     state.was_done = true;
-                    progress.status = Status::Done;
-                    Step::Returned
-                } else {
-                    Step::Reread
                 }
+                // `finish` returns no progress, so `advance` reads the row again, done or not.
+                Step::Reread
             }
             Step::Fail => {
                 if state.row.status != Status::Done {
