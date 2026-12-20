@@ -3831,7 +3831,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-conveyance"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "laravel-rust",
@@ -3856,14 +3856,14 @@ dependencies = [
 
 [[package]]
 name = "redhaven-conveyance-csv"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "csv",
 ]
 
 [[package]]
 name = "redhaven-conveyance-parquet"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -3877,7 +3877,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-conveyance-prototypes"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "laravel-rust",
  "redhaven-conveyance",
@@ -3887,14 +3887,14 @@ dependencies = [
 
 [[package]]
 name = "redhaven-conveyance-rest"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "redhaven-conveyance-sftp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "redhaven-conveyance-test-sftp",
  "russh",
@@ -3905,7 +3905,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-conveyance-test-sftp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rand 0.10.5",
  "russh",
@@ -3915,7 +3915,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-conveyance-with-tenantry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "laravel-rust",
  "redhaven-conveyance",
@@ -3927,7 +3927,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-conveyance-xlsx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "calamine",
  "rust_xlsxwriter",

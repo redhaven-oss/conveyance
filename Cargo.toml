@@ -11,7 +11,7 @@ default-members = [".", "crates/csv", "crates/parquet", "crates/rest", "crates/s
 exclude = ["with-old-tenantry", "examples/showcase"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -61,11 +61,11 @@ exclude = [
 
 [dependencies]
 laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
-redhaven-conveyance-csv = { version = "0.1.0", path = "crates/csv" }
-redhaven-conveyance-parquet = { version = "0.1.0", path = "crates/parquet" }
-redhaven-conveyance-rest = { version = "0.1.0", path = "crates/rest" }
-redhaven-conveyance-sftp = { version = "0.1.0", path = "crates/sftp" }
-redhaven-conveyance-xlsx = { version = "0.1.0", path = "crates/xlsx" }
+redhaven-conveyance-csv = { version = "0.2.0", path = "crates/csv" }
+redhaven-conveyance-parquet = { version = "0.2.0", path = "crates/parquet" }
+redhaven-conveyance-rest = { version = "0.2.0", path = "crates/rest" }
+redhaven-conveyance-sftp = { version = "0.2.0", path = "crates/sftp" }
+redhaven-conveyance-xlsx = { version = "0.2.0", path = "crates/xlsx" }
 # Which tenant the running work is for, from the application's tenancy package, if it has one.
 redhaven-tenant = "1"
 serde = "1"

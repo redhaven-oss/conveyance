@@ -3647,7 +3647,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-conveyance"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "laravel-rust",
  "redhaven-conveyance-csv",
@@ -3664,14 +3664,14 @@ dependencies = [
 
 [[package]]
 name = "redhaven-conveyance-csv"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "csv",
 ]
 
 [[package]]
 name = "redhaven-conveyance-parquet"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3683,14 +3683,14 @@ dependencies = [
 
 [[package]]
 name = "redhaven-conveyance-rest"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "redhaven-conveyance-sftp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "russh",
  "russh-sftp",
@@ -3711,7 +3711,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-conveyance-xlsx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "calamine",
 ]
