@@ -4,9 +4,14 @@ use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use laravel::config::filesystems::LocalDisk;
+use laravel::db::{self, Decode, FromRow, Row, col};
 use laravel::http::client::PendingRequest;
 use laravel::http::client::reqwest::Url;
+use laravel::numeric::Decimal;
 use laravel::storage::NotFound;
+use laravel::str::Uuid;
+use laravel::time::Timestamp;
+use laravel::time::civil::{Date, DateTime, Time};
 
 use redhaven_conveyance_csv::{Error as CsvError, Page};
 use redhaven_conveyance_parquet::{Error as ParquetError, Page as Groups, Position};
@@ -725,6 +730,202 @@ fn not_records(error: &RestError, url: &str) -> Error {
 
 fn without_query(url: &str) -> &str {
     url.split_once('?').map_or(url, |(url, _)| url)
+}
+
+/// A table of a database connection of the application, read in the order of its key.
+///
+/// Each record is a row, and names its values by the row's columns. Each value is the text of its
+/// column's value: a number as its decimal, a boolean as `true` or `false`, a date, a time, and a
+/// timestamp as ISO 8601, a UUID as its text, and a JSON value as its JSON text. A null is an
+/// empty value. Its cursor is the key of the last row read. So a read takes the rows whose key is
+/// after the cursor, in the order of the key, and reads each row once.
+///
+/// The key is a column of unique, non-null integers or texts, such as the table's primary key. A
+/// row whose key is before the cursor waits for the next run: a row that changes, or a new row
+/// with a key before the cursor.
+///
+/// ```
+/// use redhaven_conveyance::Table;
+///
+/// let table = Table::on("legacy", "customers");
+/// let by_code = Table::on("legacy", "customers").by("code");
+/// ```
+#[derive(Clone, Debug)]
+pub struct Table {
+    connection: Arc<str>,
+    name: Arc<str>,
+    key: Arc<str>,
+}
+
+impl Table {
+    /// The table `table` of the connection `connection` of the application's database config,
+    /// read in the order of its column `id`.
+    pub fn on(connection: impl Into<Arc<str>>, table: impl Into<Arc<str>>) -> Self {
+        Self {
+            connection: connection.into(),
+            name: table.into(),
+            key: Arc::from("id"),
+        }
+    }
+
+    /// The key is the column `key`, of unique, non-null integers or texts.
+    #[must_use]
+    pub fn by(mut self, key: impl Into<Arc<str>>) -> Self {
+        self.key = key.into();
+        self
+    }
+}
+
+impl Source for Table {
+    async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
+        let after = cursor.map(key_of).transpose()?;
+        let rows = db::table(&*self.name)
+            .connection(&*self.connection)
+            .order_by(&*self.key)
+            .limit(u64::try_from(limit).unwrap_or(u64::MAX));
+        let rows = match after {
+            Some(Key::Number(after)) => rows.filter(col(&*self.key).gt(after)),
+            Some(Key::Text(after)) => rows.filter(col(&*self.key).gt(after)),
+            None => rows,
+        };
+        let rows: Vec<Fields> = rows.get().await?;
+        let end = rows.len() < limit;
+        let last = rows.last().map(|row| self.key_in(row)).transpose()?;
+        let cursor = match last {
+            Some(Key::Number(key)) => format!("n{key}"),
+            Some(Key::Text(key)) => format!("t{key}"),
+            None => cursor.unwrap_or_default().to_owned(),
+        };
+        let records = rows
+            .into_iter()
+            .map(|row| Record::new(row.0.into_iter().map(|(name, value)| (name, value.text))))
+            .collect();
+
+        Ok(Records::new(records, cursor, end))
+    }
+}
+
+impl Table {
+    fn key_in(&self, row: &Fields) -> Result<Key, Error> {
+        let value = row
+            .0
+            .iter()
+            .find(|(name, _)| **name == *self.key)
+            .map(|(_, value)| value);
+        match value {
+            Some(Value {
+                kind: Kind::Number,
+                text,
+            }) => text.parse().map(Key::Number).map_err(|_| self.no_key()),
+            Some(Value {
+                kind: Kind::Text,
+                text,
+            }) => Ok(Key::Text(text.clone())),
+            Some(_) | None => Err(self.no_key()),
+        }
+    }
+
+    fn no_key(&self) -> Error {
+        Error::Unreadable {
+            record: 0,
+            message: format!(
+                "the key \"{}\" of the table \"{}\" of the connection \"{}\" is a column of \
+                 neither integers nor texts, or a row's key is null; give the source a key of \
+                 unique, non-null integers or texts with `by`",
+                self.key, self.name, self.connection
+            ),
+        }
+    }
+}
+
+enum Key {
+    Number(i64),
+    Text(String),
+}
+
+fn key_of(cursor: &str) -> Result<Key, Error> {
+    let invalid = || Error::InvalidCursor {
+        cursor: cursor.to_owned(),
+    };
+    if let Some(key) = cursor.strip_prefix('n') {
+        return key.parse().map(Key::Number).map_err(|_| invalid());
+    }
+    cursor
+        .strip_prefix('t')
+        .map(|key| Key::Text(key.to_owned()))
+        .ok_or_else(invalid)
+}
+
+struct Fields(Vec<(String, Value)>);
+
+struct Value {
+    kind: Kind,
+    text: String,
+}
+
+enum Kind {
+    Text,
+    Number,
+    Other,
+    Null,
+}
+
+impl FromRow for Fields {
+    fn from_row(row: &Row) -> laravel::Result<Self> {
+        row.column_names()
+            .into_iter()
+            .enumerate()
+            .map(|(at, name)| Ok((name.to_owned(), value(row, at, name)?)))
+            .collect::<laravel::Result<_>>()
+            .map(Self)
+    }
+}
+
+fn value(row: &Row, at: usize, name: &str) -> laravel::Result<Value> {
+    let Ok(text) = row.try_get::<Option<String>>(at) else {
+        let number = row.try_get::<i64>(at).ok().map(|number| number.to_string());
+        if let Some(text) = number {
+            return Ok(Value {
+                kind: Kind::Number,
+                text,
+            });
+        }
+        let text = None
+            .or_else(|| shown::<f64>(row, at))
+            .or_else(|| shown::<bool>(row, at))
+            .or_else(|| shown::<Decimal>(row, at))
+            .or_else(|| shown::<Timestamp>(row, at))
+            .or_else(|| shown::<DateTime>(row, at))
+            .or_else(|| shown::<Date>(row, at))
+            .or_else(|| shown::<Time>(row, at))
+            .or_else(|| shown::<Uuid>(row, at))
+            .or_else(|| shown::<serde_json::Value>(row, at))
+            .ok_or_else(|| Error::Unreadable {
+                record: 0,
+                message: format!(
+                    "the column \"{name}\" has a type that Conveyance doesn't read as text, such \
+                     as bytes; select the table's columns in a view, and cast this one to text"
+                ),
+            })?;
+        return Ok(Value {
+            kind: Kind::Other,
+            text,
+        });
+    };
+    Ok(match text {
+        Some(text) => Value {
+            kind: Kind::Text,
+            text,
+        },
+        None => Value {
+            kind: Kind::Null,
+            text: String::new(),
+        },
+    })
+}
+
+fn shown<T: Decode + std::fmt::Display>(row: &Row, at: usize) -> Option<String> {
+    row.try_get::<T>(at).ok().map(|value| value.to_string())
 }
 
 #[derive(Clone, Debug)]

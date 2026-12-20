@@ -17,8 +17,8 @@ Three rules hold for each gap:
 | G-3 | Files on S3. | Done, with a whole download per resume. |
 | G-4 | Files on SFTP. | Done, with a read from the checkpoint. |
 | G-5 | REST APIs, with pages. | Done. |
-| G-6 | Another database. | Open. |
-| G-7 | A queued job of Conveyance's own. | Partly closed: the macro. `resume_job!` writes the job for one feed. A generic `Resume<F>` waits for the framework. |
+| G-6 | Another database. | Done. |
+| G-7 | A queued job of Conveyance's own. | Closed by the macro: `resume_job!` writes the job for one feed. A generic `Resume<F>` stays a limit. |
 | G-8 | The pruning of staged records. | Open. |
 | G-9 | The builder of `docs/design.md`. | Closed by decision for 0.1. |
 | G-10 | A sync that deletes what its source no longer has. | Open. |
@@ -66,18 +66,17 @@ Three rules hold for each gap:
 ### G-6: Another database
 
 - **Before.** No database source.
-- **What it has now.** As G-5.
-- **Stays.** Changes after the run read past them. A database source reads in key order, so a row that changes behind the cursor waits for the next run.
-- **Done when.** `Table::on(connection, table).by("id")` reads rows in key order, with the last key as the cursor. `tests/oracle/` runs it against random rows.
+- **Done.** `Table::on(connection, table)` reads the rows of a table of any connection of the application's database config, in the order of its key: `id`, or the column of `.by(key)`, of unique, non-null integers or texts. The cursor is the last key read, as `n42` or `tC-1`, so a read takes the rows after it, and reads each row once. A record names its values by the row's columns, each the text of its column's value. `tests/table.rs` reads a table by an integer key and by a text key, crashes a run and resumes it after the last key, with a row added before the cursor and one after it, and checks the text of each kind of column. `tests/oracle/` reads 40% of its imports from a table of random rows, with outages on the reads too.
+- **Stays.** Changes after the run read past them. A database source reads in key order, so a row that changes behind the cursor waits for the next run. A column of bytes: a view casts it to text.
+- **Was done when.** `Table::on(connection, table).by("id")` reads rows in key order, with the last key as the cursor. `tests/oracle/` runs it against random rows.
 
 ### G-7: A queued job of Conveyance's own
 
-Partly closed: the macro.
+Closed by the macro. What it can't do stays a limit of Conveyance.
 
 - **Before.** The application wrote a job by hand, such as the showcase's `ResumeImport`, whose `handle` called `resume`.
 - **What it has now.** `resume_job!(ResumeImport, ImportCustomers)` writes the job in the application's crate. The job holds the feed and the run's ID, and its `handle` calls `resume`. Its long form takes the job's attributes, fields of its own, the options of `#[job(..)]`, and its middleware. So the job carries its tenant with the tenancy package's middleware, which the application names, and Conveyance never names Tenantry. `tests/job.rs` runs the job with a faked queue, and `with-tenantry/tests/tenantry.rs` runs it with Tenantry's `in_tenant`.
 - **Stays.** A generic `Resume<F>`: the framework's `#[job]` needs a concrete type, and the feed is the application's. The macro writes the job's `middleware` method itself, because `#[job]` can't read a method that another crate's `macro_rules!` passes on to it. So the macro takes no `failed`, `unique_id`, or `debounce_id`, and a job that needs one is written by hand.
-- **Done when.** The framework has a job that a package can give for any `Serialize` type, or a hook around every job. Then `redhaven_conveyance::Resume<F>` is that job, and `resume_job!` writes a type alias of it. A `#[job]` whose methods resolve across crates' hygiene lets the macro pass on `failed` and the others.
 
 ### G-8: The pruning of staged records
 

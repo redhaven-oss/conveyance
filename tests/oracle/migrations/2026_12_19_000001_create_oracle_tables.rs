@@ -18,5 +18,17 @@ pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<(
             table.uuid("run_id");
             table.big_integer("row");
         })
-        .await
+        .await?;
+    for index in 0..3 {
+        tx.schema()
+            .create(format!("oracle_lines_{index}"), |table| {
+                table.big_integer("row").primary();
+                table.string("customer_id").length(64).nullable();
+                table.string("email").nullable();
+                table.text("name").nullable();
+                table.string("seats").nullable();
+            })
+            .await?;
+    }
+    Ok(())
 }

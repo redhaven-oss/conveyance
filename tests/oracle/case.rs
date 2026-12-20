@@ -22,21 +22,26 @@ pub struct Customer {
     pub seats: i64,
 }
 
-/// A record of a CSV file: its line, and the customer that its input accepts, if any.
+/// A record of a CSV file: its line, its values as a table holds them, and the customer that its
+/// input accepts, if any.
 #[derive(Clone, Debug)]
 pub struct Line {
     pub row: i64,
     pub text: String,
+    pub values: Vec<String>,
     pub accepted: Option<Customer>,
 }
 
-/// One run of a feed in a scope, over a CSV file.
+/// One run of a feed in a scope, over a CSV file, or over the table `oracle_lines_{index}` when
+/// `table` is true.
 #[derive(Clone, Debug)]
 pub struct Import {
+    pub index: usize,
     pub scope: &'static str,
     pub lines: Vec<Line>,
     pub batch: usize,
     pub crlf: bool,
+    pub table: bool,
 }
 
 impl Import {
@@ -106,7 +111,9 @@ impl Case {
                 before.push((scope, customer));
             }
         }
-        let imports = (0..=choices.below(3)).map(|_| import(choices)).collect();
+        let imports = (0..=choices.below(3))
+            .map(|index| import(choices, index))
+            .collect();
         let outage = choices.chance(50).then(|| Outage {
             at: choices.below(80),
             length: 1 + choices.below(3),
@@ -149,7 +156,13 @@ impl fmt::Display for Case {
                 "an import in {:?}, in batches of {}{}:\n{}",
                 import.scope,
                 import.batch,
-                if import.crlf { ", with CRLF" } else { "" },
+                if import.table {
+                    ", from a table"
+                } else if import.crlf {
+                    ", with CRLF"
+                } else {
+                    ""
+                },
                 import.text()
             )?;
         }
@@ -157,19 +170,22 @@ impl fmt::Display for Case {
     }
 }
 
-fn import(choices: &mut Choices) -> Import {
+fn import(choices: &mut Choices, index: usize) -> Import {
     let scope = *choices.pick(&SCOPES);
     let batch = 1 + choices.below(4);
     let crlf = choices.chance(30);
+    let table = choices.chance(40);
     let lines = (1..=choices.below(9))
         .map(|row| line(choices, i64::try_from(row).expect("a small row")))
         .collect();
 
     Import {
+        index,
         scope,
         lines,
         batch,
         crlf,
+        table,
     }
 }
 
@@ -184,6 +200,7 @@ fn line(choices: &mut Choices, row: i64) -> Line {
             return Line {
                 row,
                 text: format!("{row},{id}"),
+                values: vec![id],
                 accepted: None,
             };
         }
@@ -215,13 +232,14 @@ fn line(choices: &mut Choices, row: i64) -> Line {
     let accepted = (valid_email && valid_seats).then(|| Customer {
         external_id: id.clone(),
         email: email.clone(),
-        name,
+        name: name.clone(),
         seats: seats.parse().expect("a valid count of seats"),
     });
 
     Line {
         row,
         text: format!("{row},{id},{email},{field},{seats}"),
+        values: vec![id, email, name, seats],
         accepted,
     }
 }
