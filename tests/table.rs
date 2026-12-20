@@ -131,8 +131,8 @@ async fn a_crash_resumes_after_the_last_key_and_reads_the_rows_added_after_it()
 async fn each_value_is_the_text_of_its_column() -> laravel::Result<()> {
     db::table("legacy_values")
         .insert(vec![
-            values! { whole: 7, ratio: 1.5, flag: true, label: "text" },
-            values! { whole: None::<i64>, ratio: None::<f64>, flag: None::<bool>, label: None::<String> },
+            values! { id: 1, whole: 7, ratio: 1.5, flag: true, label: "text" },
+            values! { id: 2, whole: None::<i64>, ratio: None::<f64>, flag: None::<bool>, label: None::<String> },
         ])
         .await?;
     let source = Table::on("app", "legacy_values");
