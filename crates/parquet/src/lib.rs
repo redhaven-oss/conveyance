@@ -30,7 +30,8 @@
 )]
 
 use std::fs::File;
-use std::sync::Arc;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -39,7 +40,7 @@ use chrono::{DateTime, NaiveTime};
 use num_bigint::{BigInt, Sign};
 use parquet::basic::LogicalType;
 use parquet::data_type::Decimal;
-use parquet::file::reader::{ChunkReader, FileReader, SerializedFileReader};
+use parquet::file::reader::{ChunkReader, FileReader, Length, SerializedFileReader};
 use parquet::record::{Field, Row};
 use parquet::schema::types::Type;
 use serde_json::{Map, Number, Value};
@@ -98,6 +99,42 @@ pub fn read(file: File, from: Position, limit: usize) -> Result<Page, Error> {
     page(file, length, from, limit)
 }
 
+/// Reads at most `limit` records of the Parquet file `file`, from the position `from`, by seeks
+/// and reads. A read reads the footer and the column chunks of its row groups, and no other bytes.
+///
+/// ```
+/// use std::io::Cursor;
+///
+/// use redhaven_conveyance_parquet::{Position, read_seekable};
+///
+/// # use std::sync::Arc;
+/// # use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+/// # let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+/// # let batch = RecordBatch::try_from_iter([("id", ids)]).unwrap();
+/// # let mut bytes = Vec::new();
+/// # let mut writer = parquet::arrow::ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+/// # writer.write(&batch).unwrap();
+/// # writer.close().unwrap();
+/// let page = read_seekable(Cursor::new(bytes), Position::default(), 2).unwrap();
+/// assert_eq!(page.records, [["1"], ["2"]]);
+/// ```
+///
+/// # Errors
+///
+/// As [`read`].
+pub fn read_seekable<R: Read + Seek + Send + 'static>(
+    mut file: R,
+    from: Position,
+    limit: usize,
+) -> Result<Page, Error> {
+    let length = file.seek(SeekFrom::End(0)).map_err(unreadable)?;
+    let file = Seekable {
+        file: Arc::new(Mutex::new(file)),
+        length,
+    };
+    page(file, length, from, limit)
+}
+
 /// Reads at most `limit` records of a Parquet file in memory, from the position `from`.
 ///
 /// ```
@@ -133,6 +170,54 @@ pub fn read(file: File, from: Position, limit: usize) -> Result<Page, Error> {
 pub fn read_bytes(bytes: Arc<[u8]>, from: Position, limit: usize) -> Result<Page, Error> {
     let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     page(Bytes::from_owner(bytes), length, from, limit)
+}
+
+struct Seekable<R> {
+    file: Arc<Mutex<R>>,
+    length: u64,
+}
+
+impl<R> Length for Seekable<R> {
+    fn len(&self) -> u64 {
+        self.length
+    }
+}
+
+impl<R: Read + Seek + Send> ChunkReader for Seekable<R> {
+    type T = Window<R>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Window<R>> {
+        Ok(Window {
+            file: Arc::clone(&self.file),
+            at: start,
+        })
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        let mut bytes = vec![0; length];
+        self.get_read(start)?.read_exact(&mut bytes)?;
+        Ok(bytes.into())
+    }
+}
+
+struct Window<R> {
+    file: Arc<Mutex<R>>,
+    at: u64,
+}
+
+impl<R: Read + Seek> Read for Window<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("an earlier read of the file panicked"))?;
+        if file.stream_position()? != self.at {
+            file.seek(SeekFrom::Start(self.at))?;
+        }
+        let read = file.read(buf)?;
+        self.at += read as u64;
+        Ok(read)
+    }
 }
 
 fn page<R: ChunkReader + 'static>(
@@ -540,6 +625,67 @@ mod tests {
 
         assert_eq!(names(&page.records), ["Edsger", "Barbara"]);
         assert_eq!(page.length, u64::try_from(bytes.len()).unwrap());
+    }
+
+    #[test]
+    fn a_seekable_file_reads_as_its_bytes_do() {
+        let bytes = customers(2);
+        for (from, limit) in [(at(0, 0), 5), (at(0, 1), 2), (at(1, 1), 1), (at(2, 0), 3)] {
+            let seekable =
+                read_seekable(std::io::Cursor::new(bytes.to_vec()), from, limit).unwrap();
+
+            assert_eq!(seekable, page(&bytes, from, limit), "from {from:?}");
+        }
+    }
+
+    struct Counted {
+        file: std::io::Cursor<Vec<u8>>,
+        read: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let at = self.file.position();
+            let read = self.file.read(buf)?;
+            self.read.lock().unwrap().extend(at..at + read as u64);
+            Ok(read)
+        }
+    }
+
+    impl Seek for Counted {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.file.seek(position)
+        }
+    }
+
+    #[test]
+    fn a_seekable_file_reads_no_byte_of_the_row_groups_before_its_position() {
+        let bytes = customers(2);
+        let first = SerializedFileReader::new(Bytes::from_owner(Arc::clone(&bytes)))
+            .unwrap()
+            .metadata()
+            .row_group(0)
+            .columns()
+            .iter()
+            .map(parquet::file::metadata::ColumnChunkMetaData::byte_range)
+            .map(|(start, length)| start..start + length)
+            .collect::<Vec<_>>();
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let counted = Counted {
+            file: std::io::Cursor::new(bytes.to_vec()),
+            read: Arc::clone(&read),
+        };
+
+        let page = read_seekable(counted, at(2, 0), 1).unwrap();
+
+        assert_eq!(names(&page.records), ["Ken"]);
+        let read = read.lock().unwrap();
+        assert!(!read.is_empty());
+        assert!(
+            read.iter()
+                .all(|byte| first.iter().all(|range| !range.contains(byte))),
+            "the read read bytes of the first row group: {first:?}"
+        );
     }
 
     #[test]

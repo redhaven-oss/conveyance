@@ -1,4 +1,4 @@
-use std::io::Cursor;
+use std::io::{BufReader, Cursor};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
@@ -8,6 +8,9 @@ use laravel::storage::NotFound;
 
 use redhaven_conveyance_csv::{Error as CsvError, Page};
 use redhaven_conveyance_parquet::{Error as ParquetError, Page as Groups, Position};
+use redhaven_conveyance_sftp::{
+    Connection, Error as SftpError, File as RemoteFile, Login, Server as SftpLogin,
+};
 use redhaven_conveyance_xlsx::{Error as XlsxError, Page as Sheet};
 
 use crate::error::Error;
@@ -23,8 +26,8 @@ use crate::record::Record;
 ///
 /// A source gives the same records from a cursor until a run stages them. A record that changes
 /// before that is lost, or read twice. [`Csv`], [`Xlsx`], and [`Parquet`] fail a read with
-/// [`Error::SourceChanged`] when the length of their file changed, or, on a disk, its time of last
-/// change.
+/// [`Error::SourceChanged`] when the length of their file changed, or, on a disk or an SFTP
+/// server, its time of last change.
 ///
 /// A resume takes the feed's source once, and reads it for each batch.
 pub trait Source: Send + Sync {
@@ -65,8 +68,8 @@ impl Records {
     }
 }
 
-/// A CSV text with a header row: a file, a file on a disk of the application's storage, or a text
-/// in memory.
+/// A CSV text with a header row: a file, a file on a disk of the application's storage, a file on
+/// an SFTP server, or a text in memory.
 ///
 /// Each record names its values by the header row. Its cursor is the byte position after the
 /// last record read, and the length of the text. A file whose length differs from the cursor's
@@ -77,6 +80,8 @@ impl Records {
 ///
 /// let file = Csv::file("storage/app/imports/customers.csv");
 /// let stored = Csv::disk("s3", "imports/customers.csv");
+/// # let server = redhaven_conveyance::Sftp::server("sftp.example.com", "ssh-ed25519 AAAA").password("imports", "");
+/// let remote = Csv::sftp(&server, "exports/customers.csv");
 /// let text = Csv::text("Customer ID,Email\nC-1,ada@example.com\n");
 /// ```
 #[derive(Clone, Debug)]
@@ -103,6 +108,16 @@ impl Csv {
         }
     }
 
+    /// The CSV file at `path` on the SFTP server `server`.
+    ///
+    /// A resume connects once, and reads the file from the checkpoint for each batch. The cursor
+    /// holds the file's time of last change, as the server reports it.
+    pub fn sftp(server: &Sftp, path: impl Into<Arc<str>>) -> Self {
+        Self {
+            text: Place::Sftp(Remote::on(server.clone(), path.into())),
+        }
+    }
+
     /// A CSV text in memory.
     pub fn text(text: impl Into<Arc<str>>) -> Self {
         Self {
@@ -115,29 +130,26 @@ impl Source for Csv {
     async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
         let (text, cursor, mark) = self.text.local(cursor).await?;
         let from = cursor.map(position).transpose()?;
-        let page = match text {
+        let next = start(from);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the read needs no tenant: the run read it before, and the thread gets only \
+                      the text and the position"
+        )]
+        let read = laravel::task::spawn_blocking(move || match text {
             Local::Memory(text) => {
-                redhaven_conveyance_csv::read(Cursor::new(text.as_bytes()), start(from), limit)
+                redhaven_conveyance_csv::read(Cursor::new(text.as_bytes()), next, limit)
             }
             Local::File(path) => {
-                let from = start(from);
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "the read needs no tenant: the run read it before, and the thread gets \
-                              only the path and the position"
-                )]
-                let read = laravel::task::spawn_blocking(move || {
-                    let file =
-                        std::fs::File::open(&path).map_err(|error| CsvError::Unreadable {
-                            line: 0,
-                            message: format!("{}: {error}", path.display()),
-                        })?;
-                    redhaven_conveyance_csv::read(file, from, limit)
-                });
-                read.await?
+                let file = std::fs::File::open(&path).map_err(|error| CsvError::Unreadable {
+                    line: 0,
+                    message: format!("{}: {error}", path.display()),
+                })?;
+                redhaven_conveyance_csv::read(file, next, limit)
             }
-        };
-        let page = page.map_err(refused)?;
+            Local::Remote(file) => redhaven_conveyance_csv::read(buffered(file), next, limit),
+        });
+        let page = read.await?.map_err(refused)?;
         if let Some((_, length)) = from
             && length != page.length
         {
@@ -215,7 +227,7 @@ fn refused(error: CsvError) -> Error {
 }
 
 /// A sheet of an XLSX workbook with a header row: a file, a file on a disk of the application's
-/// storage, or a workbook in memory.
+/// storage, a file on an SFTP server, or a workbook in memory.
 ///
 /// Each record names its values by the header row: the first row of the sheet with a value. A row
 /// without a value is no record. Each value is the text of its cell: a number as its shortest
@@ -254,6 +266,17 @@ impl Xlsx {
     pub fn disk(disk: impl Into<Arc<str>>, path: impl Into<Arc<str>>) -> Self {
         Self {
             workbook: Place::Disk(Stored::on(disk.into(), path.into())),
+            sheet: None,
+        }
+    }
+
+    /// The first sheet of the XLSX file at `path` on the SFTP server `server`.
+    ///
+    /// A resume connects once, and reads the file for each batch. The cursor holds the file's time
+    /// of last change, as the server reports it.
+    pub fn sftp(server: &Sftp, path: impl Into<Arc<str>>) -> Self {
+        Self {
+            workbook: Place::Sftp(Remote::on(server.clone(), path.into())),
             sheet: None,
         }
     }
@@ -300,6 +323,9 @@ impl Source for Xlsx {
                             message: format!("{}: {error}", path.display()),
                         })?;
                     redhaven_conveyance_xlsx::read(file, sheet, next, limit)
+                }
+                Local::Remote(file) => {
+                    redhaven_conveyance_xlsx::read(buffered(file), sheet, next, limit)
                 }
             }
         });
@@ -366,7 +392,8 @@ fn unreadable(error: XlsxError) -> Error {
     Error::Unreadable { record: 0, message }
 }
 
-/// A Parquet file: a file, a file on a disk of the application's storage, or a file in memory.
+/// A Parquet file: a file, a file on a disk of the application's storage, a file on an SFTP server,
+/// or a file in memory.
 ///
 /// Each record names its values by the file's columns. Each value is the text of its column's
 /// value: a number as its decimal, a decimal with its scale, a date, a time, and a timestamp as
@@ -405,6 +432,16 @@ impl Parquet {
         }
     }
 
+    /// The Parquet file at `path` on the SFTP server `server`.
+    ///
+    /// A resume connects once, and reads the footer and the row groups of each batch from the
+    /// server. The cursor holds the file's time of last change, as the server reports it.
+    pub fn sftp(server: &Sftp, path: impl Into<Arc<str>>) -> Self {
+        Self {
+            file: Place::Sftp(Remote::on(server.clone(), path.into())),
+        }
+    }
+
     /// A Parquet file in memory.
     pub fn bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
         Self {
@@ -431,6 +468,9 @@ impl Source for Parquet {
                         message: format!("{}: {error}", path.display()),
                     })?;
                 redhaven_conveyance_parquet::read(file, position, limit)
+            }
+            Local::Remote(file) => {
+                redhaven_conveyance_parquet::read_seekable(buffered(file), position, limit)
             }
         });
         let page = read.await?.map_err(not_parquet)?;
@@ -500,11 +540,13 @@ enum Place<M> {
     File(PathBuf),
     Memory(M),
     Disk(Stored),
+    Sftp(Remote),
 }
 
 enum Local<M> {
     File(PathBuf),
     Memory(M),
+    Remote(Box<RemoteFile>),
 }
 
 impl<M: Clone> Place<M> {
@@ -517,12 +559,19 @@ impl<M: Clone> Place<M> {
             Self::Memory(memory) => Ok((Local::Memory(memory.clone()), cursor, None)),
             Self::Disk(stored) => {
                 let copy = stored.copy().await?;
-                let cursor = cursor.map(|cursor| copy.unmarked(cursor)).transpose()?;
+                let cursor = cursor
+                    .map(|cursor| unmarked(cursor, &copy.mark))
+                    .transpose()?;
                 Ok((
                     Local::File(copy.path.clone()),
                     cursor,
                     Some(Arc::clone(&copy.mark)),
                 ))
+            }
+            Self::Sftp(remote) => {
+                let (file, mark) = remote.open().await?;
+                let cursor = cursor.map(|cursor| unmarked(cursor, &mark)).transpose()?;
+                Ok((Local::Remote(Box::new(file)), cursor, Some(mark)))
             }
         }
     }
@@ -594,23 +643,214 @@ impl Stored {
     }
 }
 
-impl Copy {
-    fn unmarked<'a>(&self, cursor: &'a str) -> Result<&'a str, Error> {
-        let (cursor, mark) = cursor
-            .rsplit_once('@')
-            .ok_or_else(|| Error::InvalidCursor {
-                cursor: cursor.to_owned(),
-            })?;
-        if mark != &*self.mark {
-            return Err(Error::SourceChanged {
-                change: format!(
-                    "its time of last change was {mark}, and is {}, in nanoseconds since 1970",
-                    self.mark
-                ),
-            });
-        }
-        Ok(cursor)
+fn unmarked<'a>(cursor: &'a str, now: &str) -> Result<&'a str, Error> {
+    let (cursor, mark) = cursor
+        .rsplit_once('@')
+        .ok_or_else(|| Error::InvalidCursor {
+            cursor: cursor.to_owned(),
+        })?;
+    if mark != now {
+        return Err(Error::SourceChanged {
+            change: format!(
+                "its time of last change was {mark}, and is {now}, in nanoseconds since 1970"
+            ),
+        });
     }
+    Ok(cursor)
+}
+
+/// An SFTP server, with its host key and the login of its user. A source reads its file from it,
+/// with [`Csv::sftp`], [`Xlsx::sftp`], or [`Parquet::sftp`].
+///
+/// A connection checks the server's host key before the login, and stops at another key. A read
+/// asks the server for the bytes from the checkpoint, and for those that the file's parser needs,
+/// such as the header row of a CSV file or the footer of a Parquet file. A failed request stops
+/// the run, and the next resume connects again. The application's config holds the host key and
+/// the login. The `Debug` text of a server holds no password and no key.
+///
+/// ```
+/// use redhaven_conveyance::{Csv, Sftp};
+///
+/// let password = std::env::var("SFTP_PASSWORD").unwrap_or_default();
+/// let server = Sftp::server("sftp.example.com", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...")
+///     .port(2222)
+///     .password("imports", password);
+/// let source = Csv::sftp(&server, "exports/customers.csv");
+/// ```
+#[derive(Clone, Debug)]
+pub struct Sftp {
+    login: Arc<SftpLogin>,
+}
+
+impl Sftp {
+    /// The SFTP server at `host`, on the port 22. Its `host_key` is its public key in the OpenSSH
+    /// format, such as `ssh-ed25519 AAAA...`: a line of `known_hosts` without its host names.
+    pub fn server(host: impl Into<String>, host_key: impl Into<String>) -> SftpServer {
+        SftpServer {
+            host: host.into(),
+            port: 22,
+            host_key: host_key.into(),
+        }
+    }
+}
+
+/// An SFTP server and its host key, before the login of its user. [`Sftp::server`] makes one, and
+/// its login makes the [`Sftp`] that a source reads from.
+#[derive(Clone, Debug)]
+pub struct SftpServer {
+    host: String,
+    port: u16,
+    host_key: String,
+}
+
+impl SftpServer {
+    /// The server on `port`, in place of 22.
+    #[must_use]
+    pub fn port(self, port: u16) -> Self {
+        Self {
+            host: self.host,
+            port,
+            host_key: self.host_key,
+        }
+    }
+
+    /// The login of `user` with `password`.
+    pub fn password(self, user: impl Into<String>, password: impl Into<String>) -> Sftp {
+        self.login(user.into(), Login::Password(password.into()))
+    }
+
+    /// The login of `user` with `key`, a private key in the OpenSSH format.
+    pub fn key(self, user: impl Into<String>, key: impl Into<String>) -> Sftp {
+        self.login(
+            user.into(),
+            Login::Key {
+                key: key.into(),
+                passphrase: None,
+            },
+        )
+    }
+
+    /// The login of `user` with `key`, an encrypted private key in the OpenSSH format, and its
+    /// `passphrase`.
+    pub fn encrypted_key(
+        self,
+        user: impl Into<String>,
+        key: impl Into<String>,
+        passphrase: impl Into<String>,
+    ) -> Sftp {
+        self.login(
+            user.into(),
+            Login::Key {
+                key: key.into(),
+                passphrase: Some(passphrase.into()),
+            },
+        )
+    }
+
+    fn login(self, user: String, login: Login) -> Sftp {
+        Sftp {
+            login: Arc::new(SftpLogin {
+                host: self.host,
+                port: self.port,
+                host_key: self.host_key,
+                user,
+                login,
+            }),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Remote {
+    server: Sftp,
+    path: Arc<str>,
+    connection: Arc<Mutex<Option<Arc<Connection>>>>,
+}
+
+impl Clone for Remote {
+    fn clone(&self) -> Self {
+        Self::on(self.server.clone(), Arc::clone(&self.path))
+    }
+}
+
+impl Remote {
+    fn on(server: Sftp, path: Arc<str>) -> Self {
+        Self {
+            server,
+            path,
+            connection: Arc::default(),
+        }
+    }
+
+    async fn connection(&self) -> Result<Arc<Connection>, Error> {
+        let connected = self
+            .connection
+            .lock()
+            .ok()
+            .and_then(|connection| connection.clone());
+        if let Some(connection) = connected {
+            return Ok(connection);
+        }
+        let connection = redhaven_conveyance_sftp::connect(&self.server.login)
+            .await
+            .map_err(|error| self.refused(error))?;
+        let connection = Arc::new(connection);
+        if let Ok(mut slot) = self.connection.lock() {
+            *slot = Some(Arc::clone(&connection));
+        }
+        Ok(connection)
+    }
+
+    async fn open(&self) -> Result<(RemoteFile, Arc<str>), Error> {
+        let file = self
+            .connection()
+            .await?
+            .open(&self.path)
+            .await
+            .map_err(|error| self.refused(error))?;
+        let mark = file.modified.map_or_else(
+            || "-".to_owned(),
+            |seconds| (u128::from(seconds) * 1_000_000_000).to_string(),
+        );
+        Ok((file, mark.into()))
+    }
+
+    fn refused(&self, error: SftpError) -> Error {
+        let SftpLogin {
+            host,
+            port,
+            host_key,
+            user,
+            ..
+        } = &*self.server.login;
+        let server = format!("the SFTP server \"{host}:{port}\"");
+        let message = match error {
+            SftpError::InvalidHostKey { message } => {
+                format!("the host key of {server} isn't an OpenSSH public key: {message}")
+            }
+            SftpError::InvalidKey { message } => format!(
+                "the private key of the user \"{user}\" of {server} isn't an OpenSSH private \
+                 key, or its passphrase is wrong: {message}"
+            ),
+            SftpError::Unreachable { message } => format!("{server} can't be reached: {message}"),
+            SftpError::OtherHostKey { presented } => format!(
+                "{server} presented the host key \"{presented}\", and the source expects \
+                 \"{host_key}\""
+            ),
+            SftpError::Refused => format!("{server} refused the login of the user \"{user}\""),
+            SftpError::NoFile => format!("{server} has no file \"{}\"", self.path),
+            SftpError::Failed { message } => {
+                format!("{server} failed the open of \"{}\": {message}", self.path)
+            }
+        };
+        Error::Unreadable { record: 0, message }
+    }
+}
+
+const BYTES_PER_REMOTE_READ: usize = 65_536;
+
+fn buffered(file: Box<RemoteFile>) -> BufReader<Box<RemoteFile>> {
+    BufReader::with_capacity(BYTES_PER_REMOTE_READ, file)
 }
 
 fn marked(records: Records, mark: Option<Arc<str>>) -> Records {
@@ -628,15 +868,6 @@ fn marked(records: Records, mark: Option<Arc<str>>) -> Records {
 mod tests {
     use super::*;
 
-    fn copy(mark: &str) -> Copy {
-        let directory = tempfile::tempdir().unwrap();
-        Copy {
-            path: directory.path().join("copy"),
-            mark: mark.into(),
-            _directory: directory,
-        }
-    }
-
     #[test]
     fn the_cursor_of_a_copy_ends_with_its_mark() {
         let read = marked(
@@ -648,11 +879,11 @@ mod tests {
         assert_eq!(read.records, [Record::new([("a", "1")])]);
         assert!(read.end);
         assert_eq!(
-            copy("1734630000123456789").unmarked(&read.cursor).ok(),
+            unmarked(&read.cursor, "1734630000123456789").ok(),
             Some("12/40")
         );
-        assert_eq!(copy("-").unmarked("12/40@-").ok(), Some("12/40"));
-        assert_eq!(copy("5").unmarked("a@b@5").ok(), Some("a@b"));
+        assert_eq!(unmarked("12/40@-", "-").ok(), Some("12/40"));
+        assert_eq!(unmarked("a@b@5", "5").ok(), Some("a@b"));
     }
 
     #[test]
@@ -665,14 +896,14 @@ mod tests {
 
     #[test]
     fn a_copy_of_another_mark_is_a_change_of_the_source() {
-        let error = copy("6").unmarked("12/40@5").unwrap_err();
+        let error = unmarked("12/40@5", "6").unwrap_err();
 
         assert!(
             matches!(&error, Error::SourceChanged { change } if change == "its time of last change was 5, and is 6, in nanoseconds since 1970"),
             "{error:?}"
         );
         assert!(
-            matches!(copy("6").unmarked("12/40"), Err(Error::InvalidCursor { cursor }) if cursor == "12/40"),
+            matches!(unmarked("12/40", "6"), Err(Error::InvalidCursor { cursor }) if cursor == "12/40"),
         );
     }
 

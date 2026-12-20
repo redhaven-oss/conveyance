@@ -15,7 +15,7 @@ const LAYERS: [&str; 7] = [
 
 /// The framework's surfaces and the crates of `crates/`, with the only modules that use each one,
 /// and what the others do instead. A path is on the longest surface that it starts with.
-const SURFACES: [(&str, &[&str], &str); 12] = [
+const SURFACES: [(&str, &[&str], &str); 13] = [
     (
         "redhaven_conveyance_csv",
         &["source"],
@@ -27,6 +27,12 @@ const SURFACES: [(&str, &[&str], &str); 12] = [
         &["source"],
         "`src/source.rs` is the one way in to `redhaven-conveyance-parquet`. Add what you need to \
          its `Parquet`, and give the other modules its `Records`.",
+    ),
+    (
+        "redhaven_conveyance_sftp",
+        &["source"],
+        "`src/source.rs` is the one way in to `redhaven-conveyance-sftp`. Add what you need to its \
+         `Sftp`, and give the other modules its `Records`.",
     ),
     (
         "redhaven_conveyance_xlsx",

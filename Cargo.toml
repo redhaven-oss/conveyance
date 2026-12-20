@@ -1,12 +1,13 @@
 # Each crate of `crates/` is a member, and a default member, so that `cargo test` runs its tests.
-# So is `with-tenantry`, which holds the tests of Conveyance with Tenantry, and `prototypes`, which
-# holds the two prototypes of the design. Neither is ever published.
+# So is `with-tenantry`, which holds the tests of Conveyance with Tenantry, `prototypes`, which
+# holds the two prototypes of the design, and `test-sftp`, the SFTP server of the tests. None is
+# ever published.
 # `with-old-tenantry` holds the tests with Tenantry 0.12.0, and `examples/showcase` is the showcase
 # app. Each is a package of its own, with its own lock file, and is never published either.
 # `scripts/check` runs their tests.
 [workspace]
-members = ["crates/csv", "crates/parquet", "crates/xlsx", "prototypes", "with-tenantry"]
-default-members = [".", "crates/csv", "crates/parquet", "crates/xlsx", "prototypes", "with-tenantry"]
+members = ["crates/csv", "crates/parquet", "crates/sftp", "crates/xlsx", "prototypes", "test-sftp", "with-tenantry"]
+default-members = [".", "crates/csv", "crates/parquet", "crates/sftp", "crates/xlsx", "prototypes", "test-sftp", "with-tenantry"]
 exclude = ["with-old-tenantry", "examples/showcase"]
 
 [workspace.package]
@@ -53,6 +54,7 @@ exclude = [
   "CONTRIBUTING.md",
   "ROADMAP.md",
   "clippy.toml",
+  "test-sftp/",
   "with-old-tenantry/",
   "with-tenantry/",
 ]
@@ -61,6 +63,7 @@ exclude = [
 laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
 redhaven-conveyance-csv = { version = "0.1.0", path = "crates/csv" }
 redhaven-conveyance-parquet = { version = "0.1.0", path = "crates/parquet" }
+redhaven-conveyance-sftp = { version = "0.1.0", path = "crates/sftp" }
 redhaven-conveyance-xlsx = { version = "0.1.0", path = "crates/xlsx" }
 # Which tenant the running work is for, from the application's tenancy package, if it has one.
 redhaven-tenant = "1"
@@ -91,6 +94,8 @@ laravel-rust = { version = "0.4", default-features = false, features = [
 ] }
 parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
+# `tests/sftp.rs` reads its files from an SFTP server in its own process.
+redhaven-conveyance-test-sftp = { path = "test-sftp" }
 # `tests/run.rs` writes the workbooks of its XLSX imports.
 rust_xlsxwriter = "0.106"
 # The tests' inputs derive `Deserialize`, as an application's `#[laravel::input]` does.

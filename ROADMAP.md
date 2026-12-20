@@ -15,7 +15,7 @@ Three rules hold for each gap:
 | G-1 | XLSX files. | Done. |
 | G-2 | Parquet files. | Done. |
 | G-3 | Files on S3. | Done, with a whole download per resume. |
-| G-4 | Files on SFTP. | Open. |
+| G-4 | Files on SFTP. | Done, with a read from the checkpoint. |
 | G-5 | REST APIs, with pages. | Open. |
 | G-6 | Another database. | Open. |
 | G-7 | A queued job of Conveyance's own. | Stays the application's, until the framework has a generic job. |
@@ -52,8 +52,9 @@ Three rules hold for each gap:
 
 - **Before.** No SFTP.
 - **What it has now.** As G-3.
-- **Stays.** Keys and host keys. The application's config holds them.
-- **Done when.** A disk or a source reads from SFTP, with a read from the checkpoint's offset, and the cursor holds the file's size and modification time. A test runs against an SFTP server in CI.
+- **Done.** `Csv::sftp`, `Xlsx::sftp`, and `Parquet::sftp` read a file on an SFTP server, which an `Sftp` names, with its host key and a login by password or private key. The SSH client is in `crates/sftp`, on `russh` and `russh-sftp`, without C code. A resume connects once, and checks the host key before the login. Each read asks the server for the bytes from the checkpoint, and for those that the parser needs: the header row of a CSV file, the footer and the row groups of a Parquet file, the sheet of a workbook. The cursor holds the file's length and its time of last change, so a file that changed fails with `SourceChanged`. `tests/sftp.rs` runs each kind of file from an SFTP server in the test's own process, in `test-sftp/`, changes the file between resumes, fails a request mid-run and resumes, and checks each failed connection's message. It also checks that a read near the end of a 2 MB file asks for less than a quarter of it.
+- **Stays.** Keys and host keys: the application's config holds them, and Conveyance reads no `known_hosts` file. An SSH agent, a keyboard-interactive login, and a user certificate. A time of last change finer than a second: SFTP version 3 has none, so the mark is the length and the second.
+- **Was done when.** A disk or a source reads from SFTP, with a read from the checkpoint's offset, and the cursor holds the file's size and modification time. A test runs against an SFTP server in CI.
 
 ### G-5: REST APIs
 
@@ -99,7 +100,7 @@ Three rules hold for each gap:
 
 ### G-11: A change mark beyond the length
 
-- **Before.** `Csv`, `Xlsx`, and `Parquet` check the length of their file. A file that changed in place with the same length passes, unless it is on a disk, whose time of last change is in the cursor.
+- **Before.** `Csv`, `Xlsx`, and `Parquet` check the length of their file. A file that changed in place with the same length passes, unless it is on a disk or an SFTP server, whose time of last change is in the cursor.
 - **What it has now.** `SourceChanged` and the length in the cursor.
 - **Stays.** A source that changes while a run reads it fails. The run doesn't restart by itself.
 - **Done when.** `Csv` stores a hash of the bytes before the checkpoint in its cursor, or the file's modification time, and a test changes one byte of a file in the middle of a run.
