@@ -58,6 +58,7 @@ Conveyance 0.1 doesn't:
 | `Feed::finish`, `struct Run` | The end of a run, in the transaction that marks it done: the tenant, the run, and its counts. A sync deletes there the rows that no batch of the run wrote. |
 | `struct Report` | What a run did: `read`, `written`, `rejected`, `attempts`. |
 | `start`, `resume`, `run` | `start` makes a run in the work's tenant and returns its ID. `resume` runs it to its end. `run` is both. |
+| `prune` | Deletes the staged records of the feed's done runs in the work's tenant, past an age, a batch at a time. |
 | `create_tables!` | Writes the migration of the three tables. |
 | `resume_job!` | Writes the application's queued job that resumes a run of one feed. |
 | `enum Error` | Each reason why Conveyance stopped work. Each message names its fix. |
@@ -87,7 +88,7 @@ Conveyance holds tenant data. It never depends on a tenancy package. It depends 
 
 Conveyance uses three items of `redhaven-tenant`:
 
-1. `current()` before any SQL. `start` and `resume` read it first, in `src/tenant.rs`, and find the run's tenant from it and from the feed's `CENTRAL`. The crate docs give the whole rule. Work outside a tenant is `Error::Outside`, so a queued job that lost its tenant fails before it writes.
+1. `current()` before any SQL. `start`, `resume`, and `prune` read it first, in `src/tenant.rs`, and find the run's tenant from it and from the feed's `CENTRAL`. The crate docs give the whole rule. Work outside a tenant is `Error::Outside`, so a queued job that lost its tenant fails before it writes.
 2. `tenancy()`, to know whether the program has a tenancy package. Without one, the tenants' work is the work of no tenant.
 3. `tenant_table!`, for each of the three tables, with the column `tenant_id`. So the tenancy package deletes a tenant's runs, staging, and quarantine with the tenant.
 

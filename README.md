@@ -267,9 +267,19 @@ A record in the quarantine wrote no row, so the delete would delete its row too.
 
 ## The audit trail and the quarantine
 
-The run's row in `conveyance_runs` is its audit trail: its feed, status, counts, attempts, last error, and the times it started and ended. Its staged records stay in `conveyance_staging`, by their number. Each rejected record is in `conveyance_quarantine`, with its number, its fields, and the errors of its input or its batch check, by field. A ragged record or a value of the wrong type gets an error of its own, under `record` or its field.
+The run's row in `conveyance_runs` is its audit trail: its feed, status, counts, attempts, last error, and the times it started and ended. Its staged records stay in `conveyance_staging`, by their number, until a `prune`. Each rejected record is in `conveyance_quarantine`, with its number, its fields, and the errors of its input or its batch check, by field. A ragged record or a value of the wrong type gets an error of its own, under `record` or its field.
 
 Each table has `tenant_id`, which holds the run's tenant, and is empty for a run of no tenant. Read them with a filter on it.
+
+## Pruning the staging
+
+A done run reads its staging no more, so the staging is only its audit trail. `prune(&feed, older_than)` deletes the staged records of each run of the feed in the work's tenant that was done at least `older_than` ago, a batch at a time, and returns how many it deleted. The run's row and its quarantine stay, and so does the staging of each run that isn't done. Call it from the application's schedule, in each tenant:
+
+```rust
+use std::time::Duration;
+
+let deleted = redhaven_conveyance::prune(&feed, Duration::from_hours(24 * 30)).await?;
+```
 
 ## Tenants
 
@@ -335,7 +345,7 @@ A test without the tenancy package passes work that fails in production, such as
 - A `Csv` record is text. `Record::number` reads an integer or a decimal, and nothing else, such as `1,200` or `$12`. Map such a value in `input` yourself.
 - A batch can hold two records of one key. One upsert of both fails on PostgreSQL with "ON CONFLICT DO UPDATE command cannot affect row a second time". `write` keeps the last record of each key, as the example does. Across batches, the later batch wins.
 - Two runs that write the same rows at the same time can deadlock on MySQL and MariaDB. The database stops one, and its attempt fails. The next resume goes on from its checkpoint. A queued job retries by itself.
-- Each run's staged records stay in `conveyance_staging` after the run is done. Delete them yourself, by `run_id`, once the audit trail needs them no more.
+- Each run's staged records stay in `conveyance_staging` after the run is done, until a `prune`.
 - A run applies one batch in one transaction, with the feed's `write`. A large `batch_size` holds the transaction longer, and the locks of its rows.
 - `resume` of a run whose feed changed its `Input` or its `write` applies the rest of the source with the new code. The earlier batches keep what the old code wrote.
 - A source reads each page apart. A source whose order changes between reads, such as a query without `order_by`, gives some records twice and others never.

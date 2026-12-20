@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use laravel::db::{self, Values, col, values};
 use laravel::str::Uuid;
 use serde_json::Value;
@@ -250,6 +252,55 @@ pub async fn resume<F: Feed>(feed: &F, id: Uuid) -> laravel::Result<Report> {
             Err(error)
         }
     }
+}
+
+/// Deletes the staged records of each run of `feed` in the work's tenant that was done at least
+/// `older_than` ago, and returns how many it deleted.
+///
+/// A run that is done reads its staging no more, so the staging of a done run is only its audit
+/// trail. Its row and its quarantine stay. A run that isn't done keeps its staging.
+///
+/// Each delete takes at most the feed's `batch_size` of records, so a large run deletes in many
+/// short statements.
+///
+/// # Errors
+///
+/// [`Error::InvalidName`], an error of the tenant, such as [`Error::Outside`], or the database's
+/// error. A prune that stops keeps what it deleted, and the next prune goes on.
+pub async fn prune<F: Feed>(feed: &F, older_than: Duration) -> laravel::Result<u64> {
+    let tenant = check::<F>(feed)?;
+    let Ok(before) = laravel::now().timestamp().checked_sub(older_than) else {
+        return Ok(0);
+    };
+    let staged = db::table(STAGING)
+        .select(["run_id"])
+        .filter(col(COLUMN).eq(tenant.as_str()));
+    let runs: Vec<(Uuid, i64)> = db::table(RUNS)
+        .select(["id", "fetched"])
+        .filter(
+            col(COLUMN).eq(tenant.as_str())
+                & col("feed").eq(F::NAME)
+                & col("status").eq("done")
+                & col("finished_at").le(before)
+                & col("id").is_in(staged),
+        )
+        .get()
+        .await?;
+    let size = feed.batch_size().max(1);
+    let mut deleted = 0;
+    for (id, fetched) in runs {
+        for from in (0..count_of(fetched)).step_by(size) {
+            deleted += db::table(STAGING)
+                .filter(
+                    col(COLUMN).eq(tenant.as_str())
+                        & col("run_id").eq(id)
+                        & col("number").le(signed(from + count(size))),
+                )
+                .delete()
+                .await?;
+        }
+    }
+    Ok(deleted)
 }
 
 fn check<F: Feed>(_: &F) -> Result<Tenant, Error> {
