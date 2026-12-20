@@ -1,4 +1,5 @@
-use laravel::validation::{InvalidInput, Validate, ValidationError};
+pub(crate) use laravel::validation::InvalidInput;
+use laravel::validation::{Validate, ValidationError};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -30,6 +31,13 @@ pub(crate) async fn check<I: Input>(json: Value) -> laravel::Result<Checked<I>> 
         Ok(()) => Ok(Checked::Accepted(input)),
         Err(ValidationError::Invalid(errors)) => Ok(Checked::Rejected(errors_of(&errors))),
         Err(ValidationError::Failed(error)) => Err(error),
+    }
+}
+
+pub(crate) fn checked<I>(result: Result<I, InvalidInput>) -> Checked<I> {
+    match result {
+        Ok(row) => Checked::Accepted(row),
+        Err(errors) => Checked::Rejected(errors_of(&errors)),
     }
 }
 

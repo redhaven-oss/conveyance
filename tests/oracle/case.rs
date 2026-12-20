@@ -10,6 +10,9 @@ use super::rng::Choices;
 /// Where an import runs: a tenant by its ID, or central for `""`.
 pub const SCOPES: [&str; 5] = ["acme", "globex", "acme-west", "7", ""];
 
+/// The customer ID that the batch check of each import rejects.
+pub const UNKNOWN: &str = "C-4";
+
 /// The header of each CSV file.
 pub const HEADER: &str = "Row,Customer ID,Email,Name,Seats";
 
@@ -23,7 +26,7 @@ pub struct Customer {
 }
 
 /// A record of a CSV file: its line, its values as a table holds them, and the customer that its
-/// input accepts, if any.
+/// input and the batch check accept, if any.
 #[derive(Clone, Debug)]
 pub struct Line {
     pub row: i64,
@@ -56,7 +59,7 @@ impl Import {
         text
     }
 
-    /// The rows of the lines whose input rejects them, from 1.
+    /// The rows of the lines whose input or batch check rejects them, from 1.
     pub fn rejected(&self) -> Vec<i64> {
         self.lines
             .iter()
@@ -65,7 +68,7 @@ impl Import {
             .collect()
     }
 
-    /// The rows of the lines whose input accepts them, in order.
+    /// The rows of the lines whose input and batch check accept them, in order.
     pub fn accepted(&self) -> Vec<i64> {
         self.lines
             .iter()
@@ -229,7 +232,7 @@ fn line(choices: &mut Choices, row: i64) -> Line {
         6 => ("many".to_owned(), false),
         _ => ("10001".to_owned(), false),
     };
-    let accepted = (valid_email && valid_seats).then(|| Customer {
+    let accepted = (valid_email && valid_seats && id != UNKNOWN).then(|| Customer {
         external_id: id.clone(),
         email: email.clone(),
         name: name.clone(),

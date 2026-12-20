@@ -1,7 +1,7 @@
 use laravel::str::Uuid;
 use serde_json::Value;
 
-use crate::input::Input;
+use crate::input::{Input, InvalidInput};
 use crate::record::Record;
 use crate::source::Source;
 
@@ -127,6 +127,50 @@ pub trait Feed: Send + Sync + 'static {
         rows: Vec<Self::Input>,
         batch: &Batch,
     ) -> impl Future<Output = laravel::Result<()>> + Send;
+
+    /// Checks a batch of valid inputs before [`write`](Feed::write), with what one query can
+    /// see of all of them, such as the IDs of their related models.
+    ///
+    /// It returns one result for each row, in the order of the rows. An `Ok` row goes to `write`,
+    /// as it is or with a field that the check filled in. An `Err` row goes to the quarantine,
+    /// with its errors. By default, each row is `Ok` as it is. A batch without a valid input isn't
+    /// checked.
+    ///
+    /// It runs in the transaction of [`write`](Feed::write), after the run moves its checkpoint
+    /// past the batch. So a check that fails moves nothing, and a second worker of the same run
+    /// finds the checkpoint moved, and checks nothing.
+    ///
+    /// ```
+    /// use laravel::validation::InvalidInput;
+    /// # #[laravel::input]
+    /// # struct OrderInput { customer: String }
+    ///
+    /// fn checked(rows: Vec<OrderInput>, known: &[&str]) -> Vec<Result<OrderInput, InvalidInput>> {
+    ///     rows.into_iter()
+    ///         .map(|row| {
+    ///             if known.contains(&row.customer.as_str()) {
+    ///                 Ok(row)
+    ///             } else {
+    ///                 Err(InvalidInput::new().with("customer", "no customer has this ID"))
+    ///             }
+    ///         })
+    ///         .collect()
+    /// }
+    /// # assert!(checked(vec![OrderInput { customer: "7".into() }], &[]).remove(0).is_err());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Its own error, or the database's. The run stops, and a resume checks the batch again. The
+    /// run also stops when the check returns more or fewer results than rows.
+    fn check_batch(
+        &self,
+        rows: Vec<Self::Input>,
+        batch: &Batch,
+    ) -> impl Future<Output = laravel::Result<Vec<Result<Self::Input, InvalidInput>>>> + Send {
+        let _ = batch;
+        std::future::ready(Ok(rows.into_iter().map(Ok).collect()))
+    }
 
     /// How many records a read takes, and how many rows a write gets at most. It is 500 by
     /// default, and 1 at least.

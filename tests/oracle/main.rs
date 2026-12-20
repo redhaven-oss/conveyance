@@ -4,7 +4,7 @@
 //! resumes each run until it is done. Then it checks each row against what the case says:
 //!
 //! - Each record that its input accepts is written once, and no record is lost.
-//! - Each record that its input rejects is in the quarantine, and no other.
+//! - Each record that its input or its batch check rejects is in the quarantine, and no other.
 //! - A scope's customers are those it had, then its accepted records, the last of an ID winning.
 //! - No row crosses tenants: each row of a run has the run's tenant, and the other scopes keep
 //!   their rows.
@@ -31,11 +31,12 @@ use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, Values, col, values};
 use laravel::str::Uuid;
 use laravel::testing::prelude::*;
+use laravel::validation::InvalidInput;
 use redhaven_conveyance::{Batch, Csv, Feed, Record, Records, Source, Table, resume, start};
 use redhaven_tenant::{Current, Id, Tenancy};
 use serde_json::{Value, json};
 
-use self::case::{Case, Customer, Import};
+use self::case::{Case, Customer, Import, UNKNOWN};
 use self::rng::{Choices, Run, simpler};
 
 redhaven_tenant::tenancy!(Tenancy::new("conveyance-oracle"));
@@ -165,6 +166,33 @@ async fn write(rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
     Ok(())
 }
 
+/// The batch check of each import: it knows no account `C-4`.
+///
+/// It reads the database once, as a lookup of related models would, so an outage can stop it.
+/// It finds no write of a row of its batch: the check runs before the batch's write, and a batch
+/// whose transaction failed wrote nothing.
+async fn check_batch(
+    rows: Vec<CustomerInput>,
+    batch: &Batch,
+) -> laravel::Result<Vec<Result<CustomerInput, InvalidInput>>> {
+    let first = i64::try_from(batch.first()).expect("a small number");
+    let written = db::table("oracle_writes")
+        .filter(col("run_id").eq(batch.run()) & col("row").ge(first))
+        .count()
+        .await?;
+    assert_eq!(written, 0, "a write got a row of the batch from {first}");
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            if row.external_id == UNKNOWN {
+                Err(InvalidInput::new().with("external_id", "no account has this ID"))
+            } else {
+                Ok(row)
+            }
+        })
+        .collect())
+}
+
 /// The import of a tenant.
 struct TenantImport<'a>(&'a Import);
 
@@ -182,6 +210,14 @@ impl Feed for TenantImport<'static> {
 
     fn input(&self, record: &Record) -> Value {
         input(record)
+    }
+
+    async fn check_batch(
+        &self,
+        rows: Vec<CustomerInput>,
+        batch: &Batch,
+    ) -> laravel::Result<Vec<Result<CustomerInput, InvalidInput>>> {
+        check_batch(rows, batch).await
     }
 
     async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
@@ -205,6 +241,14 @@ impl Feed for CentralImport<'static> {
 
     fn input(&self, record: &Record) -> Value {
         input(record)
+    }
+
+    async fn check_batch(
+        &self,
+        rows: Vec<CustomerInput>,
+        batch: &Batch,
+    ) -> laravel::Result<Vec<Result<CustomerInput, InvalidInput>>> {
+        check_batch(rows, batch).await
     }
 
     async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {

@@ -61,6 +61,20 @@ pub enum Error {
         /// What the source said.
         message: String,
     },
+    /// A feed's [`check_batch`](crate::Feed::check_batch) returned more or fewer results than it
+    /// got rows.
+    #[error(
+        "the `check_batch` of the feed `{feed}` returned {results} results for {rows} rows; \
+         return one result for each row, in the order of the rows"
+    )]
+    UnevenCheck {
+        /// The feed's stored name.
+        feed: &'static str,
+        /// How many rows the check got.
+        rows: usize,
+        /// How many results it returned.
+        results: usize,
+    },
     /// The work is in no tenant and not in central, and the program has a tenancy package. So
     /// the run has no tenant.
     ///

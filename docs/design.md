@@ -33,7 +33,7 @@ Conveyance 0.1 doesn't:
 - An **input** is the `#[laravel::input]` struct that a record fills. Its rules validate the record.
 - A **run** is one pass of a feed over its source, with an ID.
 - **Staging** holds the records that a run read and hasn't applied yet.
-- The **quarantine** holds the records that their input rejected, with the errors.
+- The **quarantine** holds the records that their input or the feed's batch check rejected, with the errors.
 - A **checkpoint** is the run's place: the source's cursor, and how many records it read and applied.
 - The **audit trail** is the run's row in `conveyance_runs`, its staged records, and its quarantine.
 
@@ -41,7 +41,7 @@ Conveyance 0.1 doesn't:
 
 | Item | What it is |
 | --- | --- |
-| `trait Feed` | `NAME`, `CENTRAL`, `type Source`, `type Input`, `source()`, `input(&Record) -> Value`, `write(Vec<Input>, &Batch)`, `batch_size()`. |
+| `trait Feed` | `NAME`, `CENTRAL`, `type Source`, `type Input`, `source()`, `input(&Record) -> Value`, `check_batch(Vec<Input>, &Batch) -> Vec<Result<Input, InvalidInput>>`, `write(Vec<Input>, &Batch)`, `batch_size()`. |
 | `trait Source` | `read(cursor, limit) -> Records`. A source is stateless: the cursor is the whole state, and the run stores it. |
 | `Source::map`, `struct Mapped` | A source whose records another source gives, each changed by a function before the run stages it. Its cursor is the other source's. A feed names it as `Mapped<Csv>`, whatever the function. |
 | `struct Records` | A page: the records, the next cursor, and whether the source ended. |
@@ -68,13 +68,13 @@ The code lives in eight modules, in this order of use: `record`, `error`, `sourc
 A run has two phases for each batch, and each phase is one transaction:
 
 1. **Fetch.** Read a page from the source at the checkpoint's cursor. Insert its records into staging, and move the checkpoint past them, with the new cursor.
-2. **Apply.** Read the staged records past the applied count. Validate each with the input. Call the feed's `write` with the valid ones, insert the others into the quarantine, and move the applied count past them.
+2. **Apply.** Read the staged records past the applied count. Validate each with the input. Move the applied count past them. Call the feed's `check_batch` with the valid ones, then its `write` with the ones that the check accepted, and insert the others into the quarantine.
 
 After the last page, the run is done.
 
 Each transaction moves the checkpoint with a compare-and-set as its first statement: an update of the run's row whose filter names the counts that the worker read. When the update moves no row, another worker moved the checkpoint first. The worker rolls back, reads the checkpoint again, and goes on from there. So two workers of one run never stage or apply a batch twice, and each sees the other's work.
 
-The compare-and-set is first so that MariaDB's `innodb_snapshot_isolation` never fails the transaction: no read in the transaction comes before its write to the run. CI runs the tests with it on and off.
+The compare-and-set is first so that MariaDB's `innodb_snapshot_isolation` never fails the transaction: no read in the transaction comes before its write to the run. So the feed's `check_batch`, whose reads are the feed's own, runs after it. CI runs the tests with it on and off.
 
 A source that changes before the checkpoint is the one case that the checkpoint can't see. `Csv`, `Xlsx`, and `Parquet` store the length of the file in their cursor, and a resume fails with `SourceChanged` when the length differs. A change that keeps the length passes, unless the file is on a disk or an SFTP server: then the cursor also holds the file's time of last change. A source of another kind needs a mark of its own, such as an `ETag`. A `Rest` page has none: its cursor checks only that the page still has the records read before.
 
