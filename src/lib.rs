@@ -112,14 +112,19 @@
     clippy::unwrap_used
 )]
 
+mod csv;
 mod error;
 mod feed;
 mod input;
 mod job;
+mod parquet;
 mod record;
+mod rest;
 mod run;
+mod sftp;
 mod source;
 mod tenant;
+mod xlsx;
 
 pub use self::error::Error;
 pub use self::feed::{Batch, Feed, Run};

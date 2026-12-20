@@ -6,9 +6,8 @@ rust-version.workspace = true
 description = "An SFTP server in the test's own process, for the tests of the SFTP source. Never published."
 license.workspace = true
 repository.workspace = true
-# The tests of `crates/sftp` and of `redhaven-conveyance` read their files from this server. It is
-# a member of its own, outside `crates/` and `src/`, so that it is never published, and its code
-# gets no mutants.
+# The tests of `redhaven-conveyance` read their SFTP files from this server. It is a member of its
+# own, outside `src/`, so that it is never published, and its code gets no mutants.
 publish = false
 
 [dependencies]

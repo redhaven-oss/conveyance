@@ -1,97 +1,28 @@
-//! Internal to `redhaven-conveyance`, and not for direct use. An application adds
-//! `redhaven-conveyance`, and it brings this crate with it.
-//!
-//! Reads the rows of a sheet of an XLSX file from a row. A page holds the header row, the records
-//! from the row, and the row after the last record. So a run that stops resumes at the row of its
-//! checkpoint, and reads each record once.
-//!
-//! Each value is the text of its cell: a number as its shortest decimal, a date as ISO 8601, a
-//! formula as the value that the file stores for it.
-//!
-//! The crate knows nothing of runs, tenants, or the framework. So the compiler keeps the rest of
-//! `redhaven-conveyance` out of it.
-
-#![warn(
-    missing_docs,
-    unreachable_pub,
-    clippy::allow_attributes,
-    clippy::dbg_macro,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::let_underscore_must_use,
-    clippy::panic,
-    clippy::print_stderr,
-    clippy::print_stdout,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unwrap_used
-)]
-
 use std::io::{Read, Seek, SeekFrom};
 
 use calamine::{DataRef, ExcelDateTime, Reader, Xlsx};
 
-/// The records of one read, from [`read`].
 #[derive(Debug, PartialEq, Eq)]
-pub struct Page {
-    /// The names of the header row: the first row with a value. A column without a name has an
-    /// empty name.
-    pub headers: Vec<String>,
-    /// The rows from the row of the read, in order, at most as many as the read asked for. A row
-    /// without a value is no record. A record has a value for each header, empty for an empty
-    /// cell, and a value for each cell after the last header.
-    pub records: Vec<Vec<String>>,
-    /// The row after the last record of the page, from 0. The next read starts there.
-    pub next: u32,
-    /// The sheet ends after the page: a read from `next` has no records.
-    pub end: bool,
-    /// The length of the file, in bytes.
-    pub length: u64,
+pub(crate) struct Page {
+    pub(crate) headers: Vec<String>,
+    pub(crate) records: Vec<Vec<String>>,
+    pub(crate) next: u32,
+    pub(crate) end: bool,
+    pub(crate) length: u64,
 }
 
-/// Why a read stopped.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Error {
-    /// The file isn't an XLSX workbook, or it can't be read.
+pub(crate) enum Error {
     Unreadable {
-        /// What the reader said.
         message: String,
     },
-    /// The workbook has no sheet of the name, or no sheet at all.
     NoSheet {
-        /// The sheet that the read asked for, or `None` for the first one.
         sheet: Option<String>,
-        /// The names of the workbook's sheets.
         sheets: Vec<String>,
     },
 }
 
-/// Reads at most `limit` records of a sheet of `file`, from the row `from`, counted from 0.
-///
-/// `sheet` names the sheet, or `None` takes the first one. A read from 0 reads the first records
-/// after the header row.
-///
-/// ```
-/// use std::io::Cursor;
-///
-/// # let mut workbook = rust_xlsxwriter::Workbook::new();
-/// # let sheet = workbook.add_worksheet().set_name("Customers").unwrap();
-/// # sheet.write(0, 0, "id").unwrap();
-/// # for row in 1..=3 { sheet.write(row, 0, row).unwrap(); }
-/// # let bytes = workbook.save_to_buffer().unwrap();
-/// let first = redhaven_conveyance_xlsx::read(Cursor::new(&bytes), Some("Customers"), 0, 2).unwrap();
-/// assert_eq!(first.records, [["1"], ["2"]]);
-///
-/// let rest = redhaven_conveyance_xlsx::read(Cursor::new(&bytes), Some("Customers"), first.next, 2).unwrap();
-/// assert_eq!(rest.records, [["3"]]);
-/// assert!(rest.end);
-/// ```
-///
-/// # Errors
-///
-/// [`Error::Unreadable`] when the file isn't a workbook or can't be read, and [`Error::NoSheet`]
-/// when it has no such sheet.
-pub fn read<R: Read + Seek>(
+pub(crate) fn read<R: Read + Seek>(
     mut file: R,
     sheet: Option<&str>,
     from: u32,

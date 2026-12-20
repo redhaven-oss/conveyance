@@ -13,16 +13,13 @@ use laravel::str::Uuid;
 use laravel::time::Timestamp;
 use laravel::time::civil::{Date, DateTime, Time};
 
-use redhaven_conveyance_csv::{Error as CsvError, Page};
-use redhaven_conveyance_parquet::{Error as ParquetError, Page as Groups, Position};
-use redhaven_conveyance_rest::{Error as RestError, Page as RestPage};
-use redhaven_conveyance_sftp::{
-    Connection, Error as SftpError, File as RemoteFile, Login, Server as SftpLogin,
-};
-use redhaven_conveyance_xlsx::{Error as XlsxError, Page as Sheet};
-
+use crate::csv::{Error as CsvError, Page};
 use crate::error::Error;
+use crate::parquet::{Error as ParquetError, Page as Groups, Position};
 use crate::record::Record;
+use crate::rest::{Error as RestError, Page as RestPage};
+use crate::sftp::{Connection, Error as SftpError, File as RemoteFile, Login, Server as SftpLogin};
+use crate::xlsx::{Error as XlsxError, Page as Sheet};
 
 /// Where the records of a feed come from.
 ///
@@ -191,17 +188,15 @@ impl Source for Csv {
                       the text and the position"
         )]
         let read = laravel::task::spawn_blocking(move || match text {
-            Local::Memory(text) => {
-                redhaven_conveyance_csv::read(Cursor::new(text.as_bytes()), next, limit)
-            }
+            Local::Memory(text) => crate::csv::read(Cursor::new(text.as_bytes()), next, limit),
             Local::File(path) => {
                 let file = std::fs::File::open(&path).map_err(|error| CsvError::Unreadable {
                     line: 0,
                     message: format!("{}: {error}", path.display()),
                 })?;
-                redhaven_conveyance_csv::read(file, next, limit)
+                crate::csv::read(file, next, limit)
             }
-            Local::Remote(file) => redhaven_conveyance_csv::read(buffered(file), next, limit),
+            Local::Remote(file) => crate::csv::read(buffered(file), next, limit),
         });
         let page = read.await?.map_err(refused)?;
         if let Some((_, length)) = from
@@ -369,19 +364,15 @@ impl Source for Xlsx {
         let read = laravel::task::spawn_blocking(move || {
             let sheet = sheet.as_deref();
             match workbook {
-                Local::Memory(bytes) => {
-                    redhaven_conveyance_xlsx::read(Cursor::new(bytes), sheet, next, limit)
-                }
+                Local::Memory(bytes) => crate::xlsx::read(Cursor::new(bytes), sheet, next, limit),
                 Local::File(path) => {
                     let file =
                         std::fs::File::open(&path).map_err(|error| XlsxError::Unreadable {
                             message: format!("{}: {error}", path.display()),
                         })?;
-                    redhaven_conveyance_xlsx::read(file, sheet, next, limit)
+                    crate::xlsx::read(file, sheet, next, limit)
                 }
-                Local::Remote(file) => {
-                    redhaven_conveyance_xlsx::read(buffered(file), sheet, next, limit)
-                }
+                Local::Remote(file) => crate::xlsx::read(buffered(file), sheet, next, limit),
             }
         });
         let page = read.await?.map_err(unreadable)?;
@@ -516,17 +507,15 @@ impl Source for Parquet {
                       the file and the position"
         )]
         let read = laravel::task::spawn_blocking(move || match file {
-            Local::Memory(bytes) => redhaven_conveyance_parquet::read_bytes(bytes, position, limit),
+            Local::Memory(bytes) => crate::parquet::read_bytes(bytes, position, limit),
             Local::File(path) => {
                 let file =
                     std::fs::File::open(&path).map_err(|error| ParquetError::Unreadable {
                         message: format!("{}: {error}", path.display()),
                     })?;
-                redhaven_conveyance_parquet::read(file, position, limit)
+                crate::parquet::read(file, position, limit)
             }
-            Local::Remote(file) => {
-                redhaven_conveyance_parquet::read_seekable(buffered(file), position, limit)
-            }
+            Local::Remote(file) => crate::parquet::read_seekable(buffered(file), position, limit),
         });
         let page = read.await?.map_err(not_parquet)?;
         if let Some((_, length)) = from
@@ -689,12 +678,12 @@ impl Source for Rest {
             Pages::Link | Pages::Number { .. } => None,
         };
         let RestPage { records, next } =
-            redhaven_conveyance_rest::page(response.bytes(), &self.records, next_at)
+            crate::rest::page(response.bytes(), &self.records, next_at)
                 .map_err(|error| not_records(&error, url))?;
         let next = match &self.pages {
             Pages::Link => response
                 .header("link")
-                .and_then(redhaven_conveyance_rest::next_link)
+                .and_then(crate::rest::next_link)
                 .map(|link| linked(url, link))
                 .transpose()?,
             Pages::Number { .. } if records.is_empty() => None,
@@ -1239,7 +1228,7 @@ impl Remote {
         if let Some(connection) = connected {
             return Ok(connection);
         }
-        let connection = redhaven_conveyance_sftp::connect(&self.server.login)
+        let connection = crate::sftp::connect(&self.server.login)
             .await
             .map_err(|error| self.refused(error))?;
         let connection = Arc::new(connection);

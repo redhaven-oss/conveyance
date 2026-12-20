@@ -1,12 +1,11 @@
 name: Release
 
-# Publishes each crate of the workspace to crates.io when main gets a version in `Cargo.toml` that
+# Publishes `redhaven-conveyance` to crates.io when main gets a version in `Cargo.toml` that
 # crates.io doesn't have, then tags the commit with `v` and the version. So a pull request that
 # raises the version releases it when it merges, and no one tags by hand. A push to main whose
-# version crates.io has publishes nothing. `scripts/publish` leaves out each crate whose version
-# crates.io has, so a run that stopped can run again. The secret `CARGO_REGISTRY_TOKEN` of the
-# environment `release` holds a crates.io token that may publish each crate of the workspace. Let
-# only main use that environment, so that a workflow on another branch can't read the token.
+# version crates.io has publishes nothing, so a run that stopped can run again. The secret
+# `CARGO_REGISTRY_TOKEN` of the environment `release` holds a crates.io token that may publish the
+# crate. Let only main use that environment, so that a workflow on another branch can't read it.
 on:
   push:
     branches: [main]
@@ -30,7 +29,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      # redhaven-conveyance is published last, so crates.io has each crate when it has this one.
       - name: The version in Cargo.toml, and whether crates.io has it
         id: version
         run: |
@@ -56,7 +54,6 @@ jobs:
       - name: The public API against crates.io
         if: steps.version.outputs.new == 'true'
         run: scripts/semver
-      # Each crate whose version crates.io doesn't have yet, so a run that stopped can run again.
       - name: Publish
         if: steps.version.outputs.new == 'true'
         run: scripts/publish

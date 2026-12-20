@@ -51,9 +51,9 @@ Conveyance 0.2 doesn't:
 | `struct Csv` | The CSV source: `Csv::file(path)` and `Csv::text(text)`. Its cursor is `next/length`, so a file that changed length fails with `SourceChanged`. |
 | `struct Xlsx` | The XLSX source: `Xlsx::file(path)` and `Xlsx::bytes(bytes)`, with `.sheet(name)`. Its cursor is `row/length`, so a file that changed length fails with `SourceChanged`. |
 | `Csv::disk`, `Xlsx::disk`, `Parquet::disk` | A file on a disk of `laravel::storage`. A resume copies it once, and its cursor adds the file's time of last change, after an `@`. |
-| `Csv::sftp`, `Xlsx::sftp`, `Parquet::sftp`, `struct Sftp` | A file on an SFTP server, with its host key and a login. A resume connects once, and each read asks the server for the bytes from the checkpoint. Its cursor adds the file's time of last change, after an `@`. The SSH client is in `crates/sftp`. |
+| `Csv::sftp`, `Xlsx::sftp`, `Parquet::sftp`, `struct Sftp` | A file on an SFTP server, with its host key and a login. A resume connects once, and each read asks the server for the bytes from the checkpoint. Its cursor adds the file's time of last change, after an `@`. The SSH client is in `src/sftp.rs`. |
 | `struct Parquet` | The Parquet source: `Parquet::file(path)` and `Parquet::bytes(bytes)`. Its cursor is `group/row/length`, so a read decodes only the row groups of its records, and a file that changed length fails with `SourceChanged`. |
-| `struct Rest` | The REST source: `Rest::new(request)`, with `.records(pointer)`, `.page_number(query)`, and `.page_cursor(query, pointer)`. Its cursor is `read page`, the records read of a page and the page, so a resume sends the request for the page of its checkpoint. The JSON reader is in `crates/rest`. |
+| `struct Rest` | The REST source: `Rest::new(request)`, with `.records(pointer)`, `.page_number(query)`, and `.page_cursor(query, pointer)`. Its cursor is `read page`, the records read of a page and the page, so a resume sends the request for the page of its checkpoint. The JSON reader is in `src/rest.rs`. |
 | `struct Table` | The database source: `Table::on(connection, table)`, with `.by(key)`. Its cursor is the last key read, `n42` or `tC-1`, so a read takes the rows after it. |
 | `struct Record` | The fields of one record. `text` and `number` give the JSON of a field, and `to_json` all of them. |
 | `trait Input` | A `#[laravel::input]` struct: `Validate + DeserializeOwned`. Each one implements it. |
@@ -66,7 +66,7 @@ Conveyance 0.2 doesn't:
 | `resume_job!` | Writes the application's queued job that resumes a run of one feed. |
 | `enum Error` | Each reason why Conveyance stopped work. Each message names its fix. |
 
-The code lives in eight modules, in this order of use: `record`, `error`, `source`, `input`, `feed`, `tenant`, `run`, `job`. `tests/architecture.rs` holds the order. The CSV parser is `crates/csv`, the XLSX reader is `crates/xlsx`, the Parquet reader is `crates/parquet`, the SSH client is `crates/sftp`, and the JSON reader of a page is `crates/rest`. None needs anything of the framework, and `src/source.rs` is the way in to each.
+The code lives in one crate, `redhaven-conveyance`, in eight modules, in this order of use: `record`, `error`, `source`, `input`, `feed`, `tenant`, `run`, `job`. Below them are the parsers: the CSV parser is `src/csv.rs`, the XLSX reader is `src/xlsx.rs`, the Parquet reader is `src/parquet.rs`, the SSH client is `src/sftp.rs`, and the JSON reader of a page is `src/rest.rs`. None uses the framework or another module, and `src/source.rs` is the way in to each. `tests/architecture.rs` holds the order and both rules.
 
 ## A run
 

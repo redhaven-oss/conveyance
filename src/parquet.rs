@@ -1,34 +1,3 @@
-//! Internal to `redhaven-conveyance`, and not for direct use. An application adds
-//! `redhaven-conveyance`, and it brings this crate with it.
-//!
-//! Reads the rows of a Parquet file from a row group and a row. A page holds the names of the
-//! columns, the records from the position, and the position after the last record. So a run that
-//! stops resumes at the position of its checkpoint, and reads each record once. A read decodes
-//! only the row groups of its page.
-//!
-//! Each value is the text of its column's value: a number as its decimal, a decimal with its
-//! scale, a date, a time, and a timestamp as ISO 8601, bytes as base64, a list, a map, or a struct
-//! as its JSON text, and a null as an empty value.
-//!
-//! The crate knows nothing of runs, tenants, or the framework. So the compiler keeps the rest of
-//! `redhaven-conveyance` out of it.
-
-#![warn(
-    missing_docs,
-    unreachable_pub,
-    clippy::allow_attributes,
-    clippy::dbg_macro,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::let_underscore_must_use,
-    clippy::panic,
-    clippy::print_stderr,
-    clippy::print_stdout,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unwrap_used
-)]
-
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex};
@@ -45,84 +14,33 @@ use parquet::record::{Field, Row};
 use parquet::schema::types::Type;
 use serde_json::{Map, Number, Value};
 
-/// A row of a file: its row group, and the row in the group, each counted from 0.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Position {
-    /// The row group.
-    pub group: usize,
-    /// The row in the row group.
-    pub row: usize,
+pub(crate) struct Position {
+    pub(crate) group: usize,
+    pub(crate) row: usize,
 }
 
-/// The records of one read, from [`read`] or [`read_bytes`].
 #[derive(Debug, PartialEq, Eq)]
-pub struct Page {
-    /// The names of the file's columns, in order.
-    pub headers: Vec<String>,
-    /// The rows from the position of the read, in order, at most as many as the read asked for.
-    /// A record has a value for each column.
-    pub records: Vec<Vec<String>>,
-    /// The position after the last record of the page. The next read starts there. A position
-    /// after the last row of a row group is the first row of the next row group that has rows.
-    pub next: Position,
-    /// The file ends after the page: a read from `next` has no records.
-    pub end: bool,
-    /// The length of the file, in bytes.
-    pub length: u64,
+pub(crate) struct Page {
+    pub(crate) headers: Vec<String>,
+    pub(crate) records: Vec<Vec<String>>,
+    pub(crate) next: Position,
+    pub(crate) end: bool,
+    pub(crate) length: u64,
 }
 
-/// Why a read stopped.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Error {
-    /// The file isn't a Parquet file, or it can't be read.
-    Unreadable {
-        /// What the reader said.
-        message: String,
-    },
-    /// The position is past the end of its row group, or the file has no such row group.
-    PastTheEnd {
-        /// The position of the read.
-        position: Position,
-        /// The number of row groups of the file.
-        groups: usize,
-    },
+pub(crate) enum Error {
+    Unreadable { message: String },
+    PastTheEnd { position: Position, groups: usize },
 }
 
-/// Reads at most `limit` records of the Parquet file `file`, from the position `from`.
-///
-/// # Errors
-///
-/// [`Error::Unreadable`] when the file isn't a Parquet file or can't be read, and
-/// [`Error::PastTheEnd`] when the file has no row at `from`.
-pub fn read(file: File, from: Position, limit: usize) -> Result<Page, Error> {
+pub(crate) fn read(file: File, from: Position, limit: usize) -> Result<Page, Error> {
     let length = file.metadata().map_err(unreadable)?.len();
     page(file, length, from, limit)
 }
 
-/// Reads at most `limit` records of the Parquet file `file`, from the position `from`, by seeks
-/// and reads. A read reads the footer and the column chunks of its row groups, and no other bytes.
-///
-/// ```
-/// use std::io::Cursor;
-///
-/// use redhaven_conveyance_parquet::{Position, read_seekable};
-///
-/// # use std::sync::Arc;
-/// # use arrow_array::{ArrayRef, Int64Array, RecordBatch};
-/// # let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
-/// # let batch = RecordBatch::try_from_iter([("id", ids)]).unwrap();
-/// # let mut bytes = Vec::new();
-/// # let mut writer = parquet::arrow::ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
-/// # writer.write(&batch).unwrap();
-/// # writer.close().unwrap();
-/// let page = read_seekable(Cursor::new(bytes), Position::default(), 2).unwrap();
-/// assert_eq!(page.records, [["1"], ["2"]]);
-/// ```
-///
-/// # Errors
-///
-/// As [`read`].
-pub fn read_seekable<R: Read + Seek + Send + 'static>(
+pub(crate) fn read_seekable<R: Read + Seek + Send + 'static>(
     mut file: R,
     from: Position,
     limit: usize,
@@ -135,39 +53,7 @@ pub fn read_seekable<R: Read + Seek + Send + 'static>(
     page(file, length, from, limit)
 }
 
-/// Reads at most `limit` records of a Parquet file in memory, from the position `from`.
-///
-/// ```
-/// use std::sync::Arc;
-///
-/// use redhaven_conveyance_parquet::{Position, read_bytes};
-///
-/// # use arrow_array::{ArrayRef, Int64Array, RecordBatch};
-/// # let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
-/// # let batch = RecordBatch::try_from_iter([("id", ids)]).unwrap();
-/// # let properties = parquet::file::properties::WriterProperties::builder()
-/// #     .set_max_row_group_row_count(Some(2))
-/// #     .build();
-/// # let mut bytes = Vec::new();
-/// # let mut writer =
-/// #     parquet::arrow::ArrowWriter::try_new(&mut bytes, batch.schema(), Some(properties)).unwrap();
-/// # writer.write(&batch).unwrap();
-/// # writer.close().unwrap();
-/// let bytes: Arc<[u8]> = bytes.into();
-///
-/// let first = read_bytes(Arc::clone(&bytes), Position::default(), 2).unwrap();
-/// assert_eq!(first.records, [["1"], ["2"]]);
-/// assert_eq!(first.next, Position { group: 1, row: 0 });
-///
-/// let rest = read_bytes(bytes, first.next, 2).unwrap();
-/// assert_eq!(rest.records, [["3"]]);
-/// assert!(rest.end);
-/// ```
-///
-/// # Errors
-///
-/// As [`read`].
-pub fn read_bytes(bytes: Arc<[u8]>, from: Position, limit: usize) -> Result<Page, Error> {
+pub(crate) fn read_bytes(bytes: Arc<[u8]>, from: Position, limit: usize) -> Result<Page, Error> {
     let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     page(Bytes::from_owner(bytes), length, from, limit)
 }

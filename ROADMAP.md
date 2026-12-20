@@ -5,7 +5,7 @@ This file records the gaps of Conveyance 0.2, against the crate that the task na
 Three rules hold for each gap:
 
 1. A source is a `Source`: a stateless `read(cursor, limit)`, whose cursor is its whole state. The run stores the cursor, so each source resumes the same way, and `tests/run_model.rs` holds for it.
-2. Code that needs nothing of the framework goes in a crate of `crates/`, as `crates/csv` does. One module of `src/` is the way in to it.
+2. Code that needs nothing of the framework goes in a module of its own, as `src/csv.rs` does, and in `PARSERS` of `tests/architecture.rs`. One module of `src/` is the way in to it.
 3. Conveyance never depends on a tenancy package, and never enters a scope. A gap that needs the tenant reads `redhaven_tenant::current()`.
 
 ## The gaps
@@ -29,15 +29,15 @@ Three rules hold for each gap:
 - **Before.** A feed reads CSV alone. An application exports an XLSX file to CSV first.
 - **What it has now.** `Csv::file` and `Csv::text`. `Source` is the trait that a new source implements.
 - **Stays.** Formulas. The source reads each cell's cached value, as the file stores it.
-- **Done.** `Xlsx::file`, `Xlsx::bytes`, and `Xlsx::sheet`, in `src/source.rs`, with the reader in `crates/xlsx`. `tests/run.rs` runs the customers' import from a workbook, from a file and from memory, with the rows and quarantine of the CSV, and stops it when the file changed.
-- **Was done when.** `Xlsx::file(path).sheet("Customers")` reads a sheet's rows by the header row, in a crate `crates/xlsx`. Its cursor is the row and the file's length, and a changed file fails with `SourceChanged`. `tests/run.rs` runs the customers' import from an XLSX file, with the same rows and quarantine as the CSV.
+- **Done.** `Xlsx::file`, `Xlsx::bytes`, and `Xlsx::sheet`, in `src/source.rs`, with the reader in `src/xlsx.rs`. `tests/run.rs` runs the customers' import from a workbook, from a file and from memory, with the rows and quarantine of the CSV, and stops it when the file changed.
+- **Was done when.** `Xlsx::file(path).sheet("Customers")` reads a sheet's rows by the header row, in `src/xlsx.rs`. Its cursor is the row and the file's length, and a changed file fails with `SourceChanged`. `tests/run.rs` runs the customers' import from an XLSX file, with the same rows and quarantine as the CSV.
 
 ### G-2: Parquet files
 
 - **Before.** No Parquet.
 - **What it has now.** As G-1.
 - **Stays.** Nested columns. A record's values are text, so a list or a struct column is its JSON text.
-- **Done.** `Parquet::file` and `Parquet::bytes`, in `src/source.rs`, with the reader in `crates/parquet`, on the `parquet` crate without Arrow. `tests/run.rs` runs the customers' import from a Parquet file, from a file and from memory, with the rows and quarantine of the CSV, and stops a run at each statement: it resumes from the start of each row group.
+- **Done.** `Parquet::file` and `Parquet::bytes`, in `src/source.rs`, with the reader in `src/parquet.rs`, on the `parquet` crate without Arrow. `tests/run.rs` runs the customers' import from a Parquet file, from a file and from memory, with the rows and quarantine of the CSV, and stops a run at each statement: it resumes from the start of each row group.
 - **Was done when.** `Parquet::file(path)` reads row groups, and its cursor is the row group and the row. A record's values are each column's value as text. A test resumes after each row group.
 
 ### G-3: Files on S3
@@ -52,14 +52,14 @@ Three rules hold for each gap:
 
 - **Before.** No SFTP.
 - **What it has now.** As G-3.
-- **Done.** `Csv::sftp`, `Xlsx::sftp`, and `Parquet::sftp` read a file on an SFTP server, which an `Sftp` names, with its host key and a login by password or private key. The SSH client is in `crates/sftp`, on `russh` and `russh-sftp`, without C code. A resume connects once, and checks the host key before the login. Each read asks the server for the bytes from the checkpoint, and for those that the parser needs: the header row of a CSV file, the footer and the row groups of a Parquet file, the sheet of a workbook. The cursor holds the file's length and its time of last change, so a file that changed fails with `SourceChanged`. `tests/sftp.rs` runs each kind of file from an SFTP server in the test's own process, in `test-sftp/`, changes the file between resumes, fails a request mid-run and resumes, and checks each failed connection's message. It also checks that a read near the end of a 2 MB file asks for less than a quarter of it.
+- **Done.** `Csv::sftp`, `Xlsx::sftp`, and `Parquet::sftp` read a file on an SFTP server, which an `Sftp` names, with its host key and a login by password or private key. The SSH client is in `src/sftp.rs`, on `russh` and `russh-sftp`, without C code. A resume connects once, and checks the host key before the login. Each read asks the server for the bytes from the checkpoint, and for those that the parser needs: the header row of a CSV file, the footer and the row groups of a Parquet file, the sheet of a workbook. The cursor holds the file's length and its time of last change, so a file that changed fails with `SourceChanged`. `tests/sftp.rs` runs each kind of file from an SFTP server in the test's own process, in `test-sftp/`, changes the file between resumes, fails a request mid-run and resumes, and checks each failed connection's message. It also checks that a read near the end of a 2 MB file asks for less than a quarter of it.
 - **Stays.** Keys and host keys: the application's config holds them, and Conveyance reads no `known_hosts` file. An SSH agent, a keyboard-interactive login, and a user certificate. A time of last change finer than a second: SFTP version 3 has none, so the mark is the length and the second.
 - **Was done when.** A disk or a source reads from SFTP, with a read from the checkpoint's offset, and the cursor holds the file's size and modification time. A test runs against an SFTP server in CI.
 
 ### G-5: REST APIs
 
 - **Before.** No HTTP source.
-- **Done.** `Rest` reads the pages of an API with `laravel::http::client`. It starts from the application's request, with its URL, its auth, and its headers. The next page is the `Link` header's `rel="next"`, a page number in a query parameter, or a cursor of the body in a query parameter. A record is a JSON object of an array of the body, at a JSON pointer, flattened to its fields. The JSON reader is in `crates/rest`. The cursor is the page and the number of its records read, so a resume sends the request for the page of its checkpoint, and a page that lost records read before fails with `SourceChanged`. `tests/rest.rs` runs each kind of page from a fake of the HTTP client, fails the request of the second page and resumes, and crashes the run between pages and resumes at the next page.
+- **Done.** `Rest` reads the pages of an API with `laravel::http::client`. It starts from the application's request, with its URL, its auth, and its headers. The next page is the `Link` header's `rel="next"`, a page number in a query parameter, or a cursor of the body in a query parameter. A record is a JSON object of an array of the body, at a JSON pointer, flattened to its fields. The JSON reader is in `src/rest.rs`. The cursor is the page and the number of its records read, so a resume sends the request for the page of its checkpoint, and a page that lost records read before fails with `SourceChanged`. `tests/rest.rs` runs each kind of page from a fake of the HTTP client, fails the request of the second page and resumes, and crashes the run between pages and resumes at the next page.
 - **Stays.** Each API's own pages and auth. A feed names how to read the next page. A page number of an API whose records move between pages loses records, or reads them twice: a cursor or a `Link` header doesn't. An API has no mark of change, so a change of a page read before passes.
 - **Was done when.** `Rest` reads pages with `laravel::http`, by a cursor, a page number, or a `Link` header. A record is a JSON object, flattened to its fields. A failed request fails the attempt, and the next resume reads the same page. A test runs against a fake server, with a crash between pages.
 
