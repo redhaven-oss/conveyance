@@ -6,7 +6,10 @@ mod common;
 use common::*;
 use laravel::db::{self, col, values};
 use laravel::http::StatusCode;
-use redhaven_conveyance::{Batch, Csv, Error, Feed, Parquet, Xlsx, resume, run, start};
+use laravel::validation::InvalidInput;
+use redhaven_conveyance::{
+    Batch, Csv, Error, Feed, Mapped, Parquet, Record, Source, Xlsx, resume, run, start,
+};
 
 #[laravel::test(app = common::create)]
 async fn a_run_writes_the_valid_rows_and_quarantines_the_others() -> laravel::Result<()> {
@@ -984,5 +987,191 @@ async fn a_run_moves_only_its_own_checkpoint() -> laravel::Result<()> {
     );
     let report = resume(&feed, second).await?;
     assert_eq!(counts(&report), (6, 3, 3));
+    Ok(())
+}
+
+/// The customers of `CUSTOMERS` with their emails in capitals, which the source's map makes small
+/// again before the run stages them.
+struct ImportShouted;
+
+impl Feed for ImportShouted {
+    const NAME: &'static str = "customers";
+    type Source = Mapped<Csv>;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Mapped<Csv> {
+        let shouted: &'static str = CUSTOMERS.to_uppercase().leak();
+        Csv::text(shouted).map(|record: Record| {
+            let email = record.get("EMAIL").unwrap_or_default().to_lowercase();
+            Record::new(
+                record
+                    .values()
+                    .map(|(name, value)| (name.to_lowercase(), value.to_owned())),
+            )
+            .with("email", email)
+        })
+    }
+
+    fn input(&self, record: &Record) -> serde_json::Value {
+        let shouted = Record::new([
+            ("Customer ID", record.get("customer id").unwrap_or_default()),
+            ("Email", record.get("email").unwrap_or_default()),
+            ("Name", record.get("name").unwrap_or_default()),
+            ("Seats", record.get("seats").unwrap_or_default()),
+        ]);
+        ImportCustomers::of(CUSTOMERS).input(&shouted)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await
+    }
+
+    fn batch_size(&self) -> usize {
+        2
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_mapped_source_stages_each_record_as_its_map_changed_it() -> laravel::Result<()> {
+    let report = run(&ImportShouted).await?;
+
+    let (record,): (serde_json::Value,) = db::table("conveyance_staging")
+        .select(["record"])
+        .filter(col("number").eq(1))
+        .first()
+        .await?
+        .unwrap();
+    assert_eq!(
+        record,
+        serde_json::json!([
+            ["customer id", "C-1"],
+            ["email", "ada@example.com"],
+            ["name", "ADA LOVELACE"],
+            ["seats", "12"]
+        ])
+    );
+    assert_eq!(counts(&report), (6, 3, 3));
+    assert_eq!(customers().await?, expected_customers(""));
+    assert_eq!(quarantine().await?, expected_quarantine(""));
+    let read = ImportShouted.source().read(Some("0/0"), 1).await;
+    assert!(read.is_err(), "the cursor is the CSV source's");
+    Ok(())
+}
+
+/// The customers of `CUSTOMERS`, with a batch check that knows no account `C-2`, and that gives
+/// each other customer ten times its seats. With `uneven`, the check returns one result less.
+///
+/// The check reads the run's row, as a lookup of related models would read their table.
+struct ImportKnown {
+    uneven: bool,
+}
+
+impl Feed for ImportKnown {
+    const NAME: &'static str = "customers";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::text(CUSTOMERS)
+    }
+
+    fn input(&self, record: &Record) -> serde_json::Value {
+        ImportCustomers::of(CUSTOMERS).input(record)
+    }
+
+    async fn check_batch(
+        &self,
+        rows: Vec<CustomerInput>,
+        batch: &Batch,
+    ) -> laravel::Result<Vec<Result<CustomerInput, InvalidInput>>> {
+        assert!(batch.first() % 2 == 1, "a batch has two records");
+        assert!(
+            !rows.is_empty(),
+            "the batch of records 3 and 4 has no valid row to check"
+        );
+        let runs = db::table("conveyance_runs")
+            .filter(col("id").eq(batch.run()))
+            .count()
+            .await?;
+        assert_eq!(
+            runs, 1,
+            "the check reads the database in the run's transaction"
+        );
+        let mut results: Vec<_> = rows
+            .into_iter()
+            .map(|mut row| {
+                if row.external_id == "C-2" {
+                    Err(InvalidInput::new().with("external_id", "no account has this ID"))
+                } else {
+                    row.seats *= 10;
+                    Ok(row)
+                }
+            })
+            .collect();
+        if self.uneven {
+            results.pop();
+        }
+        Ok(results)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await
+    }
+
+    fn batch_size(&self) -> usize {
+        2
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_batch_check_quarantines_the_rows_it_rejects_and_writes_the_rows_it_returns()
+-> laravel::Result<()> {
+    let report = run(&ImportKnown { uneven: false }).await?;
+
+    assert_eq!(counts(&report), (6, 2, 4));
+    assert_eq!(
+        customers().await?,
+        vec![customer("", "C-1", "ada@analytical.example", 140)]
+    );
+    let mut quarantined = expected_quarantine("");
+    quarantined.insert(0, (String::new(), 2, vec!["external_id".to_owned()]));
+    assert_eq!(quarantine().await?, quarantined);
+    let (errors,): (serde_json::Value,) = db::table("conveyance_quarantine")
+        .select(["errors"])
+        .filter(col("number").eq(2))
+        .first()
+        .await?
+        .unwrap();
+    assert_eq!(
+        errors,
+        serde_json::json!({ "external_id": ["no account has this ID"] })
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_batch_check_with_a_result_less_than_its_rows_stops_the_run_and_moves_nothing()
+-> laravel::Result<()> {
+    let error = run(&ImportKnown { uneven: true })
+        .await
+        .expect_err("the check returned one result for two rows");
+
+    assert!(
+        matches!(
+            conveyance(&error),
+            Error::UnevenCheck {
+                feed: "customers",
+                rows: 2,
+                results: 1
+            }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("return one result for each row"));
+    assert_eq!(customers().await?, vec![]);
+    assert_eq!(quarantine().await?, vec![]);
+    let runs = runs().await?;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].3, 0, "the run applied no record");
     Ok(())
 }

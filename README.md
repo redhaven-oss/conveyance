@@ -192,9 +192,63 @@ A `Table` record names its values by the row's columns. Each value is the text o
 
 `Source` is the trait for another source: `read(cursor, limit)` returns a page of records, the next cursor, and whether the source ended. The cursor is the whole state, and the run stores it.
 
+## Changing records
+
+A feed changes a record in two places:
+
+- `input(&Record)` turns each record into the JSON of its input. Rename, combine, and clean values there. The staging keeps the record as the source gave it, so the audit trail has the raw record.
+- `source.map(|record| ..)` changes each record before the run stages it, so the staging keeps the changed record. The feed's source is then a `Mapped<Csv>`, whatever the function. The cursor stays the source's own, so `map` can't change where a resume starts.
+
+```rust
+use redhaven_conveyance::{Csv, Mapped, Source};
+
+fn source(&self) -> Mapped<Csv> {
+    Csv::file("storage/app/imports/customers.csv").map(|record| {
+        let email = record.get("Email").unwrap_or_default().trim().to_lowercase();
+        record.with("Email", email)
+    })
+}
+```
+
+`record.with(name, value)` replaces a value, or adds one, and `record.values()` gives each name and value. Give `map` the same result for the same record: a resume reads the records after its checkpoint again. A record that the feed rejects goes to the quarantine from its input's rules or its `check_batch`, not from `map`.
+
+## Checking a batch
+
+`check_batch` gets the valid inputs of one batch before `write`, so one query can check all of them, such as a lookup of their related models. It returns one result for each row, in order. An `Ok` row goes to `write`, as it is or with a field that the check filled in. An `Err` row goes to the quarantine, with its errors.
+
+```rust
+use laravel::validation::InvalidInput;
+
+async fn check_batch(
+    &self,
+    rows: Vec<OrderInput>,
+    batch: &Batch,
+) -> laravel::Result<Vec<Result<OrderInput, InvalidInput>>> {
+    let numbers: Vec<_> = rows.iter().map(|row| row.customer.clone()).collect();
+    let known: Vec<(String, i64)> = db::table("customers")
+        .select(["number", "id"])
+        .filter(col("tenant_id").eq(batch.tenant().unwrap_or_default()) & col("number").is_in(&numbers))
+        .get()
+        .await?;
+    let known: HashMap<_, _> = known.into_iter().collect();
+    Ok(rows
+        .into_iter()
+        .map(|mut row| match known.get(&row.customer) {
+            Some(id) => {
+                row.customer_id = Some(*id);
+                Ok(row)
+            }
+            None => Err(InvalidInput::new().with("customer", "no customer has this number")),
+        })
+        .collect())
+}
+```
+
+It runs in the transaction of `write`, after the run moves its checkpoint, so a check that fails moves nothing, and a worker that finds the checkpoint moved checks nothing. A check that returns more or fewer results than rows stops the run with `Error::UnevenCheck`. By default, each row is `Ok` as it is.
+
 ## The audit trail and the quarantine
 
-The run's row in `conveyance_runs` is its audit trail: its feed, status, counts, attempts, last error, and the times it started and ended. Its staged records stay in `conveyance_staging`, by their number. Each rejected record is in `conveyance_quarantine`, with its number, its fields, and the errors of its input, by field. A ragged record or a value of the wrong type gets an error of its own, under `record` or its field.
+The run's row in `conveyance_runs` is its audit trail: its feed, status, counts, attempts, last error, and the times it started and ended. Its staged records stay in `conveyance_staging`, by their number. Each rejected record is in `conveyance_quarantine`, with its number, its fields, and the errors of its input or its batch check, by field. A ragged record or a value of the wrong type gets an error of its own, under `record` or its field.
 
 Each table has `tenant_id`, which holds the run's tenant, and is empty for a run of no tenant. Read them with a filter on it.
 

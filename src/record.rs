@@ -43,6 +43,36 @@ impl Record {
             .map(|(_, value)| value.as_str())
     }
 
+    /// Each name and its value, in the order of the record.
+    pub fn values(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.fields
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+
+    /// The record with `value` as its value named `name`. It replaces the first value of that
+    /// name, or comes after the record's values when the record has none.
+    ///
+    /// ```
+    /// use redhaven_conveyance::Record;
+    ///
+    /// let record = Record::new([("Email", "ADA@EXAMPLE.COM")]);
+    /// let email = record.get("Email").unwrap_or_default().to_lowercase();
+    /// let record = record.with("Email", email).with("Source", "legacy");
+    ///
+    /// assert_eq!(record, Record::new([("Email", "ada@example.com"), ("Source", "legacy")]));
+    /// ```
+    #[must_use]
+    pub fn with(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        let name = name.into();
+        let value = value.into();
+        match self.fields.iter_mut().find(|(field, _)| *field == name) {
+            Some((_, old)) => *old = value,
+            None => self.fields.push((name, value)),
+        }
+        self
+    }
+
     /// The value named `name` as a JSON string. An empty value, or no value, is JSON's `null`, as
     /// an empty field of a form is.
     #[must_use]
@@ -113,6 +143,18 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn with_replaces_the_first_value_of_a_name_or_adds_one() {
+        let record = Record::new([("a", "1"), ("b", "2"), ("a", "3")]);
+
+        let record = record.with("a", "x").with("c", "y");
+
+        assert_eq!(
+            record.values().collect::<Vec<_>>(),
+            [("a", "x"), ("b", "2"), ("a", "3"), ("c", "y")]
+        );
+    }
 
     #[test]
     fn a_number_is_an_integer_a_decimal_or_the_text_as_it_was() {

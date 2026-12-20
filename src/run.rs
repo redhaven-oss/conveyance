@@ -1,10 +1,10 @@
-use laravel::db::{self, col, values};
+use laravel::db::{self, Values, col, values};
 use laravel::str::Uuid;
 use serde_json::Value;
 
 use crate::error::Error;
 use crate::feed::{Batch, Feed};
-use crate::input::{self, Checked};
+use crate::input::{self, Checked, InvalidInput};
 use crate::record::Record;
 use crate::source::Source;
 use crate::tenant::{COLUMN, QUARANTINE, RUNS, STAGING, Tenant};
@@ -405,7 +405,8 @@ async fn apply<F: Feed>(
         .use_write_connection()
         .get()
         .await?;
-    let mut accepted = Vec::new();
+    let mut valid = Vec::new();
+    let mut rows = Vec::new();
     let mut rejected = Vec::new();
     let mut last = progress.applied;
     for (number, stored) in staged {
@@ -413,31 +414,25 @@ async fn apply<F: Feed>(
         let record = Record::from_stored(&stored)
             .unwrap_or_else(|| Record::new([("record", stored.to_string())]));
         match input::check::<F::Input>(feed.input(&record)).await? {
-            Checked::Accepted(row) => accepted.push(row),
-            Checked::Rejected(errors) => rejected.push(values! {
-                id: laravel::str::uuid7(),
-                tenant_id: tenant.as_str(),
-                feed: F::NAME,
-                run_id: id,
-                number: number,
-                record: stored,
-                errors: errors,
-                quarantined_at: laravel::now().timestamp(),
-            }),
+            Checked::Accepted(row) => {
+                valid.push((number, stored));
+                rows.push(row);
+            }
+            Checked::Rejected(errors) => rejected.push((number, stored, errors)),
         }
     }
-    let moved = Progress {
-        status: progress.status.clone(),
-        cursor: progress.cursor.clone(),
-        exhausted: progress.exhausted,
-        fetched: progress.fetched,
-        applied: last,
-        written: progress.written + count(accepted.len()),
-        rejected: progress.rejected + count(rejected.len()),
-        attempts: progress.attempts,
-    };
     let batch = Batch::of(tenant.id(), id, progress.applied + 1);
     let applied = db::transaction(async |_| {
+        let mut moved = Progress {
+            status: progress.status.clone(),
+            cursor: progress.cursor.clone(),
+            exhausted: progress.exhausted,
+            fetched: progress.fetched,
+            applied: last,
+            written: progress.written + count(rows.len()),
+            rejected: progress.rejected + count(rejected.len()),
+            attempts: progress.attempts,
+        };
         let claimed = db::table(RUNS)
             .filter(
                 of_the_run::<F>(tenant, id)
@@ -452,19 +447,86 @@ async fn apply<F: Feed>(
             })
             .await?;
         if claimed == 0 {
-            return Ok(false);
+            return Ok(None);
+        }
+        let results = if rows.is_empty() {
+            Vec::new()
+        } else {
+            Box::pin(feed.check_batch(rows, &batch)).await?
+        };
+        let (accepted, unchecked) = sorted::<F>(valid, results)?;
+        if !unchecked.is_empty() {
+            moved.written -= count(unchecked.len());
+            moved.rejected += count(unchecked.len());
+            db::table(RUNS)
+                .filter(of_the_run::<F>(tenant, id))
+                .update(values! {
+                    written: signed(moved.written),
+                    rejected: signed(moved.rejected),
+                })
+                .await?;
+            rejected.extend(unchecked);
         }
         if !accepted.is_empty() {
             feed.write(accepted, &batch).await?;
         }
         if !rejected.is_empty() {
-            db::table(QUARANTINE).insert(rejected).await?;
+            db::table(QUARANTINE)
+                .insert(quarantined::<F>(tenant, id, rejected))
+                .await?;
         }
-        Ok(true)
+        Ok(Some(moved))
     })
     .await?;
 
-    Ok(applied.then_some(moved))
+    Ok(applied)
+}
+
+fn quarantined<F: Feed>(
+    tenant: &Tenant,
+    id: Uuid,
+    rejected: Vec<(i64, Value, Value)>,
+) -> Vec<Values> {
+    rejected
+        .into_iter()
+        .map(|(number, stored, errors)| {
+            values! {
+                id: laravel::str::uuid7(),
+                tenant_id: tenant.as_str(),
+                feed: F::NAME,
+                run_id: id,
+                number: number,
+                record: stored,
+                errors: errors,
+                quarantined_at: laravel::now().timestamp(),
+            }
+        })
+        .collect()
+}
+
+type Sorted<I> = (Vec<I>, Vec<(i64, Value, Value)>);
+
+fn sorted<F: Feed>(
+    valid: Vec<(i64, Value)>,
+    results: Vec<Result<F::Input, InvalidInput>>,
+) -> laravel::Result<Sorted<F::Input>> {
+    if results.len() != valid.len() {
+        return Err(Error::UnevenCheck {
+            feed: F::NAME,
+            rows: valid.len(),
+            results: results.len(),
+        }
+        .into());
+    }
+    let mut accepted = Vec::new();
+    let mut rejected = Vec::new();
+    for ((number, stored), result) in valid.into_iter().zip(results) {
+        match input::checked(result) {
+            Checked::Accepted(row) => accepted.push(row),
+            Checked::Rejected(errors) => rejected.push((number, stored, errors)),
+        }
+    }
+    Ok((accepted, rejected))
 }
 
 async fn finish<F: Feed>(

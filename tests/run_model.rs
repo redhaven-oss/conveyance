@@ -13,7 +13,8 @@
 //! A `fault!` scenario breaks its properties: a fault that the code still has. It fails when the
 //! model no longer breaks them.
 //!
-//! The source has three records. The second is invalid, so its input rejects it. A record keeps
+//! The source has three records. The second is invalid, so its input rejects it. The feed's
+//! `check_batch` rejects the third. A record keeps
 //! its ID when the source changes, so a property can follow it.
 
 use std::collections::BTreeSet;
@@ -43,6 +44,8 @@ const AWAITS: &[(&str, &[&str])] = &[
             "get",
             "check",
             "transaction(Ok)",
+            "update",
+            "check_batch",
             "update",
             "write",
             "insert",
@@ -111,8 +114,9 @@ enum Step {
     },
     /// `run::apply`: the read of the staged records after `applied`.
     Load,
-    /// `run::apply`: the transaction that moves `applied`, writes the valid records, and puts the
-    /// others in the quarantine.
+    /// `run::apply`: the transaction that moves `applied`, runs the feed's `check_batch`, moves
+    /// the counts of the rows that it rejected, writes the valid records, and puts the others in
+    /// the quarantine.
     Apply { numbers: Vec<usize> },
     /// `run::finish`: the update of the row to `done`.
     Finish,
@@ -166,6 +170,14 @@ enum Action {
 
 /// The record of ID 2 is invalid.
 const INVALID: u8 = 2;
+
+/// The feed's `check_batch` rejects the record of ID 3.
+const UNCHECKED: u8 = 3;
+
+/// Whether the run writes the record of `id`, or puts it in the quarantine.
+fn valid(id: usize) -> bool {
+    id != usize::from(INVALID) && id != usize::from(UNCHECKED)
+}
 
 struct Run {
     workers: usize,
@@ -297,8 +309,13 @@ impl Model for Run {
                 (0..4).all(|id| state.writes[id] + state.quarantined[id] <= 1)
             }),
             Property::<Self>::always("only a valid record is written", |_, state| {
-                state.writes[usize::from(INVALID)] == 0
-                    && (0..4).all(|id| id == usize::from(INVALID) || state.quarantined[id] == 0)
+                (0..4).all(|id| {
+                    if valid(id) {
+                        state.quarantined[id] == 0
+                    } else {
+                        state.writes[id] == 0
+                    }
+                })
             }),
             Property::<Self>::always("the counts of the run match its rows", |_, state| {
                 let written: usize = state.writes.iter().map(|&n| usize::from(n)).sum();
@@ -412,12 +429,12 @@ impl Run {
                     let last = numbers.last().copied().unwrap_or(progress.applied);
                     for number in numbers {
                         let id = state.staging[number - 1];
-                        if id == INVALID {
-                            state.quarantined[usize::from(id)] += 1;
-                            progress.rejected += 1;
-                        } else {
+                        if valid(usize::from(id)) {
                             state.writes[usize::from(id)] += 1;
                             progress.written += 1;
+                        } else {
+                            state.quarantined[usize::from(id)] += 1;
+                            progress.rejected += 1;
                         }
                     }
                     progress.applied = last;
