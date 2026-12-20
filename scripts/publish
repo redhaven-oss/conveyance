@@ -2,8 +2,8 @@
 # Publishes the crates of the workspace to crates.io, each before the crates that depend on it. A
 # crate with `publish = false` holds tests or tools, and stays out. A crate whose version crates.io
 # has already stays out too: each crate that a run before this one uploaded before it stopped. A run where
-# crates.io has each crate publishes nothing. `.github/workflows/release.yml` runs it on a tag. The
-# arguments go to `cargo publish`: `scripts/publish --dry-run` uploads nothing.
+# crates.io has each crate publishes nothing. `.github/workflows/release.yml` runs it on each push to
+# main. The arguments go to `cargo publish`: `scripts/publish --dry-run` uploads nothing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
