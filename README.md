@@ -192,6 +192,26 @@ A `Table` record names its values by the row's columns. Each value is the text o
 
 `Source` is the trait for another source: `read(cursor, limit)` returns a page of records, the next cursor, and whether the source ended. The cursor is the whole state, and the run stores it.
 
+## Changing records
+
+A feed changes a record in two places:
+
+- `input(&Record)` turns each record into the JSON of its input. Rename, combine, and clean values there. The staging keeps the record as the source gave it, so the audit trail has the raw record.
+- `source.map(|record| ..)` changes each record before the run stages it, so the staging keeps the changed record. The feed's source is then a `Mapped<Csv>`, whatever the function. The cursor stays the source's own, so `map` can't change where a resume starts.
+
+```rust
+use redhaven_conveyance::{Csv, Mapped, Source};
+
+fn source(&self) -> Mapped<Csv> {
+    Csv::file("storage/app/imports/customers.csv").map(|record| {
+        let email = record.get("Email").unwrap_or_default().trim().to_lowercase();
+        record.with("Email", email)
+    })
+}
+```
+
+`record.with(name, value)` replaces a value, or adds one, and `record.values()` gives each name and value. Give `map` the same result for the same record: a resume reads the records after its checkpoint again. A record that the feed rejects goes to the quarantine from its input's rules, not from `map`.
+
 ## The audit trail and the quarantine
 
 The run's row in `conveyance_runs` is its audit trail: its feed, status, counts, attempts, last error, and the times it started and ended. Its staged records stay in `conveyance_staging`, by their number. Each rejected record is in `conveyance_quarantine`, with its number, its fields, and the errors of its input, by field. A ragged record or a value of the wrong type gets an error of its own, under `record` or its field.

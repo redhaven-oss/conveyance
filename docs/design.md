@@ -43,6 +43,7 @@ Conveyance 0.1 doesn't:
 | --- | --- |
 | `trait Feed` | `NAME`, `CENTRAL`, `type Source`, `type Input`, `source()`, `input(&Record) -> Value`, `write(Vec<Input>, &Batch)`, `batch_size()`. |
 | `trait Source` | `read(cursor, limit) -> Records`. A source is stateless: the cursor is the whole state, and the run stores it. |
+| `Source::map`, `struct Mapped` | A source whose records another source gives, each changed by a function before the run stages it. Its cursor is the other source's. A feed names it as `Mapped<Csv>`, whatever the function. |
 | `struct Records` | A page: the records, the next cursor, and whether the source ended. |
 | `struct Csv` | The CSV source: `Csv::file(path)` and `Csv::text(text)`. Its cursor is `next/length`, so a file that changed length fails with `SourceChanged`. |
 | `struct Xlsx` | The XLSX source: `Xlsx::file(path)` and `Xlsx::bytes(bytes)`, with `.sheet(name)`. Its cursor is `row/length`, so a file that changed length fails with `SourceChanged`. |

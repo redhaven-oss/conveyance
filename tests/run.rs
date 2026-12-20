@@ -6,7 +6,9 @@ mod common;
 use common::*;
 use laravel::db::{self, col, values};
 use laravel::http::StatusCode;
-use redhaven_conveyance::{Batch, Csv, Error, Feed, Parquet, Xlsx, resume, run, start};
+use redhaven_conveyance::{
+    Batch, Csv, Error, Feed, Mapped, Parquet, Record, Source, Xlsx, resume, run, start,
+};
 
 #[laravel::test(app = common::create)]
 async fn a_run_writes_the_valid_rows_and_quarantines_the_others() -> laravel::Result<()> {
@@ -984,5 +986,73 @@ async fn a_run_moves_only_its_own_checkpoint() -> laravel::Result<()> {
     );
     let report = resume(&feed, second).await?;
     assert_eq!(counts(&report), (6, 3, 3));
+    Ok(())
+}
+
+/// The customers of `CUSTOMERS` with their emails in capitals, which the source's map makes small
+/// again before the run stages them.
+struct ImportShouted;
+
+impl Feed for ImportShouted {
+    const NAME: &'static str = "customers";
+    type Source = Mapped<Csv>;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Mapped<Csv> {
+        let shouted: &'static str = CUSTOMERS.to_uppercase().leak();
+        Csv::text(shouted).map(|record: Record| {
+            let email = record.get("EMAIL").unwrap_or_default().to_lowercase();
+            Record::new(
+                record
+                    .values()
+                    .map(|(name, value)| (name.to_lowercase(), value.to_owned())),
+            )
+            .with("email", email)
+        })
+    }
+
+    fn input(&self, record: &Record) -> serde_json::Value {
+        let shouted = Record::new([
+            ("Customer ID", record.get("customer id").unwrap_or_default()),
+            ("Email", record.get("email").unwrap_or_default()),
+            ("Name", record.get("name").unwrap_or_default()),
+            ("Seats", record.get("seats").unwrap_or_default()),
+        ]);
+        ImportCustomers::of(CUSTOMERS).input(&shouted)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await
+    }
+
+    fn batch_size(&self) -> usize {
+        2
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_mapped_source_stages_each_record_as_its_map_changed_it() -> laravel::Result<()> {
+    let report = run(&ImportShouted).await?;
+
+    let (record,): (serde_json::Value,) = db::table("conveyance_staging")
+        .select(["record"])
+        .filter(col("number").eq(1))
+        .first()
+        .await?
+        .unwrap();
+    assert_eq!(
+        record,
+        serde_json::json!([
+            ["customer id", "C-1"],
+            ["email", "ada@example.com"],
+            ["name", "ADA LOVELACE"],
+            ["seats", "12"]
+        ])
+    );
+    assert_eq!(counts(&report), (6, 3, 3));
+    assert_eq!(customers().await?, expected_customers(""));
+    assert_eq!(quarantine().await?, expected_quarantine(""));
+    let read = ImportShouted.source().read(Some("0/0"), 1).await;
+    assert!(read.is_err(), "the cursor is the CSV source's");
     Ok(())
 }

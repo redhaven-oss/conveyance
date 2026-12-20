@@ -38,6 +38,8 @@ use crate::record::Record;
 /// server, its time of last change.
 ///
 /// A resume takes the feed's source once, and reads it for each batch.
+///
+/// [`map`](Source::map) changes each record of a source before the run stages it.
 pub trait Source: Send + Sync {
     /// Reads at most `limit` records after `cursor`.
     ///
@@ -50,6 +52,50 @@ pub trait Source: Send + Sync {
         cursor: Option<&str>,
         limit: usize,
     ) -> impl Future<Output = laravel::Result<Records>> + Send;
+
+    /// The source whose records are this source's, each changed by `map` before the run stages
+    /// it. The cursor is this source's.
+    ///
+    /// A record changes only by `map`, and the staging keeps the changed record. Give `map` the
+    /// same result for the same record, as a resume reads the records after its checkpoint again.
+    /// A record that a feed rejects goes to the quarantine from its `input`, not from `map`.
+    ///
+    /// ```
+    /// use redhaven_conveyance::{Csv, Mapped, Source};
+    ///
+    /// let source: Mapped<Csv> = Csv::file("customers.csv").map(|record| {
+    ///     let email = record.get("Email").unwrap_or_default().trim().to_lowercase();
+    ///     record.with("Email", email)
+    /// });
+    /// ```
+    fn map(self, map: impl Fn(Record) -> Record + Send + Sync + 'static) -> Mapped<Self>
+    where
+        Self: Sized,
+    {
+        Mapped {
+            source: self,
+            map: Arc::new(map),
+        }
+    }
+}
+
+/// A source whose records another source gives, each changed by a function, from
+/// [`Source::map`].
+///
+/// A feed names it as `Mapped<Csv>`, whatever the function.
+#[derive(Clone)]
+pub struct Mapped<S> {
+    source: S,
+    map: Arc<dyn Fn(Record) -> Record + Send + Sync>,
+}
+
+impl<S: Source> Source for Mapped<S> {
+    async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
+        let read = self.source.read(cursor, limit).await?;
+        let records = read.records.into_iter().map(|record| (self.map)(record));
+
+        Ok(Records::new(records.collect(), read.cursor, read.end))
+    }
 }
 
 /// The records of one read of a [`Source`].
