@@ -321,6 +321,50 @@ async fn a_run_reads_a_file_and_stops_when_the_file_changed() -> laravel::Result
 }
 
 #[laravel::test(app = common::create)]
+async fn a_run_stops_when_one_byte_of_its_file_changed_in_place() -> laravel::Result<()> {
+    let path = file("edited", CUSTOMERS);
+    let read = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_766_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(read)?;
+    let feed = ImportFile { path: path.clone() };
+    let id = start(&feed).await?;
+    outage(5, false);
+    let stopped = resume(&feed, id)
+        .await
+        .expect_err("the outage stops the run after its first batch");
+    assert!(stopped.is::<Outage>(), "{stopped}");
+    std::fs::write(&path, CUSTOMERS.replace("C-5", "C-6"))?;
+    std::fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(read + std::time::Duration::from_secs(1))?;
+
+    let error = resume(&feed, id)
+        .await
+        .expect_err("a byte of the file changed");
+
+    assert!(
+        matches!(
+            conveyance(&error),
+            Error::SourceChanged { change }
+                if change == "its time of last change was 1766000000000000000, and is \
+                    1766000001000000000, in nanoseconds since 1970"
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        customers().await?,
+        vec![
+            customer("", "C-1", "ada@example.com", 12),
+            customer("", "C-2", "grace@example.com", 3)
+        ]
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
 async fn a_missing_file_stops_the_run_and_names_the_file() -> laravel::Result<()> {
     let feed = ImportFile {
         path: format!("{}/run/missing.csv", env!("CARGO_TARGET_TMPDIR")),

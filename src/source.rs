@@ -1,7 +1,7 @@
 use std::io::{BufReader, Cursor};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use laravel::config::filesystems::LocalDisk;
 use laravel::db::{self, Decode, FromRow, Row, col};
@@ -34,8 +34,7 @@ use crate::record::Record;
 ///
 /// A source gives the same records from a cursor until a run stages them. A record that changes
 /// before that is lost, or read twice. [`Csv`], [`Xlsx`], and [`Parquet`] fail a read with
-/// [`Error::SourceChanged`] when the length of their file changed, or, on a disk or an SFTP
-/// server, its time of last change.
+/// [`Error::SourceChanged`] when the length of their file changed, or its time of last change.
 ///
 /// A resume takes the feed's source once, and reads it for each batch.
 ///
@@ -126,8 +125,9 @@ impl Records {
 /// an SFTP server, or a text in memory.
 ///
 /// Each record names its values by the header row. Its cursor is the byte position after the
-/// last record read, and the length of the text. A file whose length differs from the cursor's
-/// fails the read with [`Error::SourceChanged`].
+/// last record read, and the length of the text. The cursor of a file also holds its time of last
+/// change. A file whose length or time differs from the cursor's fails the read with
+/// [`Error::SourceChanged`].
 ///
 /// ```
 /// use redhaven_conveyance::Csv;
@@ -144,7 +144,7 @@ pub struct Csv {
 }
 
 impl Csv {
-    /// The CSV file at `path`. Each read opens the file again.
+    /// The CSV file at `path`. Each read opens the file again, and checks its time of last change.
     pub fn file(path: impl Into<PathBuf>) -> Self {
         Self {
             text: Place::File(path.into()),
@@ -286,8 +286,9 @@ fn refused(error: CsvError) -> Error {
 /// Each record names its values by the header row: the first row of the sheet with a value. A row
 /// without a value is no record. Each value is the text of its cell: a number as its shortest
 /// decimal, a date as ISO 8601, a formula as the value that the file stores for it. Its cursor is
-/// the row after the last record read, and the length of the file. A file whose length differs
-/// from the cursor's fails the read with [`Error::SourceChanged`].
+/// the row after the last record read, the length of the file, and its time of last change. A
+/// file whose length or time differs from the cursor's fails the read with
+/// [`Error::SourceChanged`].
 ///
 /// ```
 /// use redhaven_conveyance::Xlsx;
@@ -453,8 +454,8 @@ fn unreadable(error: XlsxError) -> Error {
 /// value: a number as its decimal, a decimal with its scale, a date, a time, and a timestamp as
 /// ISO 8601, bytes as base64, a list, a map, or a struct as its JSON text, and a null as an empty
 /// value. Its cursor is the row group and the row after the last record read, and the length of
-/// the file. A read decodes only the row groups of its records. A file whose length differs from
-/// the cursor's fails the read with [`Error::SourceChanged`].
+/// the file, and its time of last change. A read decodes only the row groups of its records. A file
+/// whose length or time differs from the cursor's fails the read with [`Error::SourceChanged`].
 ///
 /// ```
 /// use redhaven_conveyance::Parquet;
@@ -994,7 +995,12 @@ impl<M: Clone> Place<M> {
         cursor: Option<&'a str>,
     ) -> laravel::Result<(Local<M>, Option<&'a str>, Option<Arc<str>>)> {
         match self {
-            Self::File(path) => Ok((Local::File(path.clone()), cursor, None)),
+            Self::File(path) => {
+                let changed = std::fs::metadata(path).and_then(|file| file.modified());
+                let mark = mark(changed.ok());
+                let cursor = cursor.map(|cursor| unmarked(cursor, &mark)).transpose()?;
+                Ok((Local::File(path.clone()), cursor, Some(mark)))
+            }
             Self::Memory(memory) => Ok((Local::Memory(memory.clone()), cursor, None)),
             Self::Disk(stored) => {
                 let copy = stored.copy().await?;
@@ -1061,18 +1067,14 @@ impl Stored {
                 .into(),
                 None => error,
             })?;
-        let mark = file
-            .metadata
-            .last_modified
-            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-            .map_or_else(|| "-".to_owned(), |since| since.as_nanos().to_string());
+        let mark = mark(file.metadata.last_modified);
         let directory = tempfile::tempdir()?;
         laravel::storage::build(LocalDisk::new(directory.path()))?
             .write_stream("copy", file.stream)
             .await?;
         let copy = Arc::new(Copy {
             path: directory.path().join("copy"),
-            mark: mark.into(),
+            mark,
             _directory: directory,
         });
         if let Ok(mut slot) = self.copy.lock() {
@@ -1080,6 +1082,13 @@ impl Stored {
         }
         Ok(copy)
     }
+}
+
+fn mark(changed: Option<SystemTime>) -> Arc<str> {
+    changed
+        .and_then(|changed| changed.duration_since(UNIX_EPOCH).ok())
+        .map_or_else(|| "-".to_owned(), |since| since.as_nanos().to_string())
+        .into()
 }
 
 fn unmarked<'a>(cursor: &'a str, now: &str) -> Result<&'a str, Error> {
