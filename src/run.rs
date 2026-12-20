@@ -3,7 +3,7 @@ use laravel::str::Uuid;
 use serde_json::Value;
 
 use crate::error::Error;
-use crate::feed::{Batch, Feed};
+use crate::feed::{Batch, Feed, Run};
 use crate::input::{self, Checked, InvalidInput};
 use crate::record::Record;
 use crate::source::Source;
@@ -322,7 +322,7 @@ async fn advance<F: Feed>(
         let moved = match progress.next() {
             Next::Apply => apply(feed, tenant, id, &progress).await?,
             Next::Fetch => fetch(feed, &source, tenant, id, &progress).await?,
-            Next::Finish => finish::<F>(tenant, id, &progress).await?,
+            Next::Finish => finish(feed, tenant, id, &progress).await?,
             Next::Done => return Ok(progress.report(id)),
         };
         progress = match moved {
@@ -530,26 +530,41 @@ fn sorted<F: Feed>(
 }
 
 async fn finish<F: Feed>(
+    feed: &F,
     tenant: &Tenant,
     id: Uuid,
     progress: &Progress,
 ) -> laravel::Result<Option<Progress>> {
     let now = laravel::now().timestamp();
-    db::table(RUNS)
-        .filter(
-            of_the_run::<F>(tenant, id)
-                & col("applied").eq(signed(progress.applied))
-                & col("fetched").eq(signed(progress.fetched))
-                & col("exhausted").eq(true)
-                & col("status").ne("done"),
-        )
-        .update(values! {
-            status: "done",
-            error: None::<String>,
-            updated_at: now,
-            finished_at: now,
-        })
-        .await?;
+    let run = Run::of(
+        tenant.id(),
+        id,
+        progress.fetched,
+        progress.written,
+        progress.rejected,
+    );
+    db::transaction(async |_| {
+        let done = db::table(RUNS)
+            .filter(
+                of_the_run::<F>(tenant, id)
+                    & col("applied").eq(signed(progress.applied))
+                    & col("fetched").eq(signed(progress.fetched))
+                    & col("exhausted").eq(true)
+                    & col("status").ne("done"),
+            )
+            .update(values! {
+                status: "done",
+                error: None::<String>,
+                updated_at: now,
+                finished_at: now,
+            })
+            .await?;
+        if done > 0 {
+            Box::pin(feed.finish(&run)).await?;
+        }
+        Ok(())
+    })
+    .await?;
 
     Ok(None)
 }

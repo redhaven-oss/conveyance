@@ -55,6 +55,7 @@ Conveyance 0.1 doesn't:
 | `struct Record` | The fields of one record. `text` and `number` give the JSON of a field, and `to_json` all of them. |
 | `trait Input` | A `#[laravel::input]` struct: `Validate + DeserializeOwned`. Each one implements it. |
 | `struct Batch` | What `write` knows of its batch: the tenant, the run, and the number of its first record. |
+| `Feed::finish`, `struct Run` | The end of a run, in the transaction that marks it done: the tenant, the run, and its counts. A sync deletes there the rows that no batch of the run wrote. |
 | `struct Report` | What a run did: `read`, `written`, `rejected`, `attempts`. |
 | `start`, `resume`, `run` | `start` makes a run in the work's tenant and returns its ID. `resume` runs it to its end. `run` is both. |
 | `create_tables!` | Writes the migration of the three tables. |
@@ -70,7 +71,7 @@ A run has two phases for each batch, and each phase is one transaction:
 1. **Fetch.** Read a page from the source at the checkpoint's cursor. Insert its records into staging, and move the checkpoint past them, with the new cursor.
 2. **Apply.** Read the staged records past the applied count. Validate each with the input. Move the applied count past them. Call the feed's `check_batch` with the valid ones, then its `write` with the ones that the check accepted, and insert the others into the quarantine.
 
-After the last page, the run is done.
+After the last page, one transaction marks the run done and calls the feed's `finish`. A `finish` that fails rolls back, and the run stays undone.
 
 Each transaction moves the checkpoint with a compare-and-set as its first statement: an update of the run's row whose filter names the counts that the worker read. When the update moves no row, another worker moved the checkpoint first. The worker rolls back, reads the checkpoint again, and goes on from there. So two workers of one run never stage or apply a batch twice, and each sees the other's work.
 

@@ -57,7 +57,7 @@ const AWAITS: &[(&str, &[&str])] = &[
         "run::fetch",
         &["read", "transaction(Ok)", "update", "insert"],
     ),
-    ("run::finish", &["update"]),
+    ("run::finish", &["transaction(Ok)", "update", "finish"]),
     ("run::reread", &["first"]),
     ("run::resume", &["claim", "advance", "fail"]),
     ("run::start", &["insert"]),
@@ -118,7 +118,8 @@ enum Step {
     /// the counts of the rows that it rejected, writes the valid records, and puts the others in
     /// the quarantine.
     Apply { numbers: Vec<usize> },
-    /// `run::finish`: the update of the row to `done`.
+    /// `run::finish`: the transaction that moves the row to `done`, and runs the feed's `finish`
+    /// when it did.
     Finish,
     /// `run::fail`: the update of the row to `failed`, unless it is `done`.
     Fail,
@@ -156,6 +157,8 @@ struct State {
     writes: [u8; 4],
     /// How many times the quarantine got each record, by its ID.
     quarantined: [u8; 4],
+    /// How many times the feed's `finish` ran.
+    finished: u8,
     workers: Vec<Worker>,
     faults: usize,
 }
@@ -246,6 +249,7 @@ impl Model for Run {
             staging: Vec::new(),
             writes: [0; 4],
             quarantined: [0; 4],
+            finished: 0,
             workers: vec![worker; self.workers],
             faults: 0,
         }]
@@ -339,6 +343,10 @@ impl Model for Run {
                             state.writes[id] + state.quarantined[id] == 1
                         })
                 },
+            ),
+            Property::<Self>::always(
+                "the feed's finish runs once, when the run is done",
+                |_, state| state.finished == u8::from(state.row.status == Status::Done),
             ),
             Property::<Self>::always("a run that is done stays done", |_, state| {
                 !state.was_done || state.row.status == Status::Done
@@ -456,6 +464,7 @@ impl Run {
                 {
                     state.row.status = Status::Done;
                     state.was_done = true;
+                    state.finished += 1;
                 }
                 // `finish` returns no progress, so `advance` reads the row again, done or not.
                 Step::Reread
