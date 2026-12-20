@@ -48,10 +48,10 @@ const SURFACES: [(&str, &[&str], &str); 16] = [
     ),
     (
         "laravel::db",
-        &["run"],
-        "Only `src/run.rs` reaches the database. Add what you need to it, and give the other \
-         modules plain values, such as a `Record` or a `Batch`. A feed's own write is the \
-         application's code.",
+        &["run", "source"],
+        "Only `src/run.rs` reaches Conveyance's tables, and only `src/source.rs` reads the table \
+         of a `Table` source. Add what you need to them, and give the other modules plain values, \
+         such as a `Record` or a `Batch`. A feed's own write is the application's code.",
     ),
     (
         "laravel::http::client",

@@ -147,7 +147,7 @@ A failed attempt keeps its error in the run's `error` column, and the status `fa
 
 ## Sources
 
-Conveyance reads CSV, XLSX, Parquet, and REST APIs:
+Conveyance reads CSV, XLSX, Parquet, REST APIs, and tables of a database:
 
 - `Csv::file(path)` opens the file at each read, and seeks to the checkpoint.
 - `Csv::text(text)` reads a text in memory.
@@ -157,6 +157,7 @@ Conveyance reads CSV, XLSX, Parquet, and REST APIs:
 - `Parquet::bytes(bytes)` reads a Parquet file in memory.
 - `Csv::disk("s3", "imports/customers.csv")`, `Xlsx::disk(..)`, and `Parquet::disk(..)` read a file on a disk of `laravel::storage`, such as an S3 bucket, a Laravel Cloud bucket, or a local disk. The disk's config holds the credentials. A resume copies the file to a temporary file once, and each read of the resume reads the copy.
 - `Csv::sftp(&server, "exports/customers.csv")`, `Xlsx::sftp(..)`, and `Parquet::sftp(..)` read a file on an SFTP server. A resume connects once, and each read asks the server for the bytes from the checkpoint, and for those that the file's parser needs, such as the header row or the footer of a Parquet file. No read downloads the whole file, and nothing is copied to disk.
+- `Table::on("legacy", "customers")` reads a table of the connection `legacy` of the application's database config, in the order of its key, `id`. `.by("code")` names another key.
 - `Rest::new(request)` reads the pages of an API, from a request of `laravel::http::client`, with its URL, its auth, and its headers.
 
 ```rust
@@ -186,6 +187,8 @@ let source = Rest::new(client::get("https://api.example.com/customers").token(co
 ```
 
 A `Rest` record is a JSON object of an array of the body. `.records("/data")` names the array by its JSON pointer, and the body itself is the array without it. The next page is the `Link` header's `rel="next"`, `.page_number("page")`, or `.page_cursor("cursor", "/meta/next_cursor")`. A page number stops at a page without records, and a cursor at a missing, null, or empty one. A nested object's fields are named by their path, such as `address.city`. A string is its text, a number and a boolean their JSON, a null an empty value, and an array or an empty object its JSON text. A `Rest` cursor holds the number of records read of its page, and the page: its URL, its number, or its cursor. A failed request stops the run, and the next resume sends the request for the same page. A body that isn't JSON, or has no array of objects at the pointer, fails with `Error::Unreadable`, which names the URL without its query.
+
+A `Table` record names its values by the row's columns. Each value is the text of its column's value: a number as its decimal, a boolean as the database gives it, such as `true` or `1`, a date, a time, and a timestamp as ISO 8601, a UUID as its text, and a JSON value as its JSON text. A null is an empty value. The key is a column of unique, non-null integers or texts, such as the primary key. A `Table` cursor holds the last key read, so a read takes the rows after it in the order of the key. A key of another type, a null key, and a column of bytes fail with `Error::Unreadable`, which names the column.
 
 `Source` is the trait for another source: `read(cursor, limit)` returns a page of records, the next cursor, and whether the source ended. The cursor is the whole state, and the run stores it.
 
@@ -232,7 +235,7 @@ A test without the tenancy package passes work that fails in production, such as
 - `tests/production.rs`: eight workers resume one run at the same time, in the `production` environment.
 - `tests/tenants.rs` and `tests/no_tenancy.rs`: each scope, with a tenancy package and without one.
 - `tests/run_model.rs`: a Stateright model of a run, with crashes and errors at each step.
-- `tests/oracle/`: random imports in five scopes with outages, on the test database.
+- `tests/oracle/`: random imports in five scopes, from a CSV text or a table, with outages, on the test database.
 - `with-tenantry/` and `with-old-tenantry/`: Conveyance with Tenantry, and with Tenantry 0.12.0.
 - `prototypes/`: the trait and the builder of `docs/design.md`, on one CSV.
 
@@ -249,6 +252,8 @@ A test without the tenancy package passes work that fails in production, such as
 - The time of last change of a file on an SFTP server is in whole seconds, as SFTP version 3 reports it. So a file that changed in place, with the same length, in the same second as the run's last read, passes.
 - A read of a file on an SFTP server reads the header row of a CSV file, or the footer of a Parquet file, again at each batch. The client asks for some bytes ahead of each read, so a read takes up to a few hundred KiB more than its records. An `Xlsx` read asks the server for its whole sheet at each batch, as it parses the sheet from its first row. Give the feed a large `batch_size`.
 - An SFTP login is a password or a private key. Conveyance has no SSH agent, no keyboard-interactive login, and no user certificate. It reads no `known_hosts` file: the application gives the host key.
+- A `Table` reads in the order of its key. So a row that changes after the run read it, or a new row with a key before the cursor, waits for the next run. A key of texts is in the order of the column's collation, the same in each read.
+- A `Table` reads its connection whatever the work's tenant. A tenancy package that gives each tenant a database of its own doesn't change the connection that a `Table` names.
 - A `Rest` read sends the request for its page again at each batch. So a `batch_size` smaller than a page fetches the page once for each batch. Give the feed a `batch_size` of at least a page.
 - A `Rest` page number of an API whose records move between pages, such as one that sorts new records first, loses records, or reads them twice. Use a cursor or a `Link` header where the API has one. An API has no mark of change, so a page that changed, and kept the records read before, passes.
 - A `Rest` next URL keeps the request's options, its query parameters too. So a query parameter that the `Link` URL also holds is sent twice. Give the request no query parameters of its pages.

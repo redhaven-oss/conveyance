@@ -1,5 +1,6 @@
-//! The run oracle: random CSV imports in four tenants and in central, each with a random batch
-//! size, and a random outage of the database that stops the runs at any statement. The oracle
+//! The run oracle: random imports in four tenants and in central, each from a CSV text or from a
+//! table, with a random batch size, and a random outage of the database that stops the runs at
+//! any statement, the reads of a table too. The oracle
 //! resumes each run until it is done. Then it checks each row against what the case says:
 //!
 //! - Each record that its input accepts is written once, and no record is lost.
@@ -30,7 +31,7 @@ use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, Values, col, values};
 use laravel::str::Uuid;
 use laravel::testing::prelude::*;
-use redhaven_conveyance::{Batch, Csv, Feed, Record, resume, start};
+use redhaven_conveyance::{Batch, Csv, Feed, Record, Records, Source, Table, resume, start};
 use redhaven_tenant::{Current, Id, Tenancy};
 use serde_json::{Value, json};
 
@@ -78,14 +79,55 @@ struct CustomerInput {
     seats: i64,
 }
 
+/// The columns of the table of an import, after its key `row`, as `Line::values` holds them.
+const COLUMNS: [&str; 4] = ["customer_id", "email", "name", "seats"];
+
+/// The input of a record of a CSV text, or of a table, whose fields have the names of `COLUMNS`.
 fn input(record: &Record) -> Value {
+    let named = |csv: &str, table: &str| {
+        if record.get("row").is_some() {
+            table.to_owned()
+        } else {
+            csv.to_owned()
+        }
+    };
     json!({
-        "row": record.number("Row"),
-        "external_id": record.text("Customer ID"),
-        "email": record.text("Email"),
-        "name": record.text("Name"),
-        "seats": record.number("Seats"),
+        "row": record.number(&named("Row", "row")),
+        "external_id": record.text(&named("Customer ID", "customer_id")),
+        "email": record.text(&named("Email", "email")),
+        "name": record.text(&named("Name", "name")),
+        "seats": record.number(&named("Seats", "seats")),
     })
+}
+
+/// The source of an import: its CSV text, or its table.
+#[derive(Clone)]
+enum Lines {
+    Csv(Csv),
+    Table(Table),
+}
+
+impl Lines {
+    fn of(import: &Import) -> Self {
+        if import.table {
+            Self::Table(Table::on("app", table_of(import.index)).by("row"))
+        } else {
+            Self::Csv(Csv::text(import.text()))
+        }
+    }
+}
+
+impl Source for Lines {
+    async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
+        match self {
+            Self::Csv(csv) => csv.read(cursor, limit).await,
+            Self::Table(table) => table.read(cursor, limit).await,
+        }
+    }
+}
+
+fn table_of(index: usize) -> String {
+    format!("oracle_lines_{index}")
 }
 
 /// Upserts the last customer of each ID of the batch, and notes each row that it got in
@@ -131,11 +173,11 @@ struct CentralImport<'a>(&'a Import);
 
 impl Feed for TenantImport<'static> {
     const NAME: &'static str = "oracle_customers";
-    type Source = Csv;
+    type Source = Lines;
     type Input = CustomerInput;
 
-    fn source(&self) -> Csv {
-        Csv::text(self.0.text())
+    fn source(&self) -> Lines {
+        Lines::of(self.0)
     }
 
     fn input(&self, record: &Record) -> Value {
@@ -154,11 +196,11 @@ impl Feed for TenantImport<'static> {
 impl Feed for CentralImport<'static> {
     const NAME: &'static str = "oracle_partners";
     const CENTRAL: bool = true;
-    type Source = Csv;
+    type Source = Lines;
     type Input = CustomerInput;
 
-    fn source(&self) -> Csv {
-        Csv::text(self.0.text())
+    fn source(&self) -> Lines {
+        Lines::of(self.0)
     }
 
     fn input(&self, record: &Record) -> Value {
@@ -254,12 +296,15 @@ async fn resume_import(import: &'static Import, run: Uuid) -> laravel::Result<()
     Ok(())
 }
 
-const TABLES: [&str; 5] = [
+const TABLES: [&str; 8] = [
     "conveyance_runs",
     "conveyance_staging",
     "conveyance_quarantine",
     "oracle_customers",
     "oracle_writes",
+    "oracle_lines_0",
+    "oracle_lines_1",
+    "oracle_lines_2",
 ];
 
 /// What one case did, for the tally.
@@ -291,6 +336,18 @@ async fn execute(case: &'static Case) -> Result<Did, String> {
             })
             .await
             .map_err(|error| failed("an insert of the customers before", error))?;
+    }
+    for import in case.imports.iter().filter(|import| import.table) {
+        for line in import.lines.iter().rev() {
+            let mut row = values! { row: line.row };
+            for (column, value) in COLUMNS.iter().zip(&line.values) {
+                row = row.set(*column, value.as_str());
+            }
+            db::table(table_of(import.index))
+                .insert(row)
+                .await
+                .map_err(|error| failed("an insert of the lines of a table", error))?;
+        }
     }
     let mut runs = Vec::new();
     for import in &case.imports {
