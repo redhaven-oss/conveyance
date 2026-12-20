@@ -3652,6 +3652,7 @@ dependencies = [
  "laravel-rust",
  "redhaven-conveyance-csv",
  "redhaven-conveyance-parquet",
+ "redhaven-conveyance-rest",
  "redhaven-conveyance-sftp",
  "redhaven-conveyance-xlsx",
  "redhaven-tenant",
@@ -3677,6 +3678,13 @@ dependencies = [
  "chrono",
  "num-bigint 0.5.1",
  "parquet",
+ "serde_json",
+]
+
+[[package]]
+name = "redhaven-conveyance-rest"
+version = "0.1.0"
+dependencies = [
  "serde_json",
 ]
 

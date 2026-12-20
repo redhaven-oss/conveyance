@@ -147,7 +147,7 @@ A failed attempt keeps its error in the run's `error` column, and the status `fa
 
 ## Sources
 
-Conveyance reads CSV, XLSX, and Parquet:
+Conveyance reads CSV, XLSX, Parquet, and REST APIs:
 
 - `Csv::file(path)` opens the file at each read, and seeks to the checkpoint.
 - `Csv::text(text)` reads a text in memory.
@@ -157,6 +157,7 @@ Conveyance reads CSV, XLSX, and Parquet:
 - `Parquet::bytes(bytes)` reads a Parquet file in memory.
 - `Csv::disk("s3", "imports/customers.csv")`, `Xlsx::disk(..)`, and `Parquet::disk(..)` read a file on a disk of `laravel::storage`, such as an S3 bucket, a Laravel Cloud bucket, or a local disk. The disk's config holds the credentials. A resume copies the file to a temporary file once, and each read of the resume reads the copy.
 - `Csv::sftp(&server, "exports/customers.csv")`, `Xlsx::sftp(..)`, and `Parquet::sftp(..)` read a file on an SFTP server. A resume connects once, and each read asks the server for the bytes from the checkpoint, and for those that the file's parser needs, such as the header row or the footer of a Parquet file. No read downloads the whole file, and nothing is copied to disk.
+- `Rest::new(request)` reads the pages of an API, from a request of `laravel::http::client`, with its URL, its auth, and its headers.
 
 ```rust
 use redhaven_conveyance::{Csv, Sftp};
@@ -174,6 +175,17 @@ Each record names its values by the header row. A record with more values than t
 The header row of a sheet is its first row with a value. A row without a value is no record. Each value of a sheet is the text of its cell: a number as its shortest decimal, such as `12` or `12.5`, `true` or `false`, a date as ISO 8601, such as `2024-02-29` or `2024-02-29T13:05:09`, a duration as its whole seconds, such as `PT93630S`, and an error as its code, such as `#DIV/0!`. A formula is the value that the file stores for it. A sheet that the workbook lacks fails with `Error::Unreadable`, which names the workbook's sheets.
 
 A Parquet record names its values by the file's columns. Each value is the text of its column's value: a number as its decimal, a decimal with its scale, such as `-1.250`, a date, a time, and a timestamp as ISO 8601, such as `2024-02-29T13:05:09.123`, bytes as base64, and a list, a map, or a struct as its JSON text, such as `["vip",null]`. A null is an empty value, so `Record::text` reads it as `null`.
+
+```rust
+use laravel::http::client;
+use redhaven_conveyance::Rest;
+
+let source = Rest::new(client::get("https://api.example.com/customers").token(config.api_token))
+    .records("/data")
+    .page_cursor("cursor", "/meta/next_cursor");
+```
+
+A `Rest` record is a JSON object of an array of the body. `.records("/data")` names the array by its JSON pointer, and the body itself is the array without it. The next page is the `Link` header's `rel="next"`, `.page_number("page")`, or `.page_cursor("cursor", "/meta/next_cursor")`. A page number stops at a page without records, and a cursor at a missing, null, or empty one. A nested object's fields are named by their path, such as `address.city`. A string is its text, a number and a boolean their JSON, a null an empty value, and an array or an empty object its JSON text. A `Rest` cursor holds the number of records read of its page, and the page: its URL, its number, or its cursor. A failed request stops the run, and the next resume sends the request for the same page. A body that isn't JSON, or has no array of objects at the pointer, fails with `Error::Unreadable`, which names the URL without its query.
 
 `Source` is the trait for another source: `read(cursor, limit)` returns a page of records, the next cursor, and whether the source ended. The cursor is the whole state, and the run stores it.
 
@@ -237,6 +249,10 @@ A test without the tenancy package passes work that fails in production, such as
 - The time of last change of a file on an SFTP server is in whole seconds, as SFTP version 3 reports it. So a file that changed in place, with the same length, in the same second as the run's last read, passes.
 - A read of a file on an SFTP server reads the header row of a CSV file, or the footer of a Parquet file, again at each batch. The client asks for some bytes ahead of each read, so a read takes up to a few hundred KiB more than its records. An `Xlsx` read asks the server for its whole sheet at each batch, as it parses the sheet from its first row. Give the feed a large `batch_size`.
 - An SFTP login is a password or a private key. Conveyance has no SSH agent, no keyboard-interactive login, and no user certificate. It reads no `known_hosts` file: the application gives the host key.
+- A `Rest` read sends the request for its page again at each batch. So a `batch_size` smaller than a page fetches the page once for each batch. Give the feed a `batch_size` of at least a page.
+- A `Rest` page number of an API whose records move between pages, such as one that sorts new records first, loses records, or reads them twice. Use a cursor or a `Link` header where the API has one. An API has no mark of change, so a page that changed, and kept the records read before, passes.
+- A `Rest` next URL keeps the request's options, its query parameters too. So a query parameter that the `Link` URL also holds is sent twice. Give the request no query parameters of its pages.
+- A `Rest` checkpoint holds the next page's URL or cursor, as the API sent it. A `Link` header with a comma in a URL isn't read.
 - A failed request to an SFTP server, such as a connection that drops, stops the run. Conveyance doesn't retry it within the resume. The application's job retries the resume.
 - A `Csv` record is text. `Record::number` reads an integer or a decimal, and nothing else, such as `1,200` or `$12`. Map such a value in `input` yourself.
 - A batch can hold two records of one key. One upsert of both fails on PostgreSQL with "ON CONFLICT DO UPDATE command cannot affect row a second time". `write` keeps the last record of each key, as the example does. Across batches, the later batch wins.

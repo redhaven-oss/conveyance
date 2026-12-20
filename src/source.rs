@@ -4,10 +4,13 @@ use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use laravel::config::filesystems::LocalDisk;
+use laravel::http::client::PendingRequest;
+use laravel::http::client::reqwest::Url;
 use laravel::storage::NotFound;
 
 use redhaven_conveyance_csv::{Error as CsvError, Page};
 use redhaven_conveyance_parquet::{Error as ParquetError, Page as Groups, Position};
+use redhaven_conveyance_rest::{Error as RestError, Page as RestPage};
 use redhaven_conveyance_sftp::{
     Connection, Error as SftpError, File as RemoteFile, Login, Server as SftpLogin,
 };
@@ -533,6 +536,195 @@ fn not_parquet(error: ParquetError) -> Error {
             ),
         },
     }
+}
+
+/// The pages of a REST API: each JSON object of a page is a record, flattened to its fields.
+///
+/// A source starts from a request of `laravel::http::client`, with its URL, its auth, and its
+/// headers. Each read sends the request for a page. A page names the next page by its `Link`
+/// header, by a page number, or by a cursor of its body. A nested object's fields are named by
+/// their path, such as `address.city`. Its cursor is the page, and the number of its records
+/// read. A failed request fails the read, so a resume sends the request for the same page again.
+///
+/// A read sends the request for its page again, so a batch smaller than a page fetches the page
+/// once for each batch. A page that loses a record read before fails the read with
+/// [`Error::SourceChanged`]. A record that moves to another page is lost, or read twice. The
+/// checkpoint holds the next page's URL or cursor, as the API sent it.
+///
+/// ```
+/// use laravel::http::client;
+/// use redhaven_conveyance::Rest;
+///
+/// let linked = Rest::new(client::get("https://api.example.com/customers").token("secret"));
+/// let numbered = Rest::new(client::get("https://api.example.com/customers"))
+///     .records("/data")
+///     .page_number("page");
+/// let cursored = Rest::new(client::get("https://api.example.com/customers"))
+///     .records("/data")
+///     .page_cursor("cursor", "/meta/next_cursor");
+/// ```
+#[derive(Clone, Debug)]
+pub struct Rest {
+    request: PendingRequest,
+    records: Arc<str>,
+    pages: Pages,
+}
+
+#[derive(Clone, Debug)]
+enum Pages {
+    Link,
+    Number { query: Arc<str> },
+    Cursor { query: Arc<str>, next: Arc<str> },
+}
+
+impl Rest {
+    /// The API that `request` reads. Its body is the array of records, and its `Link` header
+    /// names the next page by `rel="next"`. A next URL keeps the request's options, and its
+    /// query parameters too.
+    pub fn new(request: PendingRequest) -> Self {
+        Self {
+            request,
+            records: Arc::from(""),
+            pages: Pages::Link,
+        }
+    }
+
+    /// The records are the array at the JSON pointer `pointer` of the body, such as `/data`.
+    #[must_use]
+    pub fn records(mut self, pointer: impl Into<Arc<str>>) -> Self {
+        self.records = pointer.into();
+        self
+    }
+
+    /// The next page is the query parameter `query`, such as `page`, with the next number. The
+    /// first request has no such parameter, and reads page 1. A page without records is the
+    /// last.
+    #[must_use]
+    pub fn page_number(mut self, query: impl Into<Arc<str>>) -> Self {
+        self.pages = Pages::Number {
+            query: query.into(),
+        };
+        self
+    }
+
+    /// The next page is the query parameter `query`, such as `cursor`, with the text at the JSON
+    /// pointer `next` of the body, such as `/meta/next_cursor`. A page whose `next` is missing,
+    /// null, or empty is the last.
+    #[must_use]
+    pub fn page_cursor(mut self, query: impl Into<Arc<str>>, next: impl Into<Arc<str>>) -> Self {
+        self.pages = Pages::Cursor {
+            query: query.into(),
+            next: next.into(),
+        };
+        self
+    }
+}
+
+impl Source for Rest {
+    async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
+        let (read, page) = cursor.map_or(Ok((0, "")), on_page)?;
+        let request = match (&self.pages, page) {
+            (_, "") => self.request.clone(),
+            (Pages::Link, url) => self.request.request(self.request.method().clone(), url),
+            (Pages::Number { query } | Pages::Cursor { query, .. }, page) => {
+                self.request.clone().query([(&**query, page)])
+            }
+        };
+        let response = request.ensure_successful().send().await?;
+        let url = response.url();
+        let next_at = match &self.pages {
+            Pages::Cursor { next, .. } => Some(&**next),
+            Pages::Link | Pages::Number { .. } => None,
+        };
+        let RestPage { records, next } =
+            redhaven_conveyance_rest::page(response.bytes(), &self.records, next_at)
+                .map_err(|error| not_records(&error, url))?;
+        let next = match &self.pages {
+            Pages::Link => response
+                .header("link")
+                .and_then(redhaven_conveyance_rest::next_link)
+                .map(|link| linked(url, link))
+                .transpose()?,
+            Pages::Number { .. } if records.is_empty() => None,
+            Pages::Number { .. } => Some(next_number(cursor, page)?),
+            Pages::Cursor { .. } => next,
+        };
+        if read > records.len() {
+            return Err(Error::SourceChanged {
+                change: format!(
+                    "its page had {read} records or more, and has {} records",
+                    records.len()
+                ),
+            }
+            .into());
+        }
+        let length = records.len();
+        let records: Vec<Record> = records
+            .into_iter()
+            .skip(read)
+            .take(limit)
+            .map(Record::new)
+            .collect();
+        let read = read + records.len();
+
+        Ok(match next {
+            Some(next) if read == length => Records::new(records, format!("0 {next}"), false),
+            _ => Records::new(records, format!("{read} {page}"), read == length),
+        })
+    }
+}
+
+fn on_page(cursor: &str) -> Result<(usize, &str), Error> {
+    cursor
+        .split_once(' ')
+        .and_then(|(read, page)| Some((read.parse().ok()?, page)))
+        .ok_or_else(|| Error::InvalidCursor {
+            cursor: cursor.to_owned(),
+        })
+}
+
+fn next_number(cursor: Option<&str>, page: &str) -> Result<String, Error> {
+    if page.is_empty() {
+        return Ok("2".to_owned());
+    }
+    page.parse::<u64>()
+        .ok()
+        .and_then(|page| page.checked_add(1))
+        .map(|next| next.to_string())
+        .ok_or_else(|| Error::InvalidCursor {
+            cursor: cursor.unwrap_or_default().to_owned(),
+        })
+}
+
+fn linked(url: &str, link: &str) -> Result<String, Error> {
+    Url::parse(url)
+        .and_then(|url| url.join(link))
+        .map(String::from)
+        .map_err(|error| Error::Unreadable {
+            record: 0,
+            message: format!(
+                "the `Link` header of {} names the next page \"{link}\", which isn't a URL: {error}",
+                without_query(url)
+            ),
+        })
+}
+
+fn not_records(error: &RestError, url: &str) -> Error {
+    let url = without_query(url);
+    let message = match error {
+        RestError::NotJson { message } => format!("the response of {url} isn't JSON: {message}"),
+        RestError::NoRecords { at } => {
+            format!("the response of {url} has no array of records at \"{at}\"")
+        }
+        RestError::NotAnObject { record } => {
+            format!("the record {record} of the response of {url} isn't a JSON object")
+        }
+    };
+    Error::Unreadable { record: 0, message }
+}
+
+fn without_query(url: &str) -> &str {
+    url.split_once('?').map_or(url, |(url, _)| url)
 }
 
 #[derive(Clone, Debug)]
