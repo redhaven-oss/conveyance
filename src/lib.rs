@@ -126,4 +126,4 @@ pub use self::feed::{Batch, Feed};
 pub use self::input::Input;
 pub use self::record::Record;
 pub use self::run::{Report, resume, run, start};
-pub use self::source::{Csv, Parquet, Records, Sftp, SftpServer, Source, Xlsx};
+pub use self::source::{Csv, Parquet, Records, Rest, Sftp, SftpServer, Source, Xlsx};

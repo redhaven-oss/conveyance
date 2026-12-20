@@ -1,0 +1,19 @@
+[package]
+name = "redhaven-conveyance-rest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Internal to redhaven-conveyance, and not for direct use: reads the records of a page of a REST API, and the next page, so that a run resumes at its checkpoint."
+license.workspace = true
+repository.workspace = true
+keywords = ["laravel", "etl", "rest", "json"]
+categories = ["web-programming", "parser-implementations"]
+
+# Only the JSON parser. The compiler keeps runs, tenants, the framework, and its HTTP client out of
+# this crate.
+[dependencies]
+# A record keeps the order of its object's fields.
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[lints]
+workspace = true

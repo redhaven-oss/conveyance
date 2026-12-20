@@ -16,7 +16,7 @@ Three rules hold for each gap:
 | G-2 | Parquet files. | Done. |
 | G-3 | Files on S3. | Done, with a whole download per resume. |
 | G-4 | Files on SFTP. | Done, with a read from the checkpoint. |
-| G-5 | REST APIs, with pages. | Open. |
+| G-5 | REST APIs, with pages. | Done. |
 | G-6 | Another database. | Open. |
 | G-7 | A queued job of Conveyance's own. | Partly closed: the macro. `resume_job!` writes the job for one feed. A generic `Resume<F>` waits for the framework. |
 | G-8 | The pruning of staged records. | Open. |
@@ -59,9 +59,9 @@ Three rules hold for each gap:
 ### G-5: REST APIs
 
 - **Before.** No HTTP source.
-- **What it has now.** A cursor of any text, which a page of an API can hold.
-- **Stays.** Each API's own pages and auth. A feed names how to read the next page.
-- **Done when.** `Rest` reads pages with `laravel::http`, by a cursor, a page number, or a `Link` header. A record is a JSON object, flattened to its fields. A failed request fails the attempt, and the next resume reads the same page. A test runs against a fake server, with a crash between pages.
+- **Done.** `Rest` reads the pages of an API with `laravel::http::client`. It starts from the application's request, with its URL, its auth, and its headers. The next page is the `Link` header's `rel="next"`, a page number in a query parameter, or a cursor of the body in a query parameter. A record is a JSON object of an array of the body, at a JSON pointer, flattened to its fields. The JSON reader is in `crates/rest`. The cursor is the page and the number of its records read, so a resume sends the request for the page of its checkpoint, and a page that lost records read before fails with `SourceChanged`. `tests/rest.rs` runs each kind of page from a fake of the HTTP client, fails the request of the second page and resumes, and crashes the run between pages and resumes at the next page.
+- **Stays.** Each API's own pages and auth. A feed names how to read the next page. A page number of an API whose records move between pages loses records, or reads them twice: a cursor or a `Link` header doesn't. An API has no mark of change, so a change of a page read before passes.
+- **Was done when.** `Rest` reads pages with `laravel::http`, by a cursor, a page number, or a `Link` header. A record is a JSON object, flattened to its fields. A failed request fails the attempt, and the next resume reads the same page. A test runs against a fake server, with a crash between pages.
 
 ### G-6: Another database
 

@@ -1,0 +1,358 @@
+//! A run of a feed whose source is a REST API, which a fake of `laravel::http::client` answers.
+//! The program has no tenancy package.
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use common::*;
+use laravel::db::{self, col};
+use laravel::http::client::{self, HttpFake, Request};
+use redhaven_conveyance::{Batch, Error, Feed, Record, Rest, Source, resume, run, start};
+use serde_json::{Value, json};
+
+const API: &str = "https://api.example.com";
+const PAGE: usize = 4;
+
+/// The customers of `CUSTOMERS`, each a JSON object of its fields.
+fn objects() -> Vec<Value> {
+    let mut lines = CUSTOMERS.lines();
+    let names: Vec<&str> = lines.next().unwrap().split(',').collect();
+    lines
+        .map(|line| {
+            let fields = names
+                .iter()
+                .zip(line.split(','))
+                .map(|(name, value)| ((*name).to_owned(), Value::String(value.to_owned())));
+            Value::Object(fields.collect())
+        })
+        .collect()
+}
+
+/// The page `page`, from 1, of the customers.
+fn page(page: usize) -> Vec<Value> {
+    objects()
+        .into_iter()
+        .skip((page - 1) * PAGE)
+        .take(PAGE)
+        .collect()
+}
+
+fn query<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    let (_, query) = request.url().split_once('?')?;
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+}
+
+/// An API with the customers in pages of four, in three ways: `/linked` names the next page by
+/// its `Link` header, `/numbered` by a page number, and `/cursored` by a cursor of its body. It
+/// fails the request of the second page while `failures` is above 0, and counts down.
+fn api(failures: &Arc<AtomicUsize>) -> HttpFake {
+    let failures = Arc::clone(failures);
+    client::fake()
+        .prevent_stray_requests()
+        .with("api.example.com/*", move |request: &Request| {
+            let path = request.url().split('?').next().unwrap();
+            let number = match path.rsplit('/').next().unwrap() {
+                "linked" => query(request, "after").map_or(1, |_| 2),
+                "numbered" => query(request, "page").map_or(1, |page| page.parse().unwrap()),
+                _ => query(request, "cursor").map_or(1, |_| 2),
+            };
+            if number == 2
+                && failures
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                return client::response().status(503);
+            }
+            let records = page(number);
+            match path.rsplit('/').next().unwrap() {
+                "linked" if number == 1 => client::response()
+                    .header("link", r#"</linked?after=C-4>; rel="next""#)
+                    .json(records),
+                "linked" => client::response().json(records),
+                "numbered" => client::response().json(json!({ "data": records })),
+                _ => client::response().json(json!({
+                    "data": records,
+                    "meta": { "next_cursor": if number == 1 { "c2" } else { "" } },
+                })),
+            }
+        })
+}
+
+fn linked() -> Rest {
+    Rest::new(client::get(format!("{API}/linked")).token("the token"))
+}
+
+fn numbered() -> Rest {
+    Rest::new(client::get(format!("{API}/numbered")))
+        .records("/data")
+        .page_number("page")
+}
+
+fn cursored() -> Rest {
+    Rest::new(client::get(format!("{API}/cursored")))
+        .records("/data")
+        .page_cursor("cursor", "/meta/next_cursor")
+}
+
+/// The customers of an API, in batches of two.
+struct ImportFrom {
+    source: Rest,
+}
+
+impl Feed for ImportFrom {
+    const NAME: &'static str = "customers";
+    type Source = Rest;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Rest {
+        self.source.clone()
+    }
+
+    fn input(&self, record: &Record) -> Value {
+        ImportCustomers::of(CUSTOMERS).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await
+    }
+
+    fn batch_size(&self) -> usize {
+        2
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_reads_each_page_of_an_api() -> laravel::Result<()> {
+    let failures = Arc::new(AtomicUsize::new(0));
+    let http = api(&failures);
+
+    for (tenant_id, source) in [
+        ("linked", linked()),
+        ("numbered", numbered()),
+        ("cursored", cursored()),
+    ] {
+        let report = within(tenant(tenant_id), run(&ImportFrom { source })).await?;
+
+        assert_eq!(counts(&report), (6, 3, 3), "{tenant_id}");
+        assert_eq!(
+            rows_of(tenant_id).await?,
+            (
+                expected_customers(tenant_id),
+                expected_quarantine(tenant_id)
+            ),
+            "{tenant_id}"
+        );
+    }
+    let urls: Vec<String> = http.sent().iter().map(|r| r.url().to_owned()).collect();
+    assert_eq!(
+        urls,
+        [
+            format!("{API}/linked"),
+            format!("{API}/linked"),
+            format!("{API}/linked?after=C-4"),
+            format!("{API}/numbered"),
+            format!("{API}/numbered"),
+            format!("{API}/numbered?page=2"),
+            format!("{API}/numbered?page=3"),
+            format!("{API}/cursored"),
+            format!("{API}/cursored"),
+            format!("{API}/cursored?cursor=c2"),
+        ]
+    );
+    http.assert_sent(|request| {
+        request.url().ends_with("?after=C-4")
+            && request.has_header("authorization", "Bearer the token")
+    });
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_failed_request_stops_the_run_and_a_resume_reads_the_same_page() -> laravel::Result<()> {
+    let failures = Arc::new(AtomicUsize::new(1));
+    let http = api(&failures);
+    let feed = ImportFrom { source: cursored() };
+    let id = start(&feed).await?;
+
+    let stopped = resume(&feed, id)
+        .await
+        .expect_err("the API fails the request of the second page");
+    let report = resume(&feed, id).await?;
+
+    assert!(stopped.to_string().contains("503"), "{stopped}");
+    assert_eq!(counts(&report), (6, 3, 3));
+    assert_eq!(
+        rows_of("").await?,
+        (expected_customers(""), expected_quarantine(""))
+    );
+    let second: Vec<Request> = http
+        .sent()
+        .into_iter()
+        .filter(|request| request.url().ends_with("?cursor=c2"))
+        .collect();
+    assert_eq!(
+        second.len(),
+        2,
+        "the failed request and the one of the resume"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_crash_between_pages_resumes_at_the_next_page() -> laravel::Result<()> {
+    let failures = Arc::new(AtomicUsize::new(0));
+    let http = api(&failures);
+    let feed = ImportFrom { source: numbered() };
+    let id = start(&feed).await?;
+    let outages = outage(10, true);
+
+    let crashed = resume(&feed, id)
+        .await
+        .expect_err("the outage stops the run after the first page");
+    outages.end();
+    let (cursor,): (Option<String>,) = db::table("conveyance_runs")
+        .select(["cursor"])
+        .filter(col("id").eq(id))
+        .first()
+        .await?
+        .unwrap();
+    let before = http.sent().len();
+    let report = resume(&feed, id).await?;
+
+    assert!(crashed.is::<Outage>(), "{crashed}");
+    assert_eq!(cursor.as_deref(), Some("0 2"));
+    assert_eq!(
+        http.sent()
+            .iter()
+            .skip(before)
+            .map(|request| request.url().to_owned())
+            .collect::<Vec<_>>(),
+        [
+            format!("{API}/numbered?page=2"),
+            format!("{API}/numbered?page=3")
+        ]
+    );
+    assert_eq!(counts(&report), (6, 3, 3));
+    assert_eq!(
+        rows_of("").await?,
+        (expected_customers(""), expected_quarantine(""))
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_page_that_lost_records_read_before_stops_the_read() -> laravel::Result<()> {
+    let _http = client::fake().with("api.example.com/*", json!([{ "id": "1" }]));
+
+    let error = linked()
+        .read(Some("3 "), 2)
+        .await
+        .expect_err("the page has one record");
+
+    assert!(
+        matches!(conveyance(&error), Error::SourceChanged { change } if change == "its page had 3 records or more, and has 1 records"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_response_without_records_stops_the_read_and_names_the_url() -> laravel::Result<()> {
+    let _http = client::fake()
+        .with("api.example.com/html*", "<html>")
+        .with("api.example.com/empty*", json!({ "items": [] }))
+        .with("api.example.com/numbers*", json!({ "data": [1] }))
+        .with(
+            "api.example.com/broken*",
+            client::response()
+                .header("link", r#"<http://[::1>; rel="next""#)
+                .json(json!([])),
+        );
+    let read = async |path: &str| {
+        let source = Rest::new(client::get(format!("{API}/{path}?key=secret"))).records("/data");
+        let source = if path == "broken" {
+            source.records("")
+        } else {
+            source
+        };
+        match source.read(None, 2).await {
+            Ok(records) => panic!("{path}: {records:?}"),
+            Err(error) => match conveyance(&error) {
+                Error::Unreadable { record: 0, message } => message.clone(),
+                other => panic!("{path}: {other}"),
+            },
+        }
+    };
+
+    assert!(
+        read("html")
+            .await
+            .starts_with(&format!("the response of {API}/html isn't JSON: "))
+    );
+    assert_eq!(
+        read("empty").await,
+        format!(r#"the response of {API}/empty has no array of records at "/data""#)
+    );
+    assert_eq!(
+        read("numbers").await,
+        format!("the record 1 of the response of {API}/numbers isn't a JSON object")
+    );
+    assert!(read("broken").await.starts_with(&format!(
+        r#"the `Link` header of {API}/broken names the next page "http://[::1", which isn't a URL: "#
+    )));
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_cursor_that_the_source_did_not_write_stops_the_read() -> laravel::Result<()> {
+    let _http = client::fake().with("api.example.com/*", json!({ "data": [{ "id": "1" }] }));
+
+    for (source, cursor) in [
+        (linked(), "2"),
+        (linked(), "x page"),
+        (numbered(), "0 two"),
+        (numbered(), "0 18446744073709551615"),
+    ] {
+        let error = source
+            .read(Some(cursor), 2)
+            .await
+            .expect_err("the cursor is invalid");
+
+        assert!(
+            matches!(conveyance(&error), Error::InvalidCursor { cursor: invalid } if invalid == cursor),
+            "{cursor}: {error}"
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_read_keeps_its_place_in_a_page() -> laravel::Result<()> {
+    let failures = Arc::new(AtomicUsize::new(0));
+    let _http = api(&failures);
+    let source = numbered();
+
+    let first = source.read(None, 3).await?;
+    let second = source.read(Some(&first.cursor), 3).await?;
+    let last = source.read(Some("2 2"), 3).await?;
+
+    assert_eq!(
+        (first.records.len(), first.cursor.as_str(), first.end),
+        (3, "3 ", false)
+    );
+    assert_eq!(
+        (second.records.len(), second.cursor.as_str(), second.end),
+        (1, "0 2", false)
+    );
+    assert_eq!(second.records[0].get("Customer ID"), Some("C-4"));
+    assert_eq!(
+        (last.records.len(), last.cursor.as_str(), last.end),
+        (0, "0 3", false)
+    );
+    Ok(())
+}

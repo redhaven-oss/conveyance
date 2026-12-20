@@ -3839,6 +3839,7 @@ dependencies = [
  "proc-macro2",
  "redhaven-conveyance-csv",
  "redhaven-conveyance-parquet",
+ "redhaven-conveyance-rest",
  "redhaven-conveyance-sftp",
  "redhaven-conveyance-test-sftp",
  "redhaven-conveyance-xlsx",
@@ -3881,6 +3882,13 @@ dependencies = [
  "laravel-rust",
  "redhaven-conveyance",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "redhaven-conveyance-rest"
+version = "0.1.0"
+dependencies = [
  "serde_json",
 ]
 

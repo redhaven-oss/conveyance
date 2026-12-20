@@ -15,7 +15,7 @@ const LAYERS: [&str; 8] = [
 
 /// The framework's surfaces and the crates of `crates/`, with the only modules that use each one,
 /// and what the others do instead. A path is on the longest surface that it starts with.
-const SURFACES: [(&str, &[&str], &str); 14] = [
+const SURFACES: [(&str, &[&str], &str); 16] = [
     (
         "redhaven_conveyance_csv",
         &["source"],
@@ -27,6 +27,12 @@ const SURFACES: [(&str, &[&str], &str); 14] = [
         &["source"],
         "`src/source.rs` is the one way in to `redhaven-conveyance-parquet`. Add what you need to \
          its `Parquet`, and give the other modules its `Records`.",
+    ),
+    (
+        "redhaven_conveyance_rest",
+        &["source"],
+        "`src/source.rs` is the one way in to `redhaven-conveyance-rest`. Add what you need to its \
+         `Rest`, and give the other modules its `Records`.",
     ),
     (
         "redhaven_conveyance_sftp",
@@ -46,6 +52,12 @@ const SURFACES: [(&str, &[&str], &str); 14] = [
         "Only `src/run.rs` reaches the database. Add what you need to it, and give the other \
          modules plain values, such as a `Record` or a `Batch`. A feed's own write is the \
          application's code.",
+    ),
+    (
+        "laravel::http::client",
+        &["source"],
+        "Only `src/source.rs` sends HTTP requests, for the pages of a `Rest` source. Add what you \
+         need to `Rest`, and give the other modules its `Records`.",
     ),
     (
         "laravel::validation",
