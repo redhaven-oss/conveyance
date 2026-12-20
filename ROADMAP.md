@@ -22,7 +22,7 @@ Three rules hold for each gap:
 | G-8 | The pruning of staged records. | Done. |
 | G-9 | The builder of `docs/design.md`. | Closed by decision for 0.1. |
 | G-10 | A sync that deletes what its source no longer has. | Done, with the delete in the feed. |
-| G-11 | A change mark of a source beyond its length. | Open. |
+| G-11 | A change mark of a source beyond its length. | Done, with the time of last change. |
 
 ### G-1: XLSX files
 
@@ -102,6 +102,6 @@ Closed by the macro. What it can't do stays a limit of Conveyance.
 ### G-11: A change mark beyond the length
 
 - **Before.** `Csv`, `Xlsx`, and `Parquet` check the length of their file. A file that changed in place with the same length passes, unless it is on a disk or an SFTP server, whose time of last change is in the cursor.
-- **What it has now.** `SourceChanged` and the length in the cursor.
-- **Stays.** A source that changes while a run reads it fails. The run doesn't restart by itself.
-- **Done when.** `Csv` stores a hash of the bytes before the checkpoint in its cursor, or the file's modification time, and a test changes one byte of a file in the middle of a run.
+- **Done.** `Csv::file`, `Xlsx::file`, and `Parquet::file` read the file's time of last change at each read, in nanoseconds, and their cursor holds it after an `@`, as the cursor of a file on a disk does. A read whose file has another time fails with `SourceChanged`. `tests/run.rs` changes one byte of a CSV file in the middle of a run, with the same length and a later time, and the resume stops.
+- **Stays.** A source that changes while a run reads it fails. The run doesn't restart by itself. A hash of the bytes before the checkpoint: each read would hash them again. A change in the same tick of the file system's clock, or a tool that sets the old time again, passes. A run that a version without the mark started has a cursor without it, and a resume fails with `InvalidCursor`.
+- **Was done when.** `Csv` stores a hash of the bytes before the checkpoint in its cursor, or the file's modification time, and a test changes one byte of a file in the middle of a run.
