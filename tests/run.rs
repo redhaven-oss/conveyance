@@ -1175,3 +1175,219 @@ async fn a_batch_check_with_a_result_less_than_its_rows_stops_the_run_and_moves_
     assert_eq!(runs[0].3, 0, "the run applied no record");
     Ok(())
 }
+
+/// The customers of a CSV text, as a sync: each write stamps its rows with the run, and the
+/// feed's `finish` deletes the rows of another run. It skips the delete after a run that rejected
+/// a record. With `fails`, its first `finish` fails after its delete. With `ended`, its write marks
+/// the run done, as a second worker that ended the run first.
+struct SyncCustomers {
+    text: &'static str,
+    fails: bool,
+    ended: bool,
+    finished: std::sync::Mutex<Vec<Finished>>,
+}
+
+/// The tenant, the ID, and the counts of a run that a feed's `finish` got.
+type Finished = (Option<String>, laravel::str::Uuid, u64, u64, u64);
+
+impl SyncCustomers {
+    fn of(text: &'static str) -> Self {
+        Self {
+            text,
+            fails: false,
+            ended: false,
+            finished: std::sync::Mutex::default(),
+        }
+    }
+
+    fn finished(&self) -> Vec<Finished> {
+        self.finished.lock().unwrap().clone()
+    }
+}
+
+impl Feed for SyncCustomers {
+    const NAME: &'static str = "synced_customers";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::text(self.text)
+    }
+
+    fn input(&self, record: &Record) -> serde_json::Value {
+        ImportCustomers::of(self.text).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        let last: std::collections::BTreeMap<_, _> = rows
+            .into_iter()
+            .map(|row| (row.external_id, row.email))
+            .collect();
+        let rows: Vec<_> = last
+            .into_iter()
+            .map(|(external_id, email)| {
+                values! {
+                    tenant_id: batch.tenant().unwrap_or_default(),
+                    external_id: external_id,
+                    email: email,
+                    run_id: batch.run(),
+                }
+            })
+            .collect();
+        db::table("synced_customers")
+            .upsert(rows, ["tenant_id", "external_id"], ["email", "run_id"])
+            .await?;
+        if self.ended {
+            db::table("conveyance_runs")
+                .filter(col("id").eq(batch.run()))
+                .update(values! { status: "done" })
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn finish(&self, run: &redhaven_conveyance::Run) -> laravel::Result<()> {
+        let attempt = {
+            let mut finished = self.finished.lock().unwrap();
+            finished.push((
+                run.tenant().map(str::to_owned),
+                run.id(),
+                run.read(),
+                run.written(),
+                run.rejected(),
+            ));
+            finished.len()
+        };
+        if run.rejected() > 0 || run.read() == 0 {
+            return Ok(());
+        }
+        db::table("synced_customers")
+            .filter(
+                col("tenant_id").eq(run.tenant().unwrap_or_default()) & col("run_id").ne(run.id()),
+            )
+            .delete()
+            .await?;
+        if self.fails && attempt == 1 {
+            return Err(laravel::Error::msg("the first finish fails"));
+        }
+        Ok(())
+    }
+}
+
+/// The external ID and the email of each synced customer, in the order of the IDs.
+async fn synced() -> laravel::Result<Vec<(String, String)>> {
+    db::table("synced_customers")
+        .select(["external_id", "email"])
+        .order_by("external_id")
+        .get()
+        .await
+}
+
+const VALID: &str = "\
+Customer ID,Email,Name,Seats
+C-1,ada@example.com,Ada Lovelace,12
+C-2,grace@example.com,Grace Hopper,3
+";
+
+async fn stale(tenant: &str) -> laravel::Result<()> {
+    db::table("synced_customers")
+        .insert(values! {
+            tenant_id: tenant,
+            external_id: "C-9",
+            email: "gone@example.com",
+            run_id: laravel::str::uuid7(),
+        })
+        .await?;
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_feeds_finish_deletes_the_rows_that_no_batch_of_its_run_wrote() -> laravel::Result<()> {
+    stale("acme").await?;
+    stale("globex").await?;
+    let feed = SyncCustomers::of(VALID);
+
+    let report = within(tenant("acme"), run(&feed)).await?;
+
+    assert_eq!(
+        feed.finished(),
+        vec![(Some("acme".to_owned()), report.run, 2, 2, 0)]
+    );
+    assert_eq!(
+        synced().await?,
+        vec![
+            ("C-1".to_owned(), "ada@example.com".to_owned()),
+            ("C-2".to_owned(), "grace@example.com".to_owned()),
+            ("C-9".to_owned(), "gone@example.com".to_owned()),
+        ],
+        "the stale row of globex stays"
+    );
+    let again = within(tenant("acme"), resume(&feed, report.run)).await?;
+    assert_eq!(again.run, report.run);
+    assert_eq!(feed.finished().len(), 1, "a done run doesn't finish again");
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_feeds_finish_gets_the_counts_of_a_run_that_rejected_records() -> laravel::Result<()> {
+    stale("").await?;
+    let feed = SyncCustomers::of(CUSTOMERS);
+
+    let report = run(&feed).await?;
+
+    assert_eq!(feed.finished(), vec![(None, report.run, 6, 3, 3)]);
+    assert_eq!(
+        synced().await?.len(),
+        3,
+        "the feed keeps C-9 after a rejection"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_finish_that_fails_leaves_the_run_undone_and_a_resume_runs_it_again()
+-> laravel::Result<()> {
+    stale("").await?;
+    let feed = SyncCustomers {
+        fails: true,
+        ..SyncCustomers::of(VALID)
+    };
+    let id = start(&feed).await?;
+
+    let error = resume(&feed, id).await.expect_err("the first finish fails");
+
+    assert!(
+        error.to_string().contains("the first finish fails"),
+        "{error}"
+    );
+    assert_eq!(
+        synced().await?.len(),
+        3,
+        "the failed finish deleted nothing"
+    );
+    assert_eq!(runs().await?[0].1, "failed");
+    resume(&feed, id).await?;
+    assert_eq!(feed.finished().len(), 2);
+    assert_eq!(synced().await?.len(), 2);
+    assert_eq!(runs().await?[0].1, "done");
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_worker_that_finds_its_run_done_does_not_finish_it_again() -> laravel::Result<()> {
+    stale("").await?;
+    let feed = SyncCustomers {
+        ended: true,
+        ..SyncCustomers::of(VALID)
+    };
+
+    run(&feed).await?;
+
+    assert_eq!(feed.finished(), vec![]);
+    assert_eq!(
+        synced().await?.len(),
+        3,
+        "the worker that ended the run deleted nothing"
+    );
+    Ok(())
+}

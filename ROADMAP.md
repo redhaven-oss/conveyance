@@ -21,7 +21,7 @@ Three rules hold for each gap:
 | G-7 | A queued job of Conveyance's own. | Closed by the macro: `resume_job!` writes the job for one feed. A generic `Resume<F>` stays a limit. |
 | G-8 | The pruning of staged records. | Open. |
 | G-9 | The builder of `docs/design.md`. | Closed by decision for 0.1. |
-| G-10 | A sync that deletes what its source no longer has. | Open. |
+| G-10 | A sync that deletes what its source no longer has. | Done, with the delete in the feed. |
 | G-11 | A change mark of a source beyond its length. | Open. |
 
 ### G-1: XLSX files
@@ -88,16 +88,16 @@ Closed by the macro. What it can't do stays a limit of Conveyance.
 ### G-9: The builder
 
 - **Before.** The task names a builder: `Sync::from(source).map(..).validate::<Input>().upsert_by(..)`.
-- **What it has now.** `prototypes/src/pipeline.rs` is the builder, on the same engine. `docs/design.md` weighs it against the trait, and chooses the trait.
-- **Stays.** A feed is a struct, for its job.
-- **Done when.** Closed by decision for 0.1. A helper that writes the `write` of a plain upsert, inside a struct's `impl Feed`, can come once the framework has a public, generic upsert of a model.
+- **What it has now.** `prototypes/src/pipeline.rs` is the builder, on the same engine. `docs/design.md` weighs it against the trait, and chooses the trait. The builder's steps are parts of the trait: `Source::map` changes each record, the input's rules and `Feed::check_batch` validate, and `write` upserts.
+- **Stays.** A feed is a struct, for its job. A helper that writes the `write` of a plain upsert: the framework's upsert of a model isn't public and generic, so a feed's `write` names its table.
+- **Closed** by decision for 0.1.
 
 ### G-10: A sync that deletes what its source no longer has
 
 - **Before.** A run writes the rows of its source. A row that the source no longer has stays.
-- **What it has now.** `Batch::run`, so a `write` can stamp each row with its run.
-- **Stays.** Which rows a feed owns. The feed names them.
-- **Done when.** A feed's `finish(&Run)` runs in the transaction that ends the run, and can delete the rows that no batch of the run wrote. `tests/run_model.rs` models it, and a crash before the end deletes nothing.
+- **Done.** `Feed::finish(&Run)` runs in the transaction that marks the run done, once for a run. `Run` gives the tenant, the run's ID, and its counts. A `write` stamps each row with `Batch::run`, and `finish` deletes the feed's rows with another stamp. `tests/run_model.rs` checks that it runs once, and only when the run is done. `tests/run.rs` deletes a stale row, keeps it after a run that rejected a record, and fails a `finish` after its delete: the delete rolls back, the run stays undone, and a resume finishes it.
+- **Stays.** Which rows a feed owns, and when a delete is safe. The feed names them. A record in the quarantine wrote no row, so the docs' example skips the delete after a run that rejected a record, or read none.
+- **Was done when.** A feed's `finish(&Run)` runs in the transaction that ends the run, and can delete the rows that no batch of the run wrote. `tests/run_model.rs` models it, and a crash before the end deletes nothing.
 
 ### G-11: A change mark beyond the length
 

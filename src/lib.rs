@@ -122,7 +122,7 @@ mod source;
 mod tenant;
 
 pub use self::error::Error;
-pub use self::feed::{Batch, Feed};
+pub use self::feed::{Batch, Feed, Run};
 pub use self::input::Input;
 pub use self::record::Record;
 pub use self::run::{Report, resume, run, start};

@@ -246,6 +246,25 @@ async fn check_batch(
 
 It runs in the transaction of `write`, after the run moves its checkpoint, so a check that fails moves nothing, and a worker that finds the checkpoint moved checks nothing. A check that returns more or fewer results than rows stops the run with `Error::UnevenCheck`. By default, each row is `Ok` as it is.
 
+## Deleting what the source no longer has
+
+`finish` runs once for a run, in the transaction that marks it done. A sync deletes there the rows that no batch of the run wrote: `write` stamps each row with `batch.run()`, and `finish` deletes the feed's rows with another stamp.
+
+```rust
+async fn finish(&self, run: &Run) -> laravel::Result<()> {
+    if run.rejected() > 0 || run.read() == 0 {
+        return Ok(());
+    }
+    db::table("customers")
+        .filter(col("tenant_id").eq(run.tenant().unwrap_or_default()) & col("run_id").ne(run.id()))
+        .delete()
+        .await?;
+    Ok(())
+}
+```
+
+A record in the quarantine wrote no row, so the delete would delete its row too. And an empty source would delete each row. So the example skips the delete after a run that rejected a record, or read none. A `finish` that fails rolls back, the run stays undone, and a resume runs `finish` again.
+
 ## The audit trail and the quarantine
 
 The run's row in `conveyance_runs` is its audit trail: its feed, status, counts, attempts, last error, and the times it started and ended. Its staged records stay in `conveyance_staging`, by their number. Each rejected record is in `conveyance_quarantine`, with its number, its fields, and the errors of its input or its batch check, by field. A ragged record or a value of the wrong type gets an error of its own, under `record` or its field.

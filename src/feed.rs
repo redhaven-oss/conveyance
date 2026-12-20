@@ -172,6 +172,46 @@ pub trait Feed: Send + Sync + 'static {
         std::future::ready(Ok(rows.into_iter().map(Ok).collect()))
     }
 
+    /// Ends a run, in the transaction that marks it done, after its last batch. By default, it
+    /// does nothing.
+    ///
+    /// A sync that deletes what its source no longer has deletes here the rows that no batch of
+    /// the run wrote. Its [`write`](Feed::write) stamps each row with [`Batch::run`], and this
+    /// deletes the feed's rows of the tenant with another stamp.
+    ///
+    /// A record in the quarantine wrote no row. So such a delete also deletes the row of each
+    /// record that the run rejected, and each row, when the source was empty. Skip it when
+    /// [`Run::rejected`] isn't 0 or [`Run::read`] is 0:
+    ///
+    /// ```
+    /// use laravel::db::{self, col};
+    /// use redhaven_conveyance::Run;
+    ///
+    /// async fn finish(run: &Run) -> laravel::Result<()> {
+    ///     if run.rejected() > 0 || run.read() == 0 {
+    ///         return Ok(());
+    ///     }
+    ///     db::table("customers")
+    ///         .filter(
+    ///             col("tenant_id").eq(run.tenant().unwrap_or_default())
+    ///                 & col("run_id").ne(run.id()),
+    ///         )
+    ///         .delete()
+    ///         .await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// It runs once for a run. A second worker of the same run finds it done, and runs nothing.
+    ///
+    /// # Errors
+    ///
+    /// Its own error, or the database's. The run stays undone, and a resume runs `finish` again.
+    fn finish(&self, run: &Run) -> impl Future<Output = laravel::Result<()>> + Send {
+        let _ = run;
+        std::future::ready(Ok(()))
+    }
+
     /// How many records a read takes, and how many rows a write gets at most. It is 500 by
     /// default, and 1 at least.
     fn batch_size(&self) -> usize {
@@ -212,5 +252,63 @@ impl Batch {
     #[must_use]
     pub fn first(&self) -> u64 {
         self.first
+    }
+}
+
+/// What a [`Feed::finish`] needs to know of its run.
+#[derive(Debug)]
+pub struct Run {
+    tenant: Option<String>,
+    id: Uuid,
+    read: u64,
+    written: u64,
+    rejected: u64,
+}
+
+impl Run {
+    pub(crate) fn of(
+        tenant: Option<String>,
+        id: Uuid,
+        read: u64,
+        written: u64,
+        rejected: u64,
+    ) -> Self {
+        Self {
+            tenant,
+            id,
+            read,
+            written,
+            rejected,
+        }
+    }
+
+    /// The ID of the run's tenant, or `None` for a run of no tenant.
+    #[must_use]
+    pub fn tenant(&self) -> Option<&str> {
+        self.tenant.as_deref()
+    }
+
+    /// The ID of the run, as [`Batch::run`] gave it to each write.
+    #[must_use]
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    /// How many records the run read from its source.
+    #[must_use]
+    pub fn read(&self) -> u64 {
+        self.read
+    }
+
+    /// How many valid rows the feed's write got.
+    #[must_use]
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+
+    /// How many records the run put in the quarantine.
+    #[must_use]
+    pub fn rejected(&self) -> u64 {
+        self.rejected
     }
 }
