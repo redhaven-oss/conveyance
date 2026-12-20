@@ -8,7 +8,7 @@ use laravel::db::{self, col, values};
 use laravel::http::StatusCode;
 use laravel::validation::InvalidInput;
 use redhaven_conveyance::{
-    Batch, Csv, Error, Feed, Mapped, Parquet, Record, Source, Xlsx, resume, run, start,
+    Batch, Csv, Error, Feed, Mapped, Parquet, Record, Source, Xlsx, prune, resume, run, start,
 };
 
 #[laravel::test(app = common::create)]
@@ -1388,6 +1388,106 @@ async fn a_worker_that_finds_its_run_done_does_not_finish_it_again() -> laravel:
         synced().await?.len(),
         3,
         "the worker that ended the run deleted nothing"
+    );
+    Ok(())
+}
+
+/// How many records each run has in the staging, by its tenant, in the order of the tenants and
+/// the counts.
+async fn staged_by_run() -> laravel::Result<Vec<(String, i64)>> {
+    let rows: Vec<(String, laravel::str::Uuid)> = db::table("conveyance_staging")
+        .select(["tenant_id", "run_id"])
+        .get()
+        .await?;
+    let mut counts = std::collections::BTreeMap::new();
+    for row in rows {
+        *counts.entry(row).or_insert(0) += 1;
+    }
+    let mut counts: Vec<_> = counts
+        .into_iter()
+        .map(|((tenant, _), count)| (tenant, count))
+        .collect();
+    counts.sort();
+    Ok(counts)
+}
+
+#[laravel::test(app = common::create)]
+async fn a_prune_deletes_the_staging_of_each_done_run_of_its_feed_and_tenant_past_its_age(
+    app: laravel::Application,
+) -> laravel::Result<()> {
+    let feed = ImportCustomers::of(CUSTOMERS);
+    let done = within(tenant("acme"), run(&feed)).await?;
+    within(tenant("globex"), run(&feed)).await?;
+    within(tenant("acme"), run(&SyncCustomers::of(VALID))).await?;
+    let undone = within(tenant("acme"), start(&feed)).await?;
+    db::table("conveyance_staging")
+        .insert(values! {
+            tenant_id: "acme",
+            run_id: undone,
+            number: 1,
+            record: serde_json::json!([["Customer ID", "C-1"]]),
+        })
+        .await?;
+    let before = staged_by_run().await?;
+    app.travel(std::time::Duration::from_hours(1));
+
+    let young = within(
+        tenant("acme"),
+        prune(&feed, std::time::Duration::from_hours(2)),
+    )
+    .await?;
+    let never = within(tenant("acme"), prune(&feed, std::time::Duration::MAX)).await?;
+    let outages = outage(2, false);
+    let stopped = within(
+        tenant("acme"),
+        prune(&feed, std::time::Duration::from_mins(30)),
+    )
+    .await
+    .expect_err("the outage stops the second delete");
+    outages.end();
+    let after_the_outage = staged_by_run().await?;
+    let pruned = within(
+        tenant("acme"),
+        prune(&feed, std::time::Duration::from_mins(30)),
+    )
+    .await?;
+    let again = within(
+        tenant("acme"),
+        prune(&feed, std::time::Duration::from_mins(30)),
+    )
+    .await?;
+
+    assert_eq!(
+        before,
+        [
+            ("acme".to_owned(), 1),
+            ("acme".to_owned(), 2),
+            ("acme".to_owned(), 6),
+            ("globex".to_owned(), 6),
+        ]
+    );
+    assert_eq!((young, never), (0, 0), "no done run is old enough");
+    assert!(stopped.is::<Outage>(), "{stopped}");
+    assert!(
+        after_the_outage.contains(&("acme".to_owned(), 4)),
+        "the first delete took a batch of two: {after_the_outage:?}"
+    );
+    assert_eq!((pruned, again), (4, 0));
+    assert_eq!(
+        staged_by_run().await?,
+        [
+            ("acme".to_owned(), 1),
+            ("acme".to_owned(), 2),
+            ("globex".to_owned(), 6),
+        ],
+        "the undone run, the other feed, and the other tenant keep their staging"
+    );
+    let report = within(tenant("acme"), resume(&feed, done.run)).await?;
+    assert_eq!(counts(&report), (6, 3, 3), "the run's row stays");
+    assert_eq!(
+        quarantine().await?.len(),
+        6,
+        "each tenant's quarantine stays"
     );
     Ok(())
 }

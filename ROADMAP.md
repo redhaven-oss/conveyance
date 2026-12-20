@@ -19,7 +19,7 @@ Three rules hold for each gap:
 | G-5 | REST APIs, with pages. | Done. |
 | G-6 | Another database. | Done. |
 | G-7 | A queued job of Conveyance's own. | Closed by the macro: `resume_job!` writes the job for one feed. A generic `Resume<F>` stays a limit. |
-| G-8 | The pruning of staged records. | Open. |
+| G-8 | The pruning of staged records. | Done. |
 | G-9 | The builder of `docs/design.md`. | Closed by decision for 0.1. |
 | G-10 | A sync that deletes what its source no longer has. | Done, with the delete in the feed. |
 | G-11 | A change mark of a source beyond its length. | Open. |
@@ -81,9 +81,9 @@ Closed by the macro. What it can't do stays a limit of Conveyance.
 ### G-8: The pruning of staged records
 
 - **Before.** Each run's staged records stay in `conveyance_staging`.
-- **What it has now.** The README's limits say to delete them by `run_id`.
-- **Stays.** How long to keep them. That is the application's.
-- **Done when.** `redhaven_conveyance::prune(older_than)` deletes the staged records of done runs, in the work's tenant, in batches. A test checks that it keeps the staging of each run that isn't done.
+- **Done.** `prune(&feed, older_than)` deletes the staged records of each run of the feed in the work's tenant that was done at least `older_than` ago, and returns how many it deleted. It reads the tenant as `start` does, before any SQL. Each delete takes at most the feed's `batch_size` of records. The run's row and its quarantine stay. `tests/run.rs` prunes in one tenant, with a done run that is too young, an undone run with staging, another feed, and another tenant, and stops a prune at its second delete: the first delete took one batch, and the next prune deletes the rest.
+- **Stays.** How long to keep them, and when to prune: the application's schedule calls `prune`.
+- **Was done when.** `redhaven_conveyance::prune(older_than)` deletes the staged records of done runs, in the work's tenant, in batches. A test checks that it keeps the staging of each run that isn't done.
 
 ### G-9: The builder
 
