@@ -156,8 +156,20 @@ Conveyance reads CSV, XLSX, and Parquet:
 - `Parquet::file(path)` opens the file at each read, and decodes only the row groups of its records.
 - `Parquet::bytes(bytes)` reads a Parquet file in memory.
 - `Csv::disk("s3", "imports/customers.csv")`, `Xlsx::disk(..)`, and `Parquet::disk(..)` read a file on a disk of `laravel::storage`, such as an S3 bucket, a Laravel Cloud bucket, or a local disk. The disk's config holds the credentials. A resume copies the file to a temporary file once, and each read of the resume reads the copy.
+- `Csv::sftp(&server, "exports/customers.csv")`, `Xlsx::sftp(..)`, and `Parquet::sftp(..)` read a file on an SFTP server. A resume connects once, and each read asks the server for the bytes from the checkpoint, and for those that the file's parser needs, such as the header row or the footer of a Parquet file. No read downloads the whole file, and nothing is copied to disk.
 
-Each record names its values by the header row. A record with more values than the header names the rest by their place, from `headers + 1`. A `Csv` cursor holds the byte position and the length of the text. An `Xlsx` cursor holds the row and the length of the file. A `Parquet` cursor holds the row group, the row in it, and the length of the file. A file whose length changed fails with `Error::SourceChanged`, which says to start a new run. The cursor of a file on a disk also holds the file's time of last change, as the disk reports it, after an `@`. A resume whose copy has another time fails with `Error::SourceChanged` too, even when the length is the same. A disk without the file fails with `Error::Unreadable`, which names the disk and the file.
+```rust
+use redhaven_conveyance::{Csv, Sftp};
+
+let server = Sftp::server("sftp.example.com", config.sftp_host_key)
+    .port(2222)
+    .password("imports", config.sftp_password);
+let source = Csv::sftp(&server, "exports/customers.csv");
+```
+
+`Sftp::server` takes the server's host key, its public key in the OpenSSH format, such as `ssh-ed25519 AAAA...`: a line of `known_hosts` without its host names. A connection checks it before the login, and a server with another key stops the run. The login is `.password(user, password)`, `.key(user, private_key)`, or `.encrypted_key(user, private_key, passphrase)`, with a private key in the OpenSSH format. The application's config holds them. The `Debug` text of an `Sftp` holds no password and no key.
+
+Each record names its values by the header row. A record with more values than the header names the rest by their place, from `headers + 1`. A `Csv` cursor holds the byte position and the length of the text. An `Xlsx` cursor holds the row and the length of the file. A `Parquet` cursor holds the row group, the row in it, and the length of the file. A file whose length changed fails with `Error::SourceChanged`, which says to start a new run. The cursor of a file on a disk also holds the file's time of last change, as the disk reports it, after an `@`. A resume whose copy has another time fails with `Error::SourceChanged` too, even when the length is the same. A disk without the file fails with `Error::Unreadable`, which names the disk and the file. The cursor of a file on an SFTP server holds the file's time of last change in the same way, as the server reports it at each read. So a read after a change fails with `Error::SourceChanged`, not only a resume. A server that can't be reached, a host key that differs, a refused login, a missing file, and a failed request each fail with `Error::Unreadable`, which names the server and says why. The run keeps its checkpoint, and the next resume connects again.
 
 The header row of a sheet is its first row with a value. A row without a value is no record. Each value of a sheet is the text of its cell: a number as its shortest decimal, such as `12` or `12.5`, `true` or `false`, a date as ISO 8601, such as `2024-02-29` or `2024-02-29T13:05:09`, a duration as its whole seconds, such as `PT93630S`, and an error as its code, such as `#DIV/0!`. A formula is the value that the file stores for it. A sheet that the workbook lacks fails with `Error::Unreadable`, which names the workbook's sheets.
 
@@ -222,6 +234,10 @@ A test without the tenancy package passes work that fails in production, such as
 - A source on a disk downloads the whole file at each resume, from its first byte. A resume of a large file starts with that download, and needs room for the copy in the system's temporary directory.
 - The time of last change of an S3 object is in whole seconds. So an object that changed in place, with the same length, in the same second as the run's last copy, passes.
 - A test fakes a disk with `laravel::storage::fake("s3")`, before the application resolves a disk, and puts the file on it.
+- The time of last change of a file on an SFTP server is in whole seconds, as SFTP version 3 reports it. So a file that changed in place, with the same length, in the same second as the run's last read, passes.
+- A read of a file on an SFTP server reads the header row of a CSV file, or the footer of a Parquet file, again at each batch. The client asks for some bytes ahead of each read, so a read takes up to a few hundred KiB more than its records. An `Xlsx` read asks the server for its whole sheet at each batch, as it parses the sheet from its first row. Give the feed a large `batch_size`.
+- An SFTP login is a password or a private key. Conveyance has no SSH agent, no keyboard-interactive login, and no user certificate. It reads no `known_hosts` file: the application gives the host key.
+- A failed request to an SFTP server, such as a connection that drops, stops the run. Conveyance doesn't retry it within the resume. The application's job retries the resume.
 - A `Csv` record is text. `Record::number` reads an integer or a decimal, and nothing else, such as `1,200` or `$12`. Map such a value in `input` yourself.
 - A batch can hold two records of one key. One upsert of both fails on PostgreSQL with "ON CONFLICT DO UPDATE command cannot affect row a second time". `write` keeps the last record of each key, as the example does. Across batches, the later batch wins.
 - Two runs that write the same rows at the same time can deadlock on MySQL and MariaDB. The database stops one, and its attempt fails. The next resume goes on from its checkpoint. A queued job retries by itself.

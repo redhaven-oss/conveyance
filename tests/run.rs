@@ -6,27 +6,7 @@ mod common;
 use common::*;
 use laravel::db::{self, col, values};
 use laravel::http::StatusCode;
-use redhaven_conveyance::{Batch, Csv, Error, Feed, Parquet, Report, Xlsx, resume, run, start};
-
-fn expected_customers(tenant: &str) -> Vec<(String, String, String, i64)> {
-    vec![
-        customer(tenant, "C-1", "ada@analytical.example", 14),
-        customer(tenant, "C-2", "grace@example.com", 3),
-    ]
-}
-
-fn expected_quarantine(tenant: &str) -> Vec<(String, i64, Vec<String>)> {
-    let fields = |field: &str| vec![field.to_owned()];
-    vec![
-        (tenant.to_owned(), 3, fields("email")),
-        (tenant.to_owned(), 4, fields("record")),
-        (tenant.to_owned(), 5, fields("seats")),
-    ]
-}
-
-fn counts(report: &Report) -> (u64, u64, u64) {
-    (report.read, report.written, report.rejected)
-}
+use redhaven_conveyance::{Batch, Csv, Error, Feed, Parquet, Xlsx, resume, run, start};
 
 #[laravel::test(app = common::create)]
 async fn a_run_writes_the_valid_rows_and_quarantines_the_others() -> laravel::Result<()> {
@@ -400,24 +380,6 @@ impl Feed for ImportWorkbook {
     }
 }
 
-/// A workbook with a sheet of notes, then a sheet of the customers of a CSV text. A value that is
-/// a number is a number of the sheet.
-fn workbook(text: &str) -> Vec<u8> {
-    let mut workbook = rust_xlsxwriter::Workbook::new();
-    let notes = workbook.add_worksheet().set_name("Notes").unwrap();
-    notes.write(0, 0, "Exported from the CRM").unwrap();
-    let sheet = workbook.add_worksheet().set_name("Customers").unwrap();
-    for (row, line) in (0..).zip(text.lines()) {
-        for (column, value) in (0..).zip(line.split(',')) {
-            match value.parse::<i64>() {
-                Ok(number) => sheet.write(row, column, number).unwrap(),
-                Err(_) => sheet.write(row, column, value).unwrap(),
-            };
-        }
-    }
-    workbook.save_to_buffer().unwrap()
-}
-
 fn workbook_file(name: &str, text: &str) -> String {
     let directory = format!("{}/run", env!("CARGO_TARGET_TMPDIR"));
     std::fs::create_dir_all(&directory).unwrap();
@@ -573,30 +535,6 @@ impl Feed for ImportParquet {
     fn batch_size(&self) -> usize {
         self.batch
     }
-}
-
-/// A Parquet file of the customers of a CSV text, a column of text for each column of the CSV,
-/// in row groups of two rows.
-fn parquet(text: &str) -> Vec<u8> {
-    let mut lines = text.lines().map(|line| line.split(',').collect::<Vec<_>>());
-    let headers = lines.next().unwrap();
-    let rows: Vec<_> = lines.collect();
-    let columns = headers.iter().enumerate().map(|(column, name)| {
-        let values: Vec<&str> = rows.iter().map(|row| row[column]).collect();
-        let values: arrow_array::ArrayRef =
-            std::sync::Arc::new(arrow_array::StringArray::from(values));
-        (*name, values)
-    });
-    let batch = arrow_array::RecordBatch::try_from_iter(columns).unwrap();
-    let properties = parquet::file::properties::WriterProperties::builder()
-        .set_max_row_group_row_count(Some(2))
-        .build();
-    let mut bytes = Vec::new();
-    let mut writer =
-        parquet::arrow::ArrowWriter::try_new(&mut bytes, batch.schema(), Some(properties)).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
-    bytes
 }
 
 fn parquet_file(name: &str, text: &str) -> String {
@@ -797,25 +735,6 @@ impl<S: redhaven_conveyance::Source + Clone + 'static> Feed for ImportFrom<S> {
     fn batch_size(&self) -> usize {
         2
     }
-}
-
-async fn rows_of(
-    tenant_id: &str,
-) -> laravel::Result<(
-    Vec<(String, String, String, i64)>,
-    Vec<(String, i64, Vec<String>)>,
-)> {
-    let rows = customers()
-        .await?
-        .into_iter()
-        .filter(|row| row.0 == tenant_id)
-        .collect();
-    let rejected = quarantine()
-        .await?
-        .into_iter()
-        .filter(|row| row.0 == tenant_id)
-        .collect();
-    Ok((rows, rejected))
 }
 
 #[laravel::test(app = common::create)]
