@@ -35,7 +35,9 @@ C-2,not an email,3
 C-3,grace@example.com,4
 ";
 
-/// The customers of a CSV text, upserted by their external ID, in the work's tenant.
+/// The customers of a CSV text, upserted by their external ID, in the work's tenant. A job holds
+/// it, so it derives `Serialize` and `Deserialize`.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ImportCustomers;
 
 /// The customers of the platform: a central feed.

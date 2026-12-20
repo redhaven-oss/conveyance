@@ -106,32 +106,42 @@ impl Feed for ImportCustomers {
 // In a command, or anywhere that can wait for the end:
 let report = redhaven_conveyance::run(&feed).await?;
 
-// In a request: start the run, and queue the application's job that resumes it.
+// In a request: start the run, and queue the job that resumes it.
 let run = redhaven_conveyance::start(&feed).await?;
 ResumeImport { feed, run }.dispatch().await?;
 ```
 
 `start` makes a run and reads nothing yet. `resume` runs it to its end, from its checkpoint, and returns its `Report`: `read`, `written`, `rejected`, and `attempts`. A resume of a done run returns its report and writes nothing.
 
-The queued job is the application's:
+`resume_job!` writes the queued job, in the application's crate:
 
 ```rust
-#[derive(Queueable)]
-pub struct ResumeImport {
-    pub feed: ImportCustomers,
-    pub run: Uuid,
-}
-
-#[job]
-impl ResumeImport {
-    pub async fn handle(self) -> laravel::Result<()> {
-        redhaven_conveyance::resume(&self.feed, self.run).await?;
-        Ok(())
-    }
-}
+redhaven_conveyance::resume_job!(ResumeImport, ImportCustomers);
 ```
 
-A job that fails goes back on the queue, and its next attempt resumes the run. Two workers can resume one run at the same time. Each batch moves the checkpoint with a compare-and-set, so the second worker finds it moved and goes on from there. Neither stages nor applies a batch twice.
+The job holds the feed and the run's ID, in its fields `feed` and `run`. Its `handle` calls `resume`. The feed is a field of the job, so it derives `Serialize` and `Deserialize`.
+
+A worker runs each job outside each tenant. With a tenancy package, the job carries its tenant in a field of its own, and its middleware is the package's. The long form of the macro takes the job's attributes, its fields, the options of `#[job(..)]`, and its middleware:
+
+```rust
+use redhaven_tenantry::{TenantId, in_tenant};
+
+redhaven_conveyance::resume_job! {
+    /// Resumes a run of the customers' import on a worker, in its tenant.
+    #[derive(Clone)]
+    pub struct ResumeImport(ImportCustomers) {
+        pub tenant_id: TenantId,
+    }
+    job(tries = 3);
+    middleware = |job| in_tenant(job.tenant_id.clone());
+}
+
+ResumeImport { feed, run, tenant_id: redhaven_tenantry::id()? }.dispatch().await?;
+```
+
+`middleware` names the job, and gives what its `middleware` method returns. Conveyance never names a tenancy package, and never enters a tenant: the package's middleware puts the job in its tenant, and `resume` reads it there. A job without it fails with `Error::Outside`.
+
+A job that fails goes back on the queue, as its `tries` allow, and its next attempt resumes the run. Two workers can resume one run at the same time. Each batch moves the checkpoint with a compare-and-set, so the second worker finds it moved and goes on from there. Neither stages nor applies a batch twice.
 
 A failed attempt keeps its error in the run's `error` column, and the status `failed`. The next resume claims the run again. A done run clears the error.
 
@@ -179,7 +189,7 @@ Conveyance reads where the work is with `redhaven_tenant::current()`, before any
 
 - Without a tenancy package, work in a tenant has the tenant's runs, and all other work has the runs of no tenant.
 - With a tenancy package, a feed has the tenant's runs in a tenant. A feed with `const CENTRAL: bool = true` belongs to the platform, and runs only in central.
-- Work in no tenant and not in central fails with `Error::Outside`. A task from `tokio::spawn` or `laravel::task::spawn` starts there, and so does a queued job on a worker. Give the job its tenant, as with Tenantry's `in_tenant`.
+- Work in no tenant and not in central fails with `Error::Outside`. A task from `tokio::spawn` or `laravel::task::spawn` starts there, and so does a queued job on a worker. Give the job its tenant, with the `middleware` of `resume_job!` and Tenantry's `in_tenant`.
 - A run of another tenant is `Error::UnknownRun`, a 404.
 
 Conveyance names its three tables with `tenant_table!`, so the tenancy package deletes a tenant's runs, staging, and quarantine with the tenant. Conveyance never enters a scope itself.
@@ -244,7 +254,8 @@ Conveyance can't close these gaps. Each one needs a change in the framework.
 | What is missing in the framework | Result |
 | --- | --- |
 | A `database` feature that compiles without a driver. | Conveyance alone builds only with one of its driver features. In an application, the application's `laravel-rust` gives the driver. |
-| A job that a package can give for any type, and a hook around every job. | Conveyance has no job of its own. The application's job calls `resume`, and carries its tenant with the tenancy package's middleware. |
+| A job that a package can give for any type, and a hook around every job. | No `Resume<F>` job. `resume_job!` writes a job for one feed in the application's crate. Its middleware is the application's, such as the tenancy package's. |
+| A `#[job]` that reads a method that another crate's `macro_rules!` passes on to it. The method's local names don't resolve across the two crates' hygiene. | `resume_job!` writes the job's `middleware` method itself, and takes only what it returns. It takes no `failed`, `unique_id`, or `debounce_id`. A job that needs one is written by hand, with `#[job]`, and its `handle` calls `resume`. |
 | A context value that belongs to one task. | A spawned task starts outside the tenant. `clippy.toml` bans each spawn in Conveyance's code. |
 | A ranged read, and an object's `ETag`, in the public API of `laravel::storage`. | A source on a disk downloads the whole file once per resume, and marks it by its length and its time of last change. |
 | Model hooks on `upsert`. | `write` sets the tenant column itself, from `Batch::tenant`. |
