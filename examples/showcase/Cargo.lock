@@ -3666,7 +3666,7 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "redhaven-conveyance"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3676,7 +3676,7 @@ dependencies = [
  "laravel-rust",
  "num-bigint 0.5.1",
  "parquet",
- "redhaven-tenant",
+ "redhaven-tenant-contract",
  "russh",
  "russh-sftp",
  "serde",
@@ -3687,10 +3687,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "redhaven-tenant"
-version = "1.0.0"
+name = "redhaven-tenant-contract"
+version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc8fb1238c2771534e5bc13aafced2c8bcf46088e5c1a3bbc7f641d19d9f1e0a"
+checksum = "5cc4b44982101a4f121dad42c88a54415301ad752e036a1303c68acb4070232a"
 dependencies = [
  "inventory",
  "tokio",

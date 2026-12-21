@@ -33,13 +33,13 @@ use laravel::str::Uuid;
 use laravel::testing::prelude::*;
 use laravel::validation::InvalidInput;
 use redhaven_conveyance::{Batch, Csv, Feed, Record, Records, Source, Table, resume, start};
-use redhaven_tenant::{Current, Id, Tenancy};
+use redhaven_tenant_contract::{Current, Id, Tenancy};
 use serde_json::{Value, json};
 
 use self::case::{Case, Customer, Import, UNKNOWN};
 use self::rng::{Choices, Run, simpler};
 
-redhaven_tenant::tenancy!(Tenancy::new("conveyance-oracle"));
+redhaven_tenant_contract::tenancy!(Tenancy::new("conveyance-oracle"));
 
 laravel::db::migrations!(fn migrations = "tests/oracle/migrations");
 
@@ -319,7 +319,7 @@ async fn within<T>(of: &str, work: impl Future<Output = T>) -> T {
         clippy::disallowed_methods,
         reason = "the oracle enters each scope, as a tenancy package does"
     )]
-    redhaven_tenant::enter(scope(of), work).await
+    redhaven_tenant_contract::enter(scope(of), work).await
 }
 
 /// An import as the feed of its scope.

@@ -13,7 +13,7 @@ exclude=()
 features=()
 left=0
 while read -r crate version; do
-  if info=$(cargo info "$crate@$version" --registry crates-io 2>&1) &&
+  if info=$(cargo info --color never "$crate@$version" --registry crates-io 2>&1) &&
     grep -qE "^version: $version( |$)" <<<"$info"; then
     echo "crates.io has $crate $version, so this run doesn't publish it again."
     exclude+=(--exclude "$crate")

@@ -1,5 +1,5 @@
 //! A program with a tenancy package: this test binary submits a `Tenancy`, and enters each scope
-//! itself, as a tenancy package does. `redhaven_tenant::tenancy()` is the same in each test of a
+//! itself, as a tenancy package does. `redhaven_tenant_contract::tenancy()` is the same in each test of a
 //! binary, so the tests of a program without one are in other files.
 
 mod common;
@@ -7,13 +7,13 @@ mod common;
 use common::*;
 use laravel::http::StatusCode;
 use redhaven_conveyance::{Error, resume, run, start};
-use redhaven_tenant::{Current, Tenancy};
+use redhaven_tenant_contract::{Current, Tenancy};
 
-redhaven_tenant::tenancy!(Tenancy::new("conveyance-tests"));
+redhaven_tenant_contract::tenancy!(Tenancy::new("conveyance-tests"));
 
 #[test]
 fn the_tenancy_package_finds_conveyance_s_tables_and_their_tenant_column() {
-    let mut tables: Vec<_> = redhaven_tenant::tenant_tables()
+    let mut tables: Vec<_> = redhaven_tenant_contract::tenant_tables()
         .map(|table| (table.table(), table.column()))
         .collect();
     tables.sort_unstable();
@@ -27,7 +27,7 @@ fn the_tenancy_package_finds_conveyance_s_tables_and_their_tenant_column() {
         ]
     );
     assert_eq!(
-        redhaven_tenant::tenancy().map(Tenancy::name),
+        redhaven_tenant_contract::tenancy().map(Tenancy::name),
         Some("conveyance-tests")
     );
 }
@@ -182,7 +182,7 @@ fn each_error_of_the_tenant_says_what_happened_and_names_the_fix() {
              `const CENTRAL: bool = true` if it belongs to the platform",
             "the work on a run of `customers` is in a tenant whose ID has 64 characters, and a \
              tenant's ID has 1 to 63; give each tenant an ID of 1 to 63 characters",
-            "the work on a run of `customers` is in a scope of `redhaven-tenant` that this \
+            "the work on a run of `customers` is in a scope of `redhaven-tenant-contract` that this \
              version of Conveyance doesn't know; update `redhaven-conveyance`",
         ]
     );
@@ -222,7 +222,10 @@ async fn a_task_that_loses_the_scope_is_outside_and_writes_nothing() -> laravel:
 
 #[laravel::test(app = common::create)]
 async fn a_task_that_carries_the_tenant_in_runs_in_it() -> laravel::Result<()> {
-    let tenant_id = within(tenant("acme"), async { redhaven_tenant::current() }).await;
+    let tenant_id = within(tenant("acme"), async {
+        redhaven_tenant_contract::current()
+    })
+    .await;
 
     #[expect(
         clippy::disallowed_methods,
