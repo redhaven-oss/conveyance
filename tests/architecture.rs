@@ -9,9 +9,9 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 13] = [
+const LAYERS: [&str; 14] = [
     "csv", "xlsx", "parquet", "sftp", "rest", "record", "error", "source", "input", "feed",
-    "tenant", "run", "job",
+    "tenant", "run", "job", "route",
 ];
 
 /// The parsers and the SSH client: the modules that know nothing of runs, tenants, or the
@@ -20,7 +20,7 @@ const PARSERS: [&str; 5] = ["csv", "xlsx", "parquet", "sftp", "rest"];
 
 /// The framework's surfaces and the parsers, with the only modules that use each one,
 /// and what the others do instead. A path is on the longest surface that it starts with.
-const SURFACES: [(&str, &[&str], &str); 16] = [
+const SURFACES: [(&str, &[&str], &str); 19] = [
     (
         "crate::csv",
         &["source"],
@@ -115,6 +115,25 @@ const SURFACES: [(&str, &[&str], &str); 16] = [
         "Only `src/tenant.rs` reads the framework's context: it looks for an older Tenantry only \
          inside an application. Other modules call helpers of the framework, which find the \
          context themselves.",
+    ),
+    (
+        "laravel::routing",
+        &["route"],
+        "Only `src/route.rs` registers a route: the route of a run's status, which the \
+         application turns on. A run never answers a request. Add what you need to `StatusRoute` \
+         or `show_status`.",
+    ),
+    (
+        "laravel::http",
+        &["route"],
+        "Only `src/route.rs` answers a request, with the JSON of a run's status. Add what you need \
+         to `show_status`, and give the other modules plain values.",
+    ),
+    (
+        "laravel::foundation",
+        &["route"],
+        "Only `src/route.rs` plugs into the application, with `StatusRoute`, a provider that the \
+         application adds. Conveyance has no provider of its own that the application must add.",
     ),
     (
         "laravel_database",

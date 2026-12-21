@@ -63,13 +63,14 @@ Conveyance 0.2 doesn't:
 | `start`, `resume`, `run` | `start` makes a run in the work's tenant and returns its ID. `resume` runs it to its end. `run` is both. |
 | `status`, `struct Status`, `enum State` | `status::<F>(id)` reads a run's row in the work's tenant: its `State`, the `Report` of its committed batches, its last error, and its times. It writes nothing and takes no lock. A run of another tenant or feed is `None`, as an unknown ID is. |
 | The spans and events of `tracing` | Each `resume` is a span, `conveyance.run`, with the feed, the run, the tenant, and at its end the attempt, the counts, and the status. Its events are `conveyance.batch`, `conveyance.quarantine`, `conveyance.done`, `conveyance.retry`, and `conveyance.resume`. None holds a value of a record. `claim` reads the run's status before it claims the run, so an event tells a retry from a resume after a crash. |
+| `struct StatusRoute`, `show_status` | `StatusRoute::<F>::at(prefix, middleware)` is a service provider that registers `GET {prefix}/runs/{run}` in the `api` group, behind the application's middleware. It is off until the application adds it. `show_status::<F>` is its controller: the JSON of `status`, or a 404. The JSON of a `Status` leaves its error out. |
 | `prune`, `Feed::KEEPS_STAGING` | `prune` deletes the staged records of the feed's done runs in the work's tenant, past an age, a batch at a time. A feed whose `KEEPS_STAGING` is `false` has the resume that ends a run delete its staging. |
 | `Feed::key` | The key of a valid input. Of the rows of a batch with one key, `write` gets only the last. |
 | `create_tables!` | Writes the migration of the three tables. |
 | `resume_job!` | Writes the application's queued job that resumes a run of one feed. |
 | `enum Error` | Each reason why Conveyance stopped work. Each message names its fix. |
 
-The code lives in one crate, `redhaven-conveyance`, in eight modules, in this order of use: `record`, `error`, `source`, `input`, `feed`, `tenant`, `run`, `job`. Below them are the parsers: the CSV parser is `src/csv.rs`, the XLSX reader is `src/xlsx.rs`, the Parquet reader is `src/parquet.rs`, the SSH client is `src/sftp.rs`, and the JSON reader of a page is `src/rest.rs`. None uses the framework or another module, and `src/source.rs` is the way in to each. `tests/architecture.rs` holds the order and both rules.
+The code lives in one crate, `redhaven-conveyance`, in nine modules, in this order of use: `record`, `error`, `source`, `input`, `feed`, `tenant`, `run`, `job`, `route`. Below them are the parsers: the CSV parser is `src/csv.rs`, the XLSX reader is `src/xlsx.rs`, the Parquet reader is `src/parquet.rs`, the SSH client is `src/sftp.rs`, and the JSON reader of a page is `src/rest.rs`. None uses the framework or another module, and `src/source.rs` is the way in to each. `tests/architecture.rs` holds the order and both rules.
 
 ## A run
 
