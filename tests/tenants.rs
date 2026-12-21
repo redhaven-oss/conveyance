@@ -6,7 +6,7 @@ mod common;
 
 use common::*;
 use laravel::http::StatusCode;
-use redhaven_conveyance::{Error, resume, run, start};
+use redhaven_conveyance::{Error, resume, run, start, status};
 use redhaven_tenant::{Current, Tenancy};
 
 redhaven_tenant::tenancy!(Tenancy::new("conveyance-tests"));
@@ -86,6 +86,42 @@ async fn a_tenant_resumes_only_its_own_runs() -> laravel::Result<()> {
     assert_eq!(customers().await?, []);
     let report = within(tenant("acme"), resume(&feed, id)).await?;
     assert_eq!(report.written, 3);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_tenant_reads_the_status_of_its_own_runs_alone() -> laravel::Result<()> {
+    let feed = ImportCustomers::of(CUSTOMERS);
+    let id = within(tenant("acme"), start(&feed)).await?;
+
+    let own = within(tenant("acme"), status::<ImportCustomers>(id)).await?;
+    let other = within(tenant("globex"), status::<ImportCustomers>(id)).await?;
+    let unknown = within(
+        tenant("acme"),
+        status::<ImportCustomers>(laravel::str::uuid7()),
+    )
+    .await?;
+
+    assert_eq!(own.map(|status| status.report.run), Some(id));
+    assert_eq!(other, None);
+    assert_eq!(unknown, None);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_status_read_outside_a_tenant_is_an_error_before_any_sql() -> laravel::Result<()> {
+    let id = within(tenant("acme"), start(&ImportCustomers::of(CUSTOMERS))).await?;
+    let attempts = attempts();
+
+    let error = within(Current::Outside, status::<ImportCustomers>(id))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(conveyance(&error), Error::Outside { feed: "customers" }),
+        "{error}"
+    );
+    assert_eq!(*attempts.lock().unwrap(), Vec::<String>::new());
     Ok(())
 }
 

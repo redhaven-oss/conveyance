@@ -130,7 +130,7 @@ pub use self::error::Error;
 pub use self::feed::{Batch, Feed, Run};
 pub use self::input::Input;
 pub use self::record::Record;
-pub use self::run::{Report, prune, resume, run, start};
+pub use self::run::{Report, State, Status, prune, resume, run, start, status};
 pub use self::source::{
     Csv, Mapped, Parquet, Records, Rest, Sftp, SftpServer, Source, Table, Xlsx,
 };
