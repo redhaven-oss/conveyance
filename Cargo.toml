@@ -10,7 +10,7 @@ default-members = [".", "prototypes", "test-sftp", "with-tenantry"]
 exclude = ["with-old-tenantry", "examples/showcase"]
 
 [workspace.package]
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -80,7 +80,8 @@ parquet = { version = "60", default-features = false, features = [
 ] }
 # Which tenant the running work is for, from the application's tenancy package, if it has one.
 redhaven-tenant = "1"
-serde = "1"
+# The JSON of a run's status.
+serde = { version = "1", features = ["derive"] }
 # The SSH client of an SFTP source, without C code.
 russh = { version = "0.66", default-features = false, features = [
     "cipher-aes-ctr",

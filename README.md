@@ -283,7 +283,7 @@ let deleted = redhaven_conveyance::prune(&feed, Duration::from_hours(24 * 30)).a
 
 ## Watching a run
 
-An application watches a run in four ways: its status, its quarantine, its traces, and its feed's `finish`.
+An application watches a run in five ways: its status, the route of its status, its quarantine, its traces, and its feed's `finish`.
 
 `status::<F>(run)` reads the run's row in the work's tenant, and returns its `Status`, or `None` for a run of another tenant, another feed, or an unknown ID. It reads the tenant as `resume` does, before any SQL. It writes nothing, takes no lock, and never claims or resumes the run, so a request can poll a run that a queued job resumes:
 
@@ -307,6 +307,22 @@ The quarantine holds each record that the run rejected, with its errors, in `con
 Each `resume` is a `tracing` span, `conveyance.run`, with the run's `feed`, `run`, and `tenant`. At its end, the span has the run's `attempt`, `read`, `written`, `rejected`, and `status`: `done`, or `failed` with `otel.status_code` set to `error`. In it, the run emits an event for each committed batch, `conveyance.batch`, with the number of its first record and its counts; one for each record that went to the quarantine, `conveyance.quarantine`, at the `debug` level, with its number and the names of the fields with errors; one for the end of the run, `conveyance.done`; and one when the call goes on after a failed attempt, `conveyance.retry`, or after an attempt that never ended the run, as in a crash, `conveyance.resume`. No span or event holds a value of a record or an error's message, since both can quote tenant data. The doc of `resume` lists each field.
 
 Laravel for Rust sets up `tracing` itself, and its `opentelemetry` feature exports the spans, as its [tracing guide](https://laravel.com/rust/docs/tracing) says. Conveyance depends on no OpenTelemetry crate. The span of a run is a child of the span around it, such as the queued job's, and the framework's spans of the run's queries are its children. Laravel exports each span with its fields, so the totals of a run reach OpenTelemetry on the span. It exports the events of the application's own code, but not those of a crate from crates.io, such as Conveyance's: they go to the application's log channels, and not to OpenTelemetry. A subscriber of the application's own with a `tracing-opentelemetry` layer, in place of Laravel's exporter, gets them too.
+
+`StatusRoute` is a route of the status, for an application that polls a run from its frontend or another service. It is a service provider, and off until the application adds it, with a prefix and the middleware that authorizes it:
+
+```rust
+use redhaven_conveyance::StatusRoute;
+
+Application::configure().with_providers(|providers| {
+    providers.add(StatusRoute::<ImportCustomers>::at("/imports", ensure_admin));
+})
+```
+
+It registers `GET {prefix}/runs/{run}` in the `api` group, so `/api/imports/runs/{run}`. Nothing in Conveyance says who may read runs: the tenant says whose runs a request reads, and the application's middleware says whether it may. Its controller, `show_status::<F>`, calls `status` and answers with its JSON, or a 404 for no run. An application can register `show_status::<F>` in its own routes instead, with a parameter `{run}`. The JSON leaves the error out, since it can quote a record:
+
+```json
+{"status": "failed", "run": "019b4f3e-7a10-7c3e-9d2a-5b6c7d8e9f01", "read": 6, "written": 2, "rejected": 2, "attempts": 1, "started_at": "2026-12-21T09:30:00Z", "updated_at": "2026-12-21T09:30:02Z", "finished_at": null}
+```
 
 `Feed::finish` runs once, at the end of the run, in the transaction that marks it done, with the run's counts in its `Run`. A feed that tells the application of the end, such as with an event or a notification, does it there. It runs only when the run is done, so a `finish` that fails rolls the end back, and a resume runs it again.
 
@@ -348,6 +364,7 @@ A test without the tenancy package passes work that fails in production, such as
 - `tests/tenants.rs` and `tests/no_tenancy.rs`: each scope, with a tenancy package and without one.
 - `tests/run_model.rs`: a Stateright model of a run, with crashes and errors at each step.
 - `tests/traces.rs`: the spans and events of a run, read with a layer of the test's own.
+- `tests/route.rs`: the route of a run's status, its middleware, and the shape of its JSON.
 - `tests/oracle/`: random imports in five scopes, from a CSV text or a table, with outages, on the test database.
 - `with-tenantry/` and `with-old-tenantry/`: Conveyance with Tenantry, and with Tenantry 0.12.0.
 - `prototypes/`: the trait and the builder of `docs/design.md`, on one CSV.

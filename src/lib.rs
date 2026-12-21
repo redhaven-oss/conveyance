@@ -120,6 +120,7 @@ mod job;
 mod parquet;
 mod record;
 mod rest;
+mod route;
 mod run;
 mod sftp;
 mod source;
@@ -130,6 +131,7 @@ pub use self::error::Error;
 pub use self::feed::{Batch, Feed, Run};
 pub use self::input::Input;
 pub use self::record::Record;
+pub use self::route::{StatusRoute, show_status};
 pub use self::run::{Report, State, Status, prune, resume, run, start, status};
 pub use self::source::{
     Csv, Mapped, Parquet, Records, Rest, Sftp, SftpServer, Source, Table, Xlsx,

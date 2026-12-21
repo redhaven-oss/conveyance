@@ -3,6 +3,7 @@ use std::time::Duration;
 use laravel::db::{self, Values, col, values};
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
+use serde::Serialize;
 use serde_json::Value;
 use tracing::Span;
 use tracing::field::Empty;
@@ -126,7 +127,7 @@ macro_rules! create_tables {
 }
 
 /// What a run did, from [`run`], [`start`], or [`resume`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct Report {
     /// The run's ID.
@@ -142,17 +143,39 @@ pub struct Report {
 }
 
 /// What the row of a run says now, from [`status`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Its JSON, which [`show_status`](crate::show_status) answers with, has `status`, the fields of
+/// its [`Report`], and the three times in RFC 3339, such as `"2026-12-21T09:30:00Z"`:
+///
+/// ```json
+/// {
+///   "status": "failed",
+///   "run": "019b4f3e-7a10-7c3e-9d2a-5b6c7d8e9f01",
+///   "read": 6,
+///   "written": 2,
+///   "rejected": 2,
+///   "attempts": 1,
+///   "started_at": "2026-12-21T09:30:00Z",
+///   "updated_at": "2026-12-21T09:30:02Z",
+///   "finished_at": null
+/// }
+/// ```
+///
+/// It leaves out `error`, which can quote the values of a record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct Status {
     /// Where the run is.
+    #[serde(rename = "status")]
     pub state: State,
     /// The counts of the run's committed batches. A run that is done has the counts of the
     /// report that [`resume`] returned.
+    #[serde(flatten)]
     pub report: Report,
     /// The error of the last attempt that failed, or `None`. A run that is done has none.
     ///
-    /// It can quote the values of a record, which are tenant data.
+    /// It can quote the values of a record, which are tenant data, so the JSON leaves it out.
+    #[serde(skip)]
     pub error: Option<String>,
     /// When [`start`] made the run.
     pub started_at: Timestamp,
@@ -162,8 +185,10 @@ pub struct Status {
     pub finished_at: Option<Timestamp>,
 }
 
-/// Where a run is, in the column `status` of `conveyance_runs`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Where a run is, in the column `status` of `conveyance_runs`. Its JSON is the column's text,
+/// such as `"done"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum State {
     /// [`start`] made the run, and no call has claimed it yet.
