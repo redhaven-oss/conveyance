@@ -10,7 +10,7 @@ default-members = [".", "prototypes", "test-sftp", "with-tenantry"]
 exclude = ["with-old-tenantry", "examples/showcase"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -99,7 +99,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
 # The local copy of a file on a disk of `laravel::storage`, for the run that reads it.
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "rt"] }
+tokio = { version = "1", features = ["io-util", "rt", "sync"] }
 
 # An application's own `laravel-rust` selects the database driver. The framework doesn't compile
 # without one, so a build of this crate alone selects one here.

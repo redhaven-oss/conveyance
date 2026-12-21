@@ -1,6 +1,8 @@
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::mpsc;
 
-use calamine::{DataRef, ExcelDateTime, Reader, Xlsx};
+use calamine::{DataRef, ExcelDateTime, Reader, Xlsx, XlsxCellReader};
+use tokio::sync::oneshot;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Page {
@@ -22,76 +24,155 @@ pub(crate) enum Error {
     },
 }
 
-pub(crate) fn read<R: Read + Seek>(
-    mut file: R,
+pub(crate) type Request = (usize, oneshot::Sender<Result<Page, Error>>);
+
+#[cfg(test)]
+fn read<R: Read + Seek>(
+    file: R,
     sheet: Option<&str>,
     from: u32,
     limit: usize,
 ) -> Result<Page, Error> {
+    let (mut workbook, name, length) = open(file, sheet)?;
+    Pages::start(&mut workbook, &name, from, length)?.page(limit)
+}
+
+pub(crate) fn serve<R: Read + Seek>(
+    file: Result<R, Error>,
+    sheet: Option<&str>,
+    from: u32,
+    requests: &mpsc::Receiver<Request>,
+) {
+    let started = file.and_then(|file| open(file, sheet));
+    let (mut workbook, name, length) = match started {
+        Ok(opened) => opened,
+        Err(error) => return refuse(requests, error),
+    };
+    let mut pages = match Pages::start(&mut workbook, &name, from, length) {
+        Ok(pages) => pages,
+        Err(error) => return refuse(requests, error),
+    };
+    for (limit, reply) in requests {
+        if reply.send(pages.page(limit)).is_err() {
+            return;
+        }
+    }
+}
+
+fn refuse(requests: &mpsc::Receiver<Request>, error: Error) {
+    if let Ok((_, reply)) = requests.recv() {
+        reply.send(Err(error)).ok();
+    }
+}
+
+fn open<R: Read + Seek>(mut file: R, sheet: Option<&str>) -> Result<(Xlsx<R>, String, u64), Error> {
     let length = file.seek(SeekFrom::End(0)).map_err(unreadable)?;
     file.rewind().map_err(unreadable)?;
-    let mut workbook: Xlsx<R> = Xlsx::new(file).map_err(unreadable)?;
+    let workbook: Xlsx<R> = Xlsx::new(file).map_err(unreadable)?;
     let sheets = workbook.sheet_names();
     let name = match sheet {
         Some(name) => sheets.iter().find(|known| *known == name).cloned(),
         None => sheets.first().cloned(),
     };
-    let Some(name) = name else {
-        return Err(Error::NoSheet {
+    match name {
+        Some(name) => Ok((workbook, name, length)),
+        None => Err(Error::NoSheet {
             sheet: sheet.map(str::to_owned),
             sheets,
-        });
-    };
-    let mut cells = workbook.worksheet_cells_reader(&name).map_err(unreadable)?;
-    let first_column = cells.dimensions().start.1;
+        }),
+    }
+}
 
-    let mut header = None;
-    let mut headers = Vec::new();
-    let mut records: Vec<Vec<String>> = Vec::new();
-    let mut last = None;
-    let mut more = false;
-    while let Some(cell) = cells.next_cell().map_err(unreadable)? {
-        let value = text(cell.get_value());
-        if value.is_empty() {
-            continue;
+struct Pages<'a, R: Read + Seek> {
+    cells: XlsxCellReader<'a, R>,
+    first_column: u32,
+    header: Option<u32>,
+    headers: Vec<String>,
+    from: u32,
+    held: Option<(u32, usize, String)>,
+    end: bool,
+    length: u64,
+}
+
+impl<'a, R: Read + Seek> Pages<'a, R> {
+    fn start(workbook: &'a mut Xlsx<R>, name: &str, from: u32, length: u64) -> Result<Self, Error> {
+        let cells = workbook.worksheet_cells_reader(name).map_err(unreadable)?;
+        Ok(Self {
+            first_column: cells.dimensions().start.1,
+            cells,
+            header: None,
+            headers: Vec::new(),
+            from,
+            held: None,
+            end: false,
+            length,
+        })
+    }
+
+    fn cell(&mut self) -> Result<Option<(u32, usize, String)>, Error> {
+        if let Some(held) = self.held.take() {
+            return Ok(Some(held));
         }
-        let (row, column) = cell.get_position();
-        let column = usize::try_from(column.saturating_sub(first_column)).unwrap_or(usize::MAX);
-        let values = match header {
-            None => {
-                header = Some(row);
-                &mut headers
+        while let Some(cell) = self.cells.next_cell().map_err(unreadable)? {
+            let value = text(cell.get_value());
+            if value.is_empty() {
+                continue;
             }
-            Some(named) if row == named => &mut headers,
-            Some(_) if row < from => continue,
-            Some(_) => {
-                if last != Some(row) {
-                    if records.len() >= limit {
-                        more = true;
-                        break;
-                    }
-                    records.push(Vec::new());
-                    last = Some(row);
-                }
-                match records.last_mut() {
-                    Some(record) => record,
-                    None => continue,
-                }
-            }
-        };
-        set(values, column, value);
-    }
-    for record in &mut records {
-        record.resize(record.len().max(headers.len()), String::new());
+            let (row, column) = cell.get_position();
+            let column =
+                usize::try_from(column.saturating_sub(self.first_column)).unwrap_or(usize::MAX);
+            return Ok(Some((row, column, value)));
+        }
+        Ok(None)
     }
 
-    Ok(Page {
-        headers,
-        records,
-        next: last.map_or(from, |row| row.saturating_add(1)),
-        end: !more,
-        length,
-    })
+    fn page(&mut self, limit: usize) -> Result<Page, Error> {
+        let mut records: Vec<Vec<String>> = Vec::new();
+        let mut last = None;
+        while !self.end {
+            let Some((row, column, value)) = self.cell()? else {
+                self.end = true;
+                break;
+            };
+            let values = match self.header {
+                None => {
+                    self.header = Some(row);
+                    &mut self.headers
+                }
+                Some(named) if row == named => &mut self.headers,
+                Some(_) if row < self.from => continue,
+                Some(_) => {
+                    if last != Some(row) {
+                        if records.len() >= limit {
+                            self.held = Some((row, column, value));
+                            break;
+                        }
+                        records.push(Vec::new());
+                        last = Some(row);
+                    }
+                    match records.last_mut() {
+                        Some(record) => record,
+                        None => continue,
+                    }
+                }
+            };
+            set(values, column, value);
+        }
+        for record in &mut records {
+            record.resize(record.len().max(self.headers.len()), String::new());
+        }
+        if let Some(row) = last {
+            self.from = row.saturating_add(1);
+        }
+
+        Ok(Page {
+            headers: self.headers.clone(),
+            records,
+            next: self.from,
+            end: self.end,
+            length: self.length,
+        })
+    }
 }
 
 fn set(values: &mut Vec<String>, column: usize, value: String) {
@@ -191,6 +272,29 @@ mod tests {
             from = page.next;
         }
         panic!("the sheet has no end after 10 pages: {pages:?}");
+    }
+
+    #[test]
+    fn the_pages_of_one_reader_are_the_pages_of_a_read_from_the_row_of_each() {
+        let bytes = customers();
+        for limit in 1..=4 {
+            let (mut workbook, name, length) =
+                open(Cursor::new(bytes.as_slice()), Some("Customers")).unwrap();
+            let mut pages = Pages::start(&mut workbook, &name, 0, length).unwrap();
+            let mut from = 0;
+            loop {
+                let next = pages.page(limit).unwrap();
+                assert_eq!(
+                    next,
+                    page(&bytes, from, limit),
+                    "a page of {limit} from row {from}"
+                );
+                if next.end {
+                    break;
+                }
+                from = next.next;
+            }
+        }
     }
 
     #[test]
