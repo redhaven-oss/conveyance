@@ -4,8 +4,10 @@
 mod common;
 
 use common::*;
+use laravel::config::filesystems::LaravelCloudDisk;
 use laravel::db::{self, col, values};
 use laravel::http::StatusCode;
+use laravel::http::client::{self, Request};
 use laravel::validation::InvalidInput;
 use redhaven_conveyance::{
     Batch, Csv, Error, Feed, Mapped, Parquet, Record, Records, Source, Xlsx, prune, resume, run,
@@ -994,6 +996,257 @@ async fn a_resume_after_a_file_on_a_disk_changed_stops_the_run() -> laravel::Res
 
     assert!(
         matches!(conveyance(&error), Error::SourceChanged { change } if change.contains("time of last change")),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// An application whose disk `cloud` is a bucket of Laravel Cloud's object storage, which a fake
+/// of `laravel::http::client` answers with [`bucket`].
+fn with_a_cloud_disk() -> laravel::Application {
+    common::configure()
+        .with_config(|config, _| {
+            config.filesystems.add_disk(
+                "cloud",
+                LaravelCloudDisk::new("imports", "https://storage.example.test", "key", "secret"),
+            );
+        })
+        .refresh_database()
+        .create()
+}
+
+/// A bucket with one file at `name`, which answers each GET with the range that it asks for. A GET
+/// whose `If-Match` isn't the file's `ETag` gets a `412`. With `changed`, a count of GETs and new
+/// bytes, the GETs after that count get the new bytes, with another `ETag`. With `cut`, each GET
+/// of more than one byte gets at most `cut` bytes of its range, as from a connection that dropped.
+fn bucket(
+    name: &'static str,
+    file: Vec<u8>,
+    changed: Option<(usize, Vec<u8>)>,
+    cut: Option<usize>,
+) -> impl Fn(&Request) -> client::FakeResponse + Send + Sync + 'static {
+    let gets = std::sync::atomic::AtomicUsize::new(0);
+    move |request| {
+        let got = gets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (version, file) = match &changed {
+            Some((after, changed)) if got >= *after => (2, changed),
+            _ => (1, &file),
+        };
+        let etag = format!("\"v{version}\"");
+        let path = request.url().split('?').next().unwrap_or_default();
+        if !path.ends_with(&format!("/imports/{name}")) {
+            return client::response().status(404);
+        }
+        if request.header("if-match").is_some_and(|tag| tag != etag) {
+            return client::response().status(412);
+        }
+        let (start, end) = request
+            .header("range")
+            .and_then(|range| range.strip_prefix("bytes="))
+            .and_then(|range| range.split_once('-'))
+            .map(|(start, end)| {
+                let start: usize = start.parse().unwrap();
+                (start, end.parse().map_or(file.len(), |end: usize| end + 1))
+            })
+            .unwrap();
+        let size = file.len();
+        if start >= size {
+            return client::response()
+                .status(416)
+                .header("content-range", &format!("bytes */{size}"));
+        }
+        let end = match cut {
+            Some(cut) if end > start + 1 => end.min(size).min(start + cut),
+            _ => end.min(size),
+        };
+        client::response()
+            .status(206)
+            .header(
+                "content-range",
+                &format!("bytes {start}-{}/{size}", end.max(start + 1) - 1),
+            )
+            .header("etag", &etag)
+            .header("last-modified", "Mon, 21 Dec 2026 05:00:00 GMT")
+            .body(file.get(start..end).unwrap().to_vec())
+    }
+}
+
+/// The `Range` header of each request that the fake answered.
+fn ranges(http: &client::HttpFake) -> Vec<String> {
+    http.sent()
+        .iter()
+        .map(|request| request.header("range").unwrap_or_default().to_owned())
+        .collect()
+}
+
+#[laravel::test(app = with_a_cloud_disk)]
+async fn a_read_of_a_file_on_a_cloud_disk_gets_the_bytes_from_its_checkpoint() -> laravel::Result<()>
+{
+    let csv = client::fake().with(
+        "storage.example.test/*",
+        bucket("customers.csv", CUSTOMERS.into(), None, None),
+    );
+    let report = within(
+        tenant("csv"),
+        run(&ImportFrom::of(Csv::disk("cloud", "imports/customers.csv"))),
+    )
+    .await?;
+    let lines: Vec<usize> = CUSTOMERS
+        .split_inclusive('\n')
+        .scan(0, |end, line| {
+            *end += line.len();
+            Some(*end)
+        })
+        .collect();
+    assert_eq!(
+        ranges(&csv),
+        [
+            "bytes=0-0".to_owned(),
+            "bytes=0-".to_owned(),
+            format!("bytes={}-", lines[2]),
+            format!("bytes={}-", lines[4]),
+        ]
+    );
+    drop(csv);
+
+    let xlsx_bucket = client::fake().with(
+        "storage.example.test/*",
+        bucket("customers.xlsx", workbook(CUSTOMERS), None, None),
+    );
+    let xlsx = within(
+        tenant("xlsx"),
+        run(&ImportFrom::of(
+            Xlsx::disk("cloud", "imports/customers.xlsx").sheet("Customers"),
+        )),
+    )
+    .await?;
+    drop(xlsx_bucket);
+    let _parquet = client::fake().with(
+        "storage.example.test/*",
+        bucket("customers.parquet", parquet(CUSTOMERS), None, None),
+    );
+    let parquet = within(
+        tenant("parquet"),
+        run(&ImportFrom::of(Parquet::disk(
+            "cloud",
+            "imports/customers.parquet",
+        ))),
+    )
+    .await?;
+
+    for (tenant_id, report) in [("csv", report), ("xlsx", xlsx), ("parquet", parquet)] {
+        assert_eq!(counts(&report), (6, 3, 3), "{tenant_id}");
+        assert_eq!(
+            rows_of(tenant_id).await?,
+            (
+                expected_customers(tenant_id),
+                expected_quarantine(tenant_id)
+            ),
+            "{tenant_id}"
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test(app = with_a_cloud_disk)]
+async fn a_read_of_a_cloud_disk_whose_response_ends_early_asks_for_the_rest() -> laravel::Result<()>
+{
+    let five: String = CUSTOMERS.split_inclusive('\n').take(6).collect();
+    let _http = client::fake().with(
+        "storage.example.test/*",
+        bucket("customers.csv", five.into(), None, Some(20)),
+    );
+
+    let report = run(&ImportFrom::of(Csv::disk("cloud", "imports/customers.csv"))).await?;
+
+    assert_eq!(counts(&report), (5, 2, 3));
+    Ok(())
+}
+
+#[laravel::test(app = with_a_cloud_disk)]
+async fn the_cursor_of_a_file_on_a_cloud_disk_holds_its_time_of_last_change() -> laravel::Result<()>
+{
+    let _http = client::fake().with(
+        "storage.example.test/*",
+        bucket("customers.csv", CUSTOMERS.into(), None, None),
+    );
+    let source = Csv::disk("cloud", "imports/customers.csv");
+
+    let records = source.read(None, 2).await?;
+
+    assert!(
+        records.cursor.ends_with("@1797829200000000000"),
+        "{}",
+        records.cursor
+    );
+    let shown = format!("{source:?}");
+    assert!(
+        shown.contains(&format!(
+            "Signed {{ size: {}, mark: \"1797829200000000000\", .. }}",
+            CUSTOMERS.len()
+        )),
+        "{shown}"
+    );
+    assert!(!shown.contains("storage.example.test"), "{shown}");
+    Ok(())
+}
+
+#[laravel::test(app = with_a_cloud_disk)]
+async fn a_read_of_a_cloud_disk_that_gets_no_bytes_twice_stops_the_run() -> laravel::Result<()> {
+    let _http = client::fake().with(
+        "storage.example.test/*",
+        bucket("customers.csv", CUSTOMERS.into(), None, Some(0)),
+    );
+
+    let error = run(&ImportFrom::of(Csv::disk("cloud", "imports/customers.csv")))
+        .await
+        .expect_err("each response ends before its first byte");
+
+    assert!(
+        matches!(conveyance(&error), Error::Unreadable { message, .. } if message.contains("the disk ended the file before its length")),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = with_a_cloud_disk)]
+async fn a_file_on_a_cloud_disk_that_changes_during_a_resume_stops_the_run() -> laravel::Result<()>
+{
+    let _http = client::fake().with(
+        "storage.example.test/*",
+        bucket(
+            "customers.csv",
+            CUSTOMERS.into(),
+            Some((2, CUSTOMERS.replace("Ada", "Eva").into())),
+            None,
+        ),
+    );
+
+    let error = run(&ImportFrom::of(Csv::disk("cloud", "imports/customers.csv")))
+        .await
+        .expect_err("the file changed after the first batch");
+
+    assert!(
+        matches!(conveyance(&error), Error::Unreadable { message, .. } if message.contains("the file changed during the run's read of it")),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = with_a_cloud_disk)]
+async fn a_missing_file_on_a_cloud_disk_stops_the_run_and_names_the_disk_and_the_file()
+-> laravel::Result<()> {
+    let _http = client::fake().with(
+        "storage.example.test/*",
+        bucket("customers.csv", CUSTOMERS.into(), None, None),
+    );
+
+    let error = run(&ImportFrom::of(Csv::disk("cloud", "imports/missing.csv")))
+        .await
+        .expect_err("the bucket has no such file");
+
+    assert!(
+        matches!(conveyance(&error), Error::Unreadable { record: 0, message } if message == r#"the disk "cloud" has no file "imports/missing.csv""#),
         "{error}"
     );
     Ok(())

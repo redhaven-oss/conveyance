@@ -1,17 +1,19 @@
-use std::io::{BufReader, Cursor};
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use laravel::config::filesystems::LocalDisk;
 use laravel::db::{self, Decode, FromRow, Row, col};
-use laravel::http::client::PendingRequest;
 use laravel::http::client::reqwest::Url;
+use laravel::http::client::{self, Error as ClientError, PendingRequest};
 use laravel::numeric::Decimal;
-use laravel::storage::NotFound;
+use laravel::storage::{Disk, NotFound};
 use laravel::str::Uuid;
+use laravel::stream::{BoxStream, StreamExt};
 use laravel::time::Timestamp;
 use laravel::time::civil::{Date, DateTime, Time};
+use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use crate::csv::{Error as CsvError, Headers, Page};
@@ -156,9 +158,12 @@ impl Csv {
 
     /// The CSV file at `path` on the disk `disk` of `laravel::storage`, such as an S3 bucket.
     ///
-    /// A resume copies the file to a temporary file once, and reads the copy. A clone of the
-    /// source has no copy yet. The cursor holds the file's time of last change, as the disk
-    /// reports it.
+    /// A resume of a file on an S3 or Laravel Cloud disk signs a URL of the file once, for a day,
+    /// and each read asks for the bytes from the checkpoint, and for those that the file's parser
+    /// needs. A read after the file changed during the resume fails with [`Error::Unreadable`]. A
+    /// resume of a file on a local disk copies it to a temporary file once, and reads the copy. A
+    /// clone of the source has neither yet. The cursor holds the file's time of last change, as
+    /// the disk reports it.
     pub fn disk(disk: impl Into<Arc<str>>, path: impl Into<Arc<str>>) -> Self {
         Self::at(Place::Disk(Stored::on(disk.into(), path.into())))
     }
@@ -341,9 +346,12 @@ impl Xlsx {
     /// The first sheet of the XLSX file at `path` on the disk `disk` of `laravel::storage`, such
     /// as an S3 bucket.
     ///
-    /// A resume copies the file to a temporary file once, and reads the copy. A clone of the
-    /// source has no copy yet. The cursor holds the file's time of last change, as the disk
-    /// reports it.
+    /// A resume of a file on an S3 or Laravel Cloud disk signs a URL of the file once, for a day,
+    /// and each read asks for the bytes from the checkpoint, and for those that the file's parser
+    /// needs. A read after the file changed during the resume fails with [`Error::Unreadable`]. A
+    /// resume of a file on a local disk copies it to a temporary file once, and reads the copy. A
+    /// clone of the source has neither yet. The cursor holds the file's time of last change, as
+    /// the disk reports it.
     pub fn disk(disk: impl Into<Arc<str>>, path: impl Into<Arc<str>>) -> Self {
         Self {
             workbook: Place::Disk(Stored::on(disk.into(), path.into())),
@@ -589,9 +597,12 @@ impl Parquet {
 
     /// The Parquet file at `path` on the disk `disk` of `laravel::storage`, such as an S3 bucket.
     ///
-    /// A resume copies the file to a temporary file once, and reads the copy. A clone of the
-    /// source has no copy yet. The cursor holds the file's time of last change, as the disk
-    /// reports it.
+    /// A resume of a file on an S3 or Laravel Cloud disk signs a URL of the file once, for a day,
+    /// and each read asks for the bytes from the checkpoint, and for those that the file's parser
+    /// needs. A read after the file changed during the resume fails with [`Error::Unreadable`]. A
+    /// resume of a file on a local disk copies it to a temporary file once, and reads the copy. A
+    /// clone of the source has neither yet. The cursor holds the file's time of last change, as
+    /// the disk reports it.
     pub fn disk(disk: impl Into<Arc<str>>, path: impl Into<Arc<str>>) -> Self {
         Self {
             file: Place::Disk(Stored::on(disk.into(), path.into())),
@@ -1199,8 +1210,12 @@ enum Place<M> {
 enum Local<M> {
     File(PathBuf),
     Memory(M),
-    Remote(Box<RemoteFile>),
+    Remote(Box<dyn Seekable>),
 }
+
+trait Seekable: Read + Seek + Send {}
+
+impl<T: Read + Seek + Send> Seekable for T {}
 
 impl<M: Clone> Place<M> {
     async fn local<'a>(
@@ -1216,15 +1231,9 @@ impl<M: Clone> Place<M> {
             }
             Self::Memory(memory) => Ok((Local::Memory(memory.clone()), cursor, None)),
             Self::Disk(stored) => {
-                let copy = stored.copy().await?;
-                let cursor = cursor
-                    .map(|cursor| unmarked(cursor, &copy.mark))
-                    .transpose()?;
-                Ok((
-                    Local::File(copy.path.clone()),
-                    cursor,
-                    Some(Arc::clone(&copy.mark)),
-                ))
+                let (file, mark) = stored.open().await?;
+                let cursor = cursor.map(|cursor| unmarked(cursor, &mark)).transpose()?;
+                Ok((file, cursor, Some(mark)))
             }
             Self::Sftp(remote) => {
                 let (file, mark) = remote.open().await?;
@@ -1239,7 +1248,13 @@ impl<M: Clone> Place<M> {
 struct Stored {
     disk: Arc<str>,
     path: Arc<str>,
-    copy: Arc<Mutex<Option<Arc<Copy>>>>,
+    kept: Mutex<Option<Arc<Kept>>>,
+}
+
+#[derive(Debug)]
+enum Kept {
+    Copy(Copy),
+    Signed(Signed),
 }
 
 #[derive(Debug)]
@@ -1248,6 +1263,25 @@ struct Copy {
     mark: Arc<str>,
     _directory: tempfile::TempDir,
 }
+
+struct Signed {
+    url: String,
+    size: u64,
+    etag: Option<String>,
+    mark: Arc<str>,
+}
+
+impl std::fmt::Debug for Signed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Signed")
+            .field("size", &self.size)
+            .field("mark", &self.mark)
+            .finish_non_exhaustive()
+    }
+}
+
+const SIGNED_FOR: Duration = Duration::from_hours(24);
 
 impl Clone for Stored {
     fn clone(&self) -> Self {
@@ -1260,40 +1294,209 @@ impl Stored {
         Self {
             disk,
             path,
-            copy: Arc::default(),
+            kept: Mutex::default(),
         }
     }
 
-    async fn copy(&self) -> laravel::Result<Arc<Copy>> {
-        let copied = self.copy.lock().ok().and_then(|copy| copy.clone());
-        if let Some(copy) = copied {
-            return Ok(copy);
-        }
-        let file = laravel::storage::disk(&self.disk)?
-            .read_stream(&self.path)
-            .await
-            .map_err(|error| match error.downcast_ref::<NotFound>() {
-                Some(_) => Error::Unreadable {
-                    record: 0,
-                    message: format!("the disk \"{}\" has no file \"{}\"", self.disk, self.path),
-                }
-                .into(),
+    async fn open<M>(&self) -> laravel::Result<(Local<M>, Arc<str>)> {
+        let kept = self.kept.lock().ok().and_then(|kept| kept.clone());
+        let kept = if let Some(kept) = kept {
+            kept
+        } else {
+            let disk = laravel::storage::disk(&self.disk)?;
+            let kept = Arc::new(if disk.path(&self.path)?.is_some() {
+                Kept::Copy(self.copy(&disk).await?)
+            } else {
+                Kept::Signed(self.sign(&disk).await?)
+            });
+            if let Ok(mut slot) = self.kept.lock() {
+                *slot = Some(Arc::clone(&kept));
+            }
+            kept
+        };
+        Ok(match &*kept {
+            Kept::Copy(copy) => (Local::File(copy.path.clone()), Arc::clone(&copy.mark)),
+            Kept::Signed(signed) => (
+                Local::Remote(Box::new(Ranged::of(signed))),
+                Arc::clone(&signed.mark),
+            ),
+        })
+    }
+
+    async fn copy(&self, disk: &Disk) -> laravel::Result<Copy> {
+        let file = disk.read_stream(&self.path).await.map_err(|error| {
+            match error.downcast_ref::<NotFound>() {
+                Some(_) => self.missing(),
                 None => error,
-            })?;
+            }
+        })?;
         let mark = mark(file.metadata.last_modified);
         let directory = tempfile::tempdir()?;
         laravel::storage::build(LocalDisk::new(directory.path()))?
             .write_stream("copy", file.stream)
             .await?;
-        let copy = Arc::new(Copy {
+        Ok(Copy {
             path: directory.path().join("copy"),
             mark,
             _directory: directory,
-        });
-        if let Ok(mut slot) = self.copy.lock() {
-            *slot = Some(Arc::clone(&copy));
+        })
+    }
+
+    async fn sign(&self, disk: &Disk) -> laravel::Result<Signed> {
+        let url = disk.temporary_url(&self.path, SIGNED_FOR).await?;
+        let probe = client::get(&url)
+            .header("range", "bytes=0-0")
+            .redact_url()
+            .stream()
+            .await?;
+        let status = probe.status();
+        if status.as_u16() == 404 {
+            return Err(self.missing());
         }
-        Ok(copy)
+        let size = [206, 416]
+            .contains(&status.as_u16())
+            .then(|| probe.header("content-range"))
+            .flatten()
+            .and_then(|range| range.rsplit_once('/'))
+            .and_then(|(_, size)| size.parse().ok())
+            .ok_or_else(|| Error::Unreadable {
+                record: 0,
+                message: format!(
+                    "the disk \"{}\" answered a read of a range of \"{}\" with {status}",
+                    self.disk, self.path
+                ),
+            })?;
+        let changed = probe
+            .header("last-modified")
+            .and_then(|date| chrono::DateTime::parse_from_rfc2822(date).ok())
+            .and_then(|date| u64::try_from(date.timestamp()).ok())
+            .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds));
+        Ok(Signed {
+            url,
+            size,
+            etag: probe.header("etag").map(str::to_owned),
+            mark: mark(changed),
+        })
+    }
+
+    fn missing(&self) -> laravel::Error {
+        Error::Unreadable {
+            record: 0,
+            message: format!("the disk \"{}\" has no file \"{}\"", self.disk, self.path),
+        }
+        .into()
+    }
+}
+
+struct Ranged {
+    url: String,
+    size: u64,
+    etag: Option<String>,
+    position: u64,
+    body: Option<Body>,
+    runtime: Handle,
+}
+
+struct Body {
+    chunks: BoxStream<'static, Result<bytes::Bytes, ClientError>>,
+    unread: bytes::Bytes,
+}
+
+impl Ranged {
+    fn of(signed: &Signed) -> Self {
+        Self {
+            url: signed.url.clone(),
+            size: signed.size,
+            etag: signed.etag.clone(),
+            position: 0,
+            body: None,
+            runtime: Handle::current(),
+        }
+    }
+
+    fn body(&self) -> io::Result<Body> {
+        let mut request = client::get(&self.url)
+            .header("range", format!("bytes={}-", self.position))
+            .redact_url();
+        if let Some(etag) = &self.etag {
+            request = request.header("if-match", etag);
+        }
+        let response = self
+            .runtime
+            .block_on(request.stream())
+            .map_err(io::Error::other)?;
+        match response.status().as_u16() {
+            206 => Ok(Body {
+                chunks: response.chunks().boxed(),
+                unread: bytes::Bytes::new(),
+            }),
+            412 => Err(io::Error::other(
+                "the file changed during the run's read of it",
+            )),
+            _ => Err(io::Error::other(format!(
+                "the disk answered a read of the bytes from {} with {}",
+                self.position,
+                response.status()
+            ))),
+        }
+    }
+}
+
+impl Read for Ranged {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() || self.position >= self.size {
+            return Ok(0);
+        }
+        let mut retried = false;
+        loop {
+            let body = match &mut self.body {
+                Some(body) => body,
+                None => self.body.insert(self.body()?),
+            };
+            if !body.unread.is_empty() {
+                let read = body.unread.len().min(buffer.len());
+                let unread = body.unread.split_off(read);
+                buffer
+                    .get_mut(..read)
+                    .unwrap_or_default()
+                    .copy_from_slice(&body.unread);
+                body.unread = unread;
+                self.position += read as u64;
+                return Ok(read);
+            }
+            let ended = match self.runtime.block_on(body.chunks.next()) {
+                Some(Ok(chunk)) => {
+                    body.unread = chunk;
+                    continue;
+                }
+                Some(Err(error)) => io::Error::other(error),
+                None => io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the disk ended the file before its length",
+                ),
+            };
+            if retried {
+                return Err(ended);
+            }
+            retried = true;
+            self.body = None;
+        }
+    }
+}
+
+impl Seek for Ranged {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let position = match to {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::End(offset) => self.size.checked_add_signed(offset),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+        }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a seek before the file"))?;
+        if position != self.position {
+            self.position = position;
+            self.body = None;
+        }
+        Ok(position)
     }
 }
 
@@ -1511,7 +1714,7 @@ impl Remote {
 
 const BYTES_PER_REMOTE_READ: usize = 65_536;
 
-fn buffered(file: Box<RemoteFile>) -> BufReader<Box<RemoteFile>> {
+fn buffered(file: Box<dyn Seekable>) -> BufReader<Box<dyn Seekable>> {
     BufReader::with_capacity(BYTES_PER_REMOTE_READ, file)
 }
 
