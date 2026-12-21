@@ -179,6 +179,45 @@ async fn a_read_asks_the_server_for_the_bytes_from_its_checkpoint() -> laravel::
 }
 
 #[laravel::test(app = common::create)]
+async fn the_reads_after_the_first_of_a_csv_file_read_no_header_row() -> laravel::Result<()> {
+    let served = Served::start().await;
+    let mut text = String::from("Customer ID,Email,Name,Seats\n");
+    for row in 0..20_000 {
+        writeln!(
+            text,
+            "C-{row},customer-{row}@example.com,Customer {row},{row}"
+        )
+        .unwrap();
+    }
+    served.write("large.csv", &text, 1_700_000_000);
+    let source = Csv::sftp(&served.sftp(), "large.csv");
+    let first = source.read(None, 1_000).await?;
+    let opened = served.server.sent();
+
+    let mut cursor = first.cursor;
+    let mut reads = 1;
+    loop {
+        let read = source.read(Some(&cursor), 1_000).await?;
+        reads += 1;
+        if read.end {
+            break;
+        }
+        cursor = read.cursor;
+    }
+
+    let sent = served.server.sent() - opened;
+    assert_eq!(reads, 20);
+    assert!(
+        sent < (reads - 1) * 300 * 1024,
+        "the {} reads after the first, of a CSV file of {} bytes, asked the server for {sent} \
+         bytes",
+        reads - 1,
+        text.len()
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
 async fn the_reads_after_the_first_of_a_workbook_go_on_from_where_it_stopped() -> laravel::Result<()>
 {
     let served = Served::start().await;
@@ -330,6 +369,20 @@ async fn a_failed_read_on_an_sftp_server_stops_the_run_and_a_resume_reads_on() -
         rows_of("").await?,
         (expected_customers(""), expected_quarantine(""))
     );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_read_after_the_connection_to_an_sftp_server_dropped_connects_again()
+-> laravel::Result<()> {
+    let served = Served::start().await;
+    let source = Csv::sftp(&served.sftp(), "customers.csv");
+    let first = source.read(None, 2).await?;
+
+    served.server.disconnect().await;
+    let second = source.read(Some(&first.cursor), 2).await?;
+
+    assert_eq!(second.records[0].get("Customer ID"), Some("C-3"));
     Ok(())
 }
 

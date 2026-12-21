@@ -25,11 +25,19 @@ use stateright::{Checker, Expectation, Model, Property};
 /// of their own for, each with why. `tests/architecture.rs` fails on a call of any other `async fn`
 /// of src/ that no doc of the model names.
 #[expect(dead_code, reason = "tests/architecture.rs reads it")]
-const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[(
-    "input::check",
-    "Runs the rules of one record's input, in the `Load` step. It reads and writes nothing of the \
-     run.",
-)];
+const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
+    (
+        "input::check",
+        "Runs the rules of one record's input, in the `Load` step. It reads and writes nothing of \
+         the run.",
+    ),
+    (
+        "run::unstage",
+        "Deletes the staging of a done run, after `run::advance` returns, for a feed whose \
+         `KEEPS_STAGING` is false. The model's feed keeps its staging, and a done run reads its \
+         staging no more.",
+    ),
+];
 
 /// The calls that each function of the model awaits, in the order of its code. Another task can
 /// run at each `.await`, so the steps of the model follow them. `tests/architecture.rs` reads the
@@ -59,7 +67,7 @@ const AWAITS: &[(&str, &[&str])] = &[
     ),
     ("run::finish", &["transaction(Ok)", "update", "finish"]),
     ("run::reread", &["first"]),
-    ("run::resume", &["claim", "advance", "fail"]),
+    ("run::resume", &["claim", "advance", "unstage", "fail"]),
     ("run::start", &["insert"]),
 ];
 

@@ -59,6 +59,58 @@ async fn each_batch_size_gives_the_same_rows() -> laravel::Result<()> {
     Ok(())
 }
 
+/// The customers in one batch, with the key of their external ID. Its write keeps the ID and
+/// the email of each row that it got.
+struct KeyedCustomers {
+    written: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl Feed for KeyedCustomers {
+    const NAME: &'static str = "customers";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::text(CUSTOMERS)
+    }
+
+    fn input(&self, record: &Record) -> serde_json::Value {
+        ImportCustomers::of(CUSTOMERS).input(record)
+    }
+
+    fn key(&self, row: &CustomerInput) -> Option<String> {
+        Some(row.external_id.clone())
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        self.written.lock().unwrap().extend(
+            rows.iter()
+                .map(|row| (row.external_id.clone(), row.email.clone())),
+        );
+        write_customers(rows, batch).await
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_write_gets_the_last_row_of_each_key_of_its_batch() -> laravel::Result<()> {
+    let feed = KeyedCustomers {
+        written: std::sync::Mutex::default(),
+    };
+
+    let report = run(&feed).await?;
+
+    assert_eq!(
+        *feed.written.lock().unwrap(),
+        [
+            ("C-2".to_owned(), "grace@example.com".to_owned()),
+            ("C-1".to_owned(), "ada@analytical.example".to_owned()),
+        ]
+    );
+    assert_eq!(counts(&report), (6, 3, 3));
+    assert_eq!(customers().await?, expected_customers(""));
+    Ok(())
+}
+
 #[laravel::test(app = common::create)]
 async fn a_source_without_records_ends_the_run_at_once() -> laravel::Result<()> {
     let report = run(&ImportCustomers::of("Customer ID,Email,Name,Seats\n")).await?;
@@ -1668,6 +1720,62 @@ async fn staged_by_run() -> laravel::Result<Vec<(String, i64)>> {
         .collect();
     counts.sort();
     Ok(counts)
+}
+
+/// The customers, in batches of two, of a feed that keeps no staging once a run is done.
+struct Unstaged;
+
+impl Feed for Unstaged {
+    const NAME: &'static str = "unstaged";
+    const KEEPS_STAGING: bool = false;
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::text(CUSTOMERS)
+    }
+
+    fn input(&self, record: &Record) -> serde_json::Value {
+        ImportCustomers::of(CUSTOMERS).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await
+    }
+
+    fn batch_size(&self) -> usize {
+        2
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_feed_that_keeps_no_staging_deletes_its_runs_staging_when_each_is_done()
+-> laravel::Result<()> {
+    within(tenant("acme"), run(&ImportCustomers::of(CUSTOMERS))).await?;
+    let id = within(tenant("acme"), start(&Unstaged)).await?;
+
+    let report = within(tenant("acme"), resume(&Unstaged, id)).await?;
+    let after_the_run = staged_by_run().await?;
+    db::table("conveyance_staging")
+        .insert(values! {
+            tenant_id: "acme",
+            run_id: id,
+            number: 6,
+            record: serde_json::json!([["Customer ID", "C-1"]]),
+        })
+        .await?;
+    let again = within(tenant("acme"), resume(&Unstaged, id)).await?;
+
+    assert_eq!(counts(&report), (6, 3, 3));
+    assert_eq!(counts(&again), (6, 3, 3));
+    assert_eq!(after_the_run, [("acme".to_owned(), 6)]);
+    assert_eq!(staged_by_run().await?, [("acme".to_owned(), 6)]);
+    assert_eq!(
+        quarantine().await?.len(),
+        6,
+        "each run keeps its quarantine"
+    );
+    Ok(())
 }
 
 #[laravel::test(app = common::create)]

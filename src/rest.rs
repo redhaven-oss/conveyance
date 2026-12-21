@@ -63,9 +63,14 @@ fn flatten(prefix: &str, object: &Map<String, Value>, fields: &mut Vec<(String, 
 
 #[must_use]
 pub(crate) fn next_link(header: &str) -> Option<&str> {
-    header.split(',').find_map(|link| {
-        let (url, parameters) = link.trim().strip_prefix('<')?.split_once('>')?;
-        parameters
+    let mut rest = header;
+    loop {
+        let (url, after) = rest
+            .trim_start_matches(|at: char| at == ',' || at.is_whitespace())
+            .strip_prefix('<')?
+            .split_once('>')?;
+        let (parameters, after) = until_the_next_link(after);
+        if parameters
             .split(';')
             .filter_map(|parameter| parameter.trim().strip_prefix("rel="))
             .any(|rel| {
@@ -73,8 +78,26 @@ pub(crate) fn next_link(header: &str) -> Option<&str> {
                     .split_whitespace()
                     .any(|rel| rel.eq_ignore_ascii_case("next"))
             })
-            .then_some(url)
-    })
+        {
+            return Some(url);
+        }
+        rest = after;
+    }
+}
+
+fn until_the_next_link(text: &str) -> (&str, &str) {
+    let mut quoted = false;
+    let mut escaped = false;
+    for (at, character) in text.char_indices() {
+        match character {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => return (&text[..at], &text[at..]),
+            _ => {}
+        }
+    }
+    (text, "")
 }
 
 #[cfg(test)]
@@ -165,6 +188,28 @@ mod tests {
         assert_eq!(
             next_link("<https://a.example/3>; rel=NEXT"),
             Some("https://a.example/3")
+        );
+        assert_eq!(
+            next_link(
+                r#"<https://a.example/x?ids=1,2>; rel="prev", <https://a.example/y?ids=3,4>; rel="next""#
+            ),
+            Some("https://a.example/y?ids=3,4")
+        );
+        assert_eq!(
+            next_link(
+                r#"<https://a.example/1>; title="a, rel=next", <https://a.example/2>; rel="next""#
+            ),
+            Some("https://a.example/2")
+        );
+        assert_eq!(
+            next_link(
+                r#"<https://a.example/1>; title="a \", rel=next", <https://a.example/2>; rel=next"#
+            ),
+            Some("https://a.example/2")
+        );
+        assert_eq!(
+            next_link(r"<https://a.example/1>; title=a\, <https://a.example/2>; rel=next"),
+            Some("https://a.example/2")
         );
         for none in [
             "",
