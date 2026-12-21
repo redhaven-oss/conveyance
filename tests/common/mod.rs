@@ -13,7 +13,7 @@ use laravel::db::{self, Values, col, values};
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
 use redhaven_conveyance::{Batch, Csv, Feed, Record, Report};
-use redhaven_tenant::{Current, Id};
+use redhaven_tenant_contract::{Current, Id};
 use serde_json::{Value, json};
 
 pub mod deployment;
@@ -58,7 +58,7 @@ pub async fn within<T>(scope: Current, work: impl Future<Output = T>) -> T {
         clippy::disallowed_methods,
         reason = "the test enters each scope, as a tenancy package does"
     )]
-    redhaven_tenant::enter(scope, work).await
+    redhaven_tenant_contract::enter(scope, work).await
 }
 
 pub fn tenant(id: &str) -> Current {

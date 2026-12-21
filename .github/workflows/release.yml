@@ -34,7 +34,7 @@ jobs:
           version=$(cargo metadata --no-deps --format-version 1 |
             jq -r '.packages[] | select(.name == "redhaven-conveyance") | .version')
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          if cargo info "redhaven-conveyance@$version" --registry crates-io 2>&1 |
+          if cargo info --color never "redhaven-conveyance@$version" --registry crates-io 2>&1 |
             grep -qE "^version: $version( |$)"; then
             echo "crates.io has redhaven-conveyance $version, so this run publishes nothing."
             echo "new=false" >> "$GITHUB_OUTPUT"

@@ -49,7 +49,7 @@ const LONGEST_ERROR: usize = 2_000;
 /// `conveyance_quarantine` holds each record that its input rejected, with its errors.
 ///
 /// Conveyance names the three tables and their column `tenant_id` to the tenancy package, through
-/// `redhaven-tenant`. So the tenancy package deletes the rows of a tenant that it deletes. The
+/// `redhaven-tenant-contract`. So the tenancy package deletes the rows of a tenant that it deletes. The
 /// [crate docs](crate#tenants) say where the migration goes with a tenancy package.
 ///
 /// The tables this macro creates never change. A later release that changes them adds a macro of

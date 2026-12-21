@@ -19,7 +19,7 @@ Conveyance 0.2 does:
 - Resume a run after any stop, from its last committed batch. Each record is applied once.
 - End a run with the feed's `finish`, which can delete the rows that no batch of the run wrote.
 - Prune the staging of old done runs, with `prune`.
-- Keep each tenant's runs apart, through `redhaven-tenant`.
+- Keep each tenant's runs apart, through `redhaven-tenant-contract`.
 
 Conveyance 0.2 doesn't:
 
@@ -89,9 +89,9 @@ A source that changes before the checkpoint is the one case that the checkpoint 
 
 ## The tenant
 
-Conveyance holds tenant data. It never depends on a tenancy package. It depends on `redhaven-tenant = "1"`, the agreement between a tenancy package and the packages that hold tenant data. Only `with-tenantry/` and `with-old-tenantry/` name Tenantry, and `tests/architecture.rs` checks that the manifest of `redhaven-conveyance` doesn't.
+Conveyance holds tenant data. It never depends on a tenancy package. It depends on `redhaven-tenant-contract = "1"`, the agreement between a tenancy package and the packages that hold tenant data. Only `with-tenantry/` and `with-old-tenantry/` name Tenantry, and `tests/architecture.rs` checks that the manifest of `redhaven-conveyance` doesn't.
 
-Conveyance uses three items of `redhaven-tenant`:
+Conveyance uses three items of `redhaven-tenant-contract`:
 
 1. `current()` before any SQL. `start`, `resume`, and `prune` read it first, in `src/tenant.rs`, and find the run's tenant from it and from the feed's `CENTRAL`. The crate docs give the whole rule. Work outside a tenant is `Error::Outside`, so a queued job that lost its tenant fails before it writes.
 2. `tenancy()`, to know whether the program has a tenancy package. Without one, the tenants' work is the work of no tenant.
@@ -99,11 +99,11 @@ Conveyance uses three items of `redhaven-tenant`:
 
 Conveyance never enters a scope. It never calls `enter`, and `tests/architecture.rs` fails when `src/` names it. The application's tenancy package puts the work in its tenant, and a queued job carries the tenant with the package's middleware, such as Tenantry's `in_tenant`. `resume_job!` takes that middleware from the application, and writes the job's `middleware` method around it.
 
-A spawned task loses the tenant. `clippy.toml` bans each spawn of `laravel::task`, `tokio::task`, and `std::thread` in Conveyance's own code, and each reason names the fix: read the tenant first, with `Tenant::of::<F>()` in `src/tenant.rs`, and pass it into the task, or give a thread only plain values. A run that must go on later is a queued job of the application, with the tenancy package's middleware. `src/source.rs` has the one exception, the blocking read of a file, which gets a path and a cursor. `clippy.toml` bans `redhaven_tenant::enter` too.
+A spawned task loses the tenant. `clippy.toml` bans each spawn of `laravel::task`, `tokio::task`, and `std::thread` in Conveyance's own code, and each reason names the fix: read the tenant first, with `Tenant::of::<F>()` in `src/tenant.rs`, and pass it into the task, or give a thread only plain values. A run that must go on later is a queued job of the application, with the tenancy package's middleware. `src/source.rs` has the one exception, the blocking read of a file, which gets a path and a cursor. `clippy.toml` bans `redhaven_tenant_contract::enter` too.
 
 The rows that `write` writes are the application's. A model's `upsert` runs no hooks, so with one database for all tenants, `write` sets the tenant column from `Batch::tenant`.
 
-Tenantry 0.12.0 says nothing through `redhaven-tenant`. Its provider sets a section of the config, and Conveyance finds it, so `start` and `resume` fail with `Error::OldTenantry` before any SQL. `with-old-tenantry/` checks it.
+Tenantry 0.12.0 says nothing through `redhaven-tenant-contract`. Its provider sets a section of the config, and Conveyance finds it, so `start` and `resume` fail with `Error::OldTenantry` before any SQL. `with-old-tenantry/` checks it.
 
 ## A trait or a builder
 
