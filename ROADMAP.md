@@ -23,6 +23,12 @@ Three rules hold for each gap:
 | G-9 | The builder of `docs/design.md`. | Closed by decision for 0.1. |
 | G-10 | A sync that deletes what its source no longer has. | Done, with the delete in the feed. |
 | G-11 | A change mark of a source beyond its length. | Done, with the time of last change. |
+| G-12 | A list of a feed's runs. | Open. |
+| G-13 | Metrics of runs. | Open. |
+| G-14 | A dashboard of runs. | Open. |
+| G-15 | A callback per batch. | Open. |
+
+G-12 to G-15 come from watching a run. They are in the order of their use, the most useful first.
 
 ### G-1: XLSX files
 
@@ -105,3 +111,27 @@ Closed by the macro. What it can't do stays a limit of Conveyance.
 - **Done.** `Csv::file`, `Xlsx::file`, and `Parquet::file` read the file's time of last change at each read, in nanoseconds, and their cursor holds it after an `@`, as the cursor of a file on a disk does. A read whose file has another time fails with `SourceChanged`. `tests/run.rs` changes one byte of a CSV file in the middle of a run, with the same length and a later time, and the resume stops.
 - **Stays.** A source that changes while a run reads it fails. The run doesn't restart by itself. A hash of the bytes before the checkpoint: each read would hash them again. A change in the same tick of the file system's clock, or a tool that sets the old time again, passes. A run that a version without the mark started has a cursor without it, and a resume fails with `InvalidCursor`.
 - **Was done when.** `Csv` stores a hash of the bytes before the checkpoint in its cursor, or the file's modification time, and a test changes one byte of a file in the middle of a run.
+
+### G-12: A list of a feed's runs
+
+- **What it has now.** `status::<F>(id)` reads one run by its ID, and `StatusRoute` serves it at `GET {prefix}/runs/{run}`. An application finds a run only by an ID that it stored.
+- **Stays.** Filters beyond the state and the time. The application's own query of `conveyance_runs` does them.
+- **Done when.** A list reads the runs of the feed in the work's tenant, newest first, by pages, with the ID and the `Status` of each. It reads the tenant as `status` does, and writes nothing. A filter by `State` finds the failed runs, and the running runs that no attempt changed since a time, as after a crash. `StatusRoute` serves the list at `GET {prefix}/runs`. A test lists the runs of one tenant, with runs of another tenant and of another feed.
+
+### G-13: Metrics of runs
+
+- **What it has now.** The span `conveyance.run` holds the run's counts and its status at its end. Its events, such as `conveyance.batch`, `conveyance.retry`, and `conveyance.quarantine`, reach a subscriber of `tracing`. The `opentelemetry` layer of Laravel for Rust exports only the application's own events, so they don't reach an OpenTelemetry collector.
+- **Stays.** Conveyance depends on no OpenTelemetry crate. The exporter and its backend are the application's.
+- **Done when.** Counters of the records read, written, and rejected, of the runs done and failed, and of the retries and resumes, reach a collector from `tracing` alone, through the setup of Laravel for Rust. A test with a subscriber checks each counter. It needs a check first: that the metrics layer of `tracing-opentelemetry`, in that setup, takes the events of a library.
+
+### G-14: A dashboard of runs
+
+- **What it has now.** `StatusRoute` serves the JSON of one run.
+- **Stays.** The application's admin pages, their auth, and their look. A page of runs holds tenant data, so the application's middleware guards it, as it guards `StatusRoute`.
+- **Done when.** G-12 is done. The showcase has a page of its feed's runs, from the list's route, with each run's state and counts. Conveyance serves no page of its own.
+
+### G-15: A callback per batch
+
+- **What it has now.** `Feed::write` runs once for each batch, in the batch's transaction, with its `Batch`: the tenant, the run, and the number of its first record. `status` reads the counts of the committed batches, and `Feed::finish` runs at the end of the run.
+- **Stays.** Progress by polling, which `status` gives. A callback in the batch's transaction would slow or fail the batch when it is slow or fails.
+- **Done when.** An application needs each batch's progress pushed, such as to a websocket, where polling isn't enough. Then a callback runs after the batch commits, outside its transaction, with the batch's counts, and its failure doesn't fail the run. A crash between the commit and the callback skips it.
