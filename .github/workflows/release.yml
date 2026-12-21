@@ -3,9 +3,9 @@ name: Release
 # Publishes `redhaven-conveyance` to crates.io when main gets a version in `Cargo.toml` that
 # crates.io doesn't have, then tags the commit with `v` and the version. So a pull request that
 # raises the version releases it when it merges, and no one tags by hand. A push to main whose
-# version crates.io has publishes nothing, so a run that stopped can run again. The secret
-# `CARGO_REGISTRY_TOKEN` of the environment `release` holds a crates.io token that may publish the
-# crate. Let only main use that environment, so that a workflow on another branch can't read it.
+# version crates.io has publishes nothing, so a run that stopped can run again. The org secret
+# `CARGO_REGISTRY_TOKEN` holds a crates.io token that may publish the crate. Give only the
+# repositories that publish access to it.
 on:
   push:
     branches: [main]
@@ -21,7 +21,6 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    environment: release
     steps:
       - uses: actions/checkout@v5
         with:
