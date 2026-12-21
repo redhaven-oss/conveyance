@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use laravel::db::{self, Values, col, values};
 use laravel::str::Uuid;
+use laravel::time::Timestamp;
 use serde_json::Value;
 
 use crate::error::Error;
@@ -139,6 +140,42 @@ pub struct Report {
     pub attempts: u64,
 }
 
+/// What the row of a run says now, from [`status`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Status {
+    /// Where the run is.
+    pub state: State,
+    /// The counts of the run's committed batches. A run that is done has the counts of the
+    /// report that [`resume`] returned.
+    pub report: Report,
+    /// The error of the last attempt that failed, or `None`. A run that is done has none.
+    ///
+    /// It can quote the values of a record, which are tenant data.
+    pub error: Option<String>,
+    /// When [`start`] made the run.
+    pub started_at: Timestamp,
+    /// When the run last changed.
+    pub updated_at: Timestamp,
+    /// When the run was done, or `None`.
+    pub finished_at: Option<Timestamp>,
+}
+
+/// Where a run is, in the column `status` of `conveyance_runs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum State {
+    /// [`start`] made the run, and no call has claimed it yet.
+    Pending,
+    /// An attempt claimed the run. It still runs, or it stopped without an error, as when its
+    /// worker crashed.
+    Running,
+    /// The last attempt stopped with an error. A resume goes on from the checkpoint.
+    Failed,
+    /// The run applied each record of its source, and its feed's `finish` ran.
+    Done,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Progress {
     status: String,
@@ -202,8 +239,8 @@ pub async fn run<F: Feed>(feed: &F) -> laravel::Result<Report> {
 ///
 /// [`Error::InvalidName`], an error of the tenant, such as [`Error::Outside`], or the database's
 /// error.
-pub async fn start<F: Feed>(feed: &F) -> laravel::Result<Uuid> {
-    let tenant = check::<F>(feed)?;
+pub async fn start<F: Feed>(_: &F) -> laravel::Result<Uuid> {
+    let tenant = check::<F>()?;
     let id = laravel::str::uuid7();
     let now = laravel::now().timestamp();
     db::table(RUNS)
@@ -244,7 +281,7 @@ pub async fn start<F: Feed>(feed: &F) -> laravel::Result<Uuid> {
 /// [`Error::Outside`], the error of the source or of the feed's write, or the database's error.
 /// The run keeps its checkpoint, and its `error` and `status` say what failed.
 pub async fn resume<F: Feed>(feed: &F, id: Uuid) -> laravel::Result<Report> {
-    let tenant = check::<F>(feed)?;
+    let tenant = check::<F>()?;
     let progress = claim::<F>(&tenant, id).await?;
     match advance(feed, &tenant, id, progress).await {
         Ok(report) if F::KEEPS_STAGING => Ok(report),
@@ -273,7 +310,7 @@ pub async fn resume<F: Feed>(feed: &F, id: Uuid) -> laravel::Result<Report> {
 /// [`Error::InvalidName`], an error of the tenant, such as [`Error::Outside`], or the database's
 /// error. A prune that stops keeps what it deleted, and the next prune goes on.
 pub async fn prune<F: Feed>(feed: &F, older_than: Duration) -> laravel::Result<u64> {
-    let tenant = check::<F>(feed)?;
+    let tenant = check::<F>()?;
     let Ok(before) = laravel::now().timestamp().checked_sub(older_than) else {
         return Ok(0);
     };
@@ -314,7 +351,95 @@ async fn unstage(tenant: &Tenant, id: Uuid, fetched: u64, size: usize) -> larave
     Ok(deleted)
 }
 
-fn check<F: Feed>(_: &F) -> Result<Tenant, Error> {
+/// Reads the run `id` of the feed `F` in the work's tenant, and returns its status, or `None`
+/// when the tenant has no such run.
+///
+/// It reads the tenant as [`resume`] does, before any SQL. A run of another tenant or another
+/// feed is `None`, as an unknown ID is.
+///
+/// It writes nothing, and takes no lock. It never claims or resumes the run. So an application
+/// can poll a run that a queued job resumes:
+///
+/// ```no_run
+/// # use redhaven_conveyance::{Batch, Csv, Feed, State};
+/// # #[laravel::input]
+/// # struct CustomerInput { email: String }
+/// # struct ImportCustomers;
+/// # impl Feed for ImportCustomers {
+/// #     const NAME: &'static str = "customers";
+/// #     type Source = Csv;
+/// #     type Input = CustomerInput;
+/// #     fn source(&self) -> Csv { Csv::text("") }
+/// #     async fn write(&self, _: Vec<CustomerInput>, _: &Batch) -> laravel::Result<()> { Ok(()) }
+/// # }
+/// # async fn poll(run: laravel::str::Uuid) -> laravel::Result<()> {
+/// let status = redhaven_conveyance::status::<ImportCustomers>(run).await?;
+/// if let Some(status) = status.filter(|status| status.state == State::Done) {
+///     println!("{} records, {} written", status.report.read, status.report.written);
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// [`Error::InvalidName`], an error of the tenant, such as [`Error::Outside`], or the database's
+/// error.
+pub async fn status<F: Feed>(id: Uuid) -> laravel::Result<Option<Status>> {
+    type Row = (
+        String,
+        i64,
+        i64,
+        i64,
+        i64,
+        Option<String>,
+        Timestamp,
+        Timestamp,
+        Option<Timestamp>,
+    );
+    let tenant = check::<F>()?;
+    let row: Option<Row> = db::table(RUNS)
+        .select([
+            "status",
+            "fetched",
+            "written",
+            "rejected",
+            "attempts",
+            "error",
+            "started_at",
+            "updated_at",
+            "finished_at",
+        ])
+        .filter(of_the_run::<F>(&tenant, id))
+        .use_write_connection()
+        .first()
+        .await?;
+    Ok(row.map(
+        |(state, read, written, rejected, attempts, error, started_at, updated_at, finished_at)| {
+            Status {
+                state: match state.as_str() {
+                    "pending" => State::Pending,
+                    "failed" => State::Failed,
+                    "done" => State::Done,
+                    _ => State::Running,
+                },
+                report: Report {
+                    run: id,
+                    read: count_of(read),
+                    written: count_of(written),
+                    rejected: count_of(rejected),
+                    attempts: count_of(attempts),
+                },
+                error,
+                started_at,
+                updated_at,
+                finished_at,
+            }
+        },
+    ))
+}
+
+fn check<F: Feed>() -> Result<Tenant, Error> {
     let name = F::NAME.chars().count();
     if !(1..=LONGEST_NAME).contains(&name) {
         return Err(Error::InvalidName { name: F::NAME });

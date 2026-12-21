@@ -282,6 +282,31 @@ let deleted = redhaven_conveyance::prune(&feed, Duration::from_hours(24 * 30)).a
 
 A feed that needs no audit trail of its records sets `const KEEPS_STAGING: bool = false;`. Then the resume that ends a run deletes the run's staging, a batch at a time. A resume of a done run deletes what is left, as after a stop. The run's row and its quarantine stay.
 
+## Watching a run
+
+An application watches a run in four ways: its status, its quarantine, its feed's `finish`, and its traces.
+
+`status::<F>(run)` reads the run's row in the work's tenant, and returns its `Status`, or `None` for a run of another tenant, another feed, or an unknown ID. It reads the tenant as `resume` does, before any SQL. It writes nothing, takes no lock, and never claims or resumes the run, so a request can poll a run that a queued job resumes:
+
+```rust
+use redhaven_conveyance::State;
+
+let Some(status) = redhaven_conveyance::status::<ImportCustomers>(run).await? else {
+    return Err(laravel::abort(404));
+};
+match status.state {
+    State::Done => println!("{} written, {} in the quarantine", status.report.written, status.report.rejected),
+    State::Failed => println!("stopped at {} of {}: {:?}", status.report.written + status.report.rejected, status.report.read, status.error),
+    _ => println!("{} records read", status.report.read),
+}
+```
+
+A `Status` has the run's `state`, the `Report` of its committed batches, its attempts, its last error, and the times it started, last changed, and was done. A done run has the counts of the report that `resume` returned. `State::Running` is a run that an attempt claimed: it still runs, or its worker stopped without an error, as in a crash. `State::Failed` is a run whose last attempt stopped with an error, which `error` holds. The error can quote the values of a record, which are tenant data, so show it only to those who may see the tenant's records.
+
+The quarantine holds each record that the run rejected, with its errors, in `conveyance_quarantine`, as [the audit trail and the quarantine](#the-audit-trail-and-the-quarantine) says. Read it with a filter on `tenant_id` and `run_id`.
+
+`Feed::finish` runs once, at the end of the run, in the transaction that marks it done, with the run's counts in its `Run`. A feed that tells the application of the end, such as with an event or a notification, does it there. It runs only when the run is done, so a `finish` that fails rolls the end back, and a resume runs it again.
+
 ## Tenants
 
 Conveyance reads where the work is with `redhaven_tenant_contract::current()`, before any SQL. The [crate docs](src/lib.rs) give the whole rule. In short:

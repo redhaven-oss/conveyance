@@ -61,6 +61,7 @@ Conveyance 0.2 doesn't:
 | `Feed::finish`, `struct Run` | The end of a run, in the transaction that marks it done: the tenant, the run, and its counts. A sync deletes there the rows that no batch of the run wrote. |
 | `struct Report` | What a run did: `read`, `written`, `rejected`, `attempts`. |
 | `start`, `resume`, `run` | `start` makes a run in the work's tenant and returns its ID. `resume` runs it to its end. `run` is both. |
+| `status`, `struct Status`, `enum State` | `status::<F>(id)` reads a run's row in the work's tenant: its `State`, the `Report` of its committed batches, its last error, and its times. It writes nothing and takes no lock. A run of another tenant or feed is `None`, as an unknown ID is. |
 | `prune`, `Feed::KEEPS_STAGING` | `prune` deletes the staged records of the feed's done runs in the work's tenant, past an age, a batch at a time. A feed whose `KEEPS_STAGING` is `false` has the resume that ends a run delete its staging. |
 | `Feed::key` | The key of a valid input. Of the rows of a batch with one key, `write` gets only the last. |
 | `create_tables!` | Writes the migration of the three tables. |
