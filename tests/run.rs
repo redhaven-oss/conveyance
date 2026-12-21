@@ -537,6 +537,31 @@ async fn a_read_of_a_workbook_from_an_earlier_cursor_reads_from_its_row() -> lar
 }
 
 #[laravel::test(app = common::create)]
+async fn a_read_of_a_parquet_file_from_an_earlier_cursor_reads_from_its_row() -> laravel::Result<()>
+{
+    let source = Parquet::bytes(parquet_in_groups(CUSTOMERS, 6));
+    let ids = |records: &Records| -> Vec<String> {
+        records
+            .records
+            .iter()
+            .filter_map(|record| record.get("Customer ID").map(str::to_owned))
+            .collect()
+    };
+
+    let first = source.read(None, 2).await?;
+    let second = source.read(Some(&first.cursor), 2).await?;
+    let again = source.read(Some(&first.cursor), 2).await?;
+    let third = source.read(Some(&again.cursor), 2).await?;
+
+    assert_eq!(ids(&first), ["C-1", "C-2"]);
+    assert_eq!(ids(&second), ["C-3", "C-4"]);
+    assert_eq!(ids(&again), ["C-3", "C-4"]);
+    assert_eq!(ids(&third), ["C-5", "C-1"]);
+    assert!(third.end);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
 async fn a_workbook_without_the_sheet_stops_the_run_and_names_its_sheets() -> laravel::Result<()> {
     let feed = ImportWorkbook {
         source: Xlsx::bytes(workbook(CUSTOMERS)).sheet("Orders"),

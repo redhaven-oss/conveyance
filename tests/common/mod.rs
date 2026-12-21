@@ -364,6 +364,12 @@ pub fn workbook(text: &str) -> Vec<u8> {
 /// A Parquet file of the customers of a CSV text, a column of text for each column of the CSV,
 /// in row groups of two rows.
 pub fn parquet(text: &str) -> Vec<u8> {
+    parquet_in_groups(text, 2)
+}
+
+/// A Parquet file of the CSV text's rows, as strings, in row groups of `rows` rows.
+pub fn parquet_in_groups(text: &str, rows: usize) -> Vec<u8> {
+    let group = rows;
     let mut lines = text.lines().map(|line| line.split(',').collect::<Vec<_>>());
     let headers = lines.next().unwrap();
     let rows: Vec<_> = lines.collect();
@@ -375,7 +381,7 @@ pub fn parquet(text: &str) -> Vec<u8> {
     });
     let batch = arrow_array::RecordBatch::try_from_iter(columns).unwrap();
     let properties = parquet::file::properties::WriterProperties::builder()
-        .set_max_row_group_row_count(Some(2))
+        .set_max_row_group_row_count(Some(group))
         .build();
     let mut bytes = Vec::new();
     let mut writer =
