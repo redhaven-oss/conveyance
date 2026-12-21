@@ -1,30 +1,3 @@
-//! Internal to `redhaven-conveyance`, and not for direct use. An application adds
-//! `redhaven-conveyance`, and it brings this crate with it.
-//!
-//! Reads a file on an SFTP server from a byte position. A connection checks the server's host key
-//! before it logs in, with a password or a private key. A file is open to read: a seek moves its
-//! position, and a read asks the server for the bytes there. So a run that stops resumes at the
-//! position of its checkpoint, and reads only the bytes that its parser needs.
-//!
-//! The crate knows nothing of runs, tenants, or the framework. So the compiler keeps the rest of
-//! `redhaven-conveyance` out of it.
-
-#![warn(
-    missing_docs,
-    unreachable_pub,
-    clippy::allow_attributes,
-    clippy::dbg_macro,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::let_underscore_must_use,
-    clippy::panic,
-    clippy::print_stderr,
-    clippy::print_stdout,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unwrap_used
-)]
-
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex};
@@ -37,32 +10,20 @@ use russh_sftp::protocol::StatusCode;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio::runtime::Handle;
 
-/// An SFTP server, with its host key and the login of its user.
 #[derive(Clone, Debug)]
-pub struct Server {
-    /// The server's host name or address.
-    pub host: String,
-    /// The server's port.
-    pub port: u16,
-    /// The server's host key, as an OpenSSH public key, such as a line of `known_hosts` without
-    /// its host names.
-    pub host_key: String,
-    /// The user.
-    pub user: String,
-    /// How the user logs in.
-    pub login: Login,
+pub(crate) struct Server {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) host_key: String,
+    pub(crate) user: String,
+    pub(crate) login: Login,
 }
 
-/// How a user logs in to a [`Server`].
 #[derive(Clone)]
-pub enum Login {
-    /// A password.
+pub(crate) enum Login {
     Password(String),
-    /// A private key, in the OpenSSH format.
     Key {
-        /// The private key.
         key: String,
-        /// The passphrase of an encrypted key.
         passphrase: Option<String>,
     },
 }
@@ -76,42 +37,18 @@ impl fmt::Debug for Login {
     }
 }
 
-/// Why a connection, an open, or a read stopped.
 #[derive(Debug)]
-pub enum Error {
-    /// The host key of the [`Server`] isn't an OpenSSH public key.
-    InvalidHostKey {
-        /// What the parser said.
-        message: String,
-    },
-    /// The private key of the [`Login`] isn't an OpenSSH private key, or its passphrase is wrong.
-    InvalidKey {
-        /// What the parser said.
-        message: String,
-    },
-    /// The server can't be reached, or its SSH connection failed.
-    Unreachable {
-        /// What the SSH client said.
-        message: String,
-    },
-    /// The server presented a host key other than the [`Server`]'s.
-    OtherHostKey {
-        /// The key that the server presented, as an OpenSSH public key.
-        presented: String,
-    },
-    /// The server refused the user's login.
+pub(crate) enum Error {
+    InvalidHostKey { message: String },
+    InvalidKey { message: String },
+    Unreachable { message: String },
+    OtherHostKey { presented: String },
     Refused,
-    /// The server has no file at the path.
     NoFile,
-    /// The server failed a request.
-    Failed {
-        /// What the server said.
-        message: String,
-    },
+    Failed { message: String },
 }
 
-/// An SFTP session on a server.
-pub struct Connection {
+pub(crate) struct Connection {
     sftp: SftpSession,
     _ssh: client::Handle<Checker>,
 }
@@ -122,14 +59,7 @@ impl fmt::Debug for Connection {
     }
 }
 
-/// Connects to `server`, checks its host key, logs its user in, and starts SFTP.
-///
-/// # Errors
-///
-/// [`Error::InvalidHostKey`] and [`Error::InvalidKey`] before the connection. Then
-/// [`Error::Unreachable`] when the connection fails, [`Error::OtherHostKey`] when the server's
-/// host key differs, and [`Error::Refused`] when the server refuses the login.
-pub async fn connect(server: &Server) -> Result<Connection, Error> {
+pub(crate) async fn connect(server: &Server) -> Result<Connection, Error> {
     let expected =
         PublicKey::from_openssh(&server.host_key).map_err(|error| Error::InvalidHostKey {
             message: error.to_string(),
@@ -199,13 +129,7 @@ fn unreachable(error: &dyn std::error::Error) -> Error {
 }
 
 impl Connection {
-    /// Opens the file at `path` to read, at the position 0.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::NoFile`] when the server has no file at `path`, and [`Error::Failed`] when the
-    /// server fails the open.
-    pub async fn open(&self, path: &str) -> Result<File, Error> {
+    pub(crate) async fn open(&self, path: &str) -> Result<File, Error> {
         let file = self.sftp.open(path).await.map_err(failed)?;
         let metadata = file.metadata().await.map_err(failed)?;
         Ok(File {
@@ -225,14 +149,8 @@ fn failed(error: SftpError) -> Error {
     }
 }
 
-/// A file open to read on a server.
-///
-/// Its reads and seeks wait for the server. So call them on a thread outside the runtime of the
-/// connection, such as a thread of `spawn_blocking`.
-pub struct File {
-    /// The file's time of last change, in seconds since 1970, as the server reported it at the
-    /// open.
-    pub modified: Option<u32>,
+pub(crate) struct File {
+    pub(crate) modified: Option<u32>,
     remote: russh_sftp::client::fs::File,
     runtime: Handle,
 }

@@ -1,82 +1,19 @@
-//! Internal to `redhaven-conveyance`, and not for direct use. An application adds
-//! `redhaven-conveyance`, and it brings this crate with it.
-//!
-//! Reads the records of a page of a REST API: the JSON objects of an array of the page's body,
-//! each flattened to its fields. A page also names the next page, by a field of its body or by its
-//! `Link` header. So a run that stops resumes at the page of its checkpoint.
-//!
-//! The crate knows nothing of runs, tenants, the framework, or HTTP. So the compiler keeps the
-//! rest of `redhaven-conveyance` out of it.
-
-#![warn(
-    missing_docs,
-    unreachable_pub,
-    clippy::allow_attributes,
-    clippy::dbg_macro,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::let_underscore_must_use,
-    clippy::panic,
-    clippy::print_stderr,
-    clippy::print_stdout,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unwrap_used
-)]
-
 use serde_json::{Map, Value};
 
-/// The records of a page, and the next page that a field of its body names.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Page {
-    /// The fields of each record, in the order of its object, in the order of the page.
-    pub records: Vec<Vec<(String, String)>>,
-    /// The text of the field that names the next page, or `None` when the page has no such text.
-    pub next: Option<String>,
+pub(crate) struct Page {
+    pub(crate) records: Vec<Vec<(String, String)>>,
+    pub(crate) next: Option<String>,
 }
 
-/// Why a page can't be read.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Error {
-    /// The body isn't JSON.
-    NotJson {
-        /// What the parser said.
-        message: String,
-    },
-    /// The body has no array at the pointer of the records.
-    NoRecords {
-        /// The JSON pointer of the records.
-        at: String,
-    },
-    /// A record of the array isn't a JSON object.
-    NotAnObject {
-        /// The record's place in the array, from 1.
-        record: usize,
-    },
+pub(crate) enum Error {
+    NotJson { message: String },
+    NoRecords { at: String },
+    NotAnObject { record: usize },
 }
 
-/// Reads the records of the page `body`: the objects of the array at the JSON pointer `records`,
-/// such as `/data`, or of the body itself for `""`. `next` is the JSON pointer of the field that
-/// names the next page, such as `/meta/next_cursor`.
-///
-/// A field of a record is a value of its object. A nested object's fields are named by their
-/// path, such as `address.city`. A string is its text, a number and a boolean their JSON, a null
-/// an empty text, and an array or an empty object its JSON text.
-///
-/// ```
-/// use redhaven_conveyance_rest::page;
-///
-/// let body = br#"{"data": [{"id": 1, "address": {"city": "London"}}], "next": "b2"}"#;
-/// let page = page(body, "/data", Some("/next")).unwrap();
-///
-/// assert_eq!(page.records, [[("id".into(), "1".into()), ("address.city".into(), "London".into())]]);
-/// assert_eq!(page.next.as_deref(), Some("b2"));
-/// ```
-///
-/// # Errors
-///
-/// [`Error::NotJson`], [`Error::NoRecords`], and [`Error::NotAnObject`].
-pub fn page(body: &[u8], records: &str, next: Option<&str>) -> Result<Page, Error> {
+pub(crate) fn page(body: &[u8], records: &str, next: Option<&str>) -> Result<Page, Error> {
     let body: Value = serde_json::from_slice(body).map_err(|error| Error::NotJson {
         message: error.to_string(),
     })?;
@@ -124,17 +61,8 @@ fn flatten(prefix: &str, object: &Map<String, Value>, fields: &mut Vec<(String, 
     }
 }
 
-/// The URL of the link of `rel="next"` in the `Link` header `header`, as the header writes it.
-/// A URL with a comma in it isn't read.
-///
-/// ```
-/// use redhaven_conveyance_rest::next_link;
-///
-/// let header = r#"<https://api.example.com/items?page=3>; rel="next", <https://api.example.com/items?page=9>; rel="last""#;
-/// assert_eq!(next_link(header), Some("https://api.example.com/items?page=3"));
-/// ```
 #[must_use]
-pub fn next_link(header: &str) -> Option<&str> {
+pub(crate) fn next_link(header: &str) -> Option<&str> {
     header.split(',').find_map(|link| {
         let (url, parameters) = link.trim().strip_prefix('<')?.split_once('>')?;
         parameters

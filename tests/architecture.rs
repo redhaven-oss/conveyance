@@ -9,41 +9,46 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 8] = [
-    "record", "error", "source", "input", "feed", "tenant", "run", "job",
+const LAYERS: [&str; 13] = [
+    "csv", "xlsx", "parquet", "sftp", "rest", "record", "error", "source", "input", "feed",
+    "tenant", "run", "job",
 ];
 
-/// The framework's surfaces and the crates of `crates/`, with the only modules that use each one,
+/// The parsers and the SSH client: the modules that know nothing of runs, tenants, or the
+/// framework. `src/source.rs` is the way in to each.
+const PARSERS: [&str; 5] = ["csv", "xlsx", "parquet", "sftp", "rest"];
+
+/// The framework's surfaces and the parsers, with the only modules that use each one,
 /// and what the others do instead. A path is on the longest surface that it starts with.
 const SURFACES: [(&str, &[&str], &str); 16] = [
     (
-        "redhaven_conveyance_csv",
+        "crate::csv",
         &["source"],
-        "`src/source.rs` is the one way in to `redhaven-conveyance-csv`. Add what you need to its \
+        "`src/source.rs` is the one way in to `src/csv.rs`, the CSV parser. Add what you need to its \
          `Csv`, and give the other modules its `Records`.",
     ),
     (
-        "redhaven_conveyance_parquet",
+        "crate::parquet",
         &["source"],
-        "`src/source.rs` is the one way in to `redhaven-conveyance-parquet`. Add what you need to \
-         its `Parquet`, and give the other modules its `Records`.",
+        "`src/source.rs` is the one way in to `src/parquet.rs`, the Parquet reader. Add what you need to its \
+         `Parquet`, and give the other modules its `Records`.",
     ),
     (
-        "redhaven_conveyance_rest",
+        "crate::rest",
         &["source"],
-        "`src/source.rs` is the one way in to `redhaven-conveyance-rest`. Add what you need to its \
+        "`src/source.rs` is the one way in to `src/rest.rs`, the JSON reader of a page. Add what you need to its \
          `Rest`, and give the other modules its `Records`.",
     ),
     (
-        "redhaven_conveyance_sftp",
+        "crate::sftp",
         &["source"],
-        "`src/source.rs` is the one way in to `redhaven-conveyance-sftp`. Add what you need to its \
+        "`src/source.rs` is the one way in to `src/sftp.rs`, the SSH client. Add what you need to its \
          `Sftp`, and give the other modules its `Records`.",
     ),
     (
-        "redhaven_conveyance_xlsx",
+        "crate::xlsx",
         &["source"],
-        "`src/source.rs` is the one way in to `redhaven-conveyance-xlsx`. Add what you need to its \
+        "`src/source.rs` is the one way in to `src/xlsx.rs`, the XLSX reader. Add what you need to its \
          `Xlsx`, and give the other modules its `Records`.",
     ),
     (
@@ -209,7 +214,7 @@ fn the_library_has_no_comments() {
 
     assert!(
         found.is_empty(),
-        "\nThe library crates have `//` comments:\n{}\nPut the fact of each comment in a name, a \
+        "\nThe library has `//` comments:\n{}\nPut the fact of each comment in a name, a \
          type, an assert's message, or a test that fails without it. Then delete the comment.\n",
         found.join("\n"),
     );
@@ -379,120 +384,6 @@ fn each_async_call_of_the_run_model_is_in_it_or_outside_it() {
     assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
 }
 
-#[test]
-fn each_crate_has_the_lints_of_the_library() {
-    let lints = |text: &str| {
-        let start = text.find("#![warn(").expect("the lints of the library");
-        let end = start + text[start..].find(")]").expect("the end of the lints");
-        text[start..end].to_owned()
-    };
-    let library = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"))
-        .expect("src/lib.rs is readable");
-    let differ: Vec<_> = crates()
-        .into_iter()
-        .filter(|krate| lints(&krate.lib) != lints(&library))
-        .map(|krate| format!("crates/{}/src/lib.rs", krate.folder))
-        .collect();
-
-    assert!(
-        differ.is_empty(),
-        "\nThe lints at the top of {} differ from those of src/lib.rs. Give each library crate \
-         the same list.\n",
-        differ.join(", "),
-    );
-}
-
-#[test]
-fn the_crates_of_crates_keep_the_framework_out() {
-    let mut broken = Vec::new();
-    for krate in crates() {
-        let surface = krate.name.replace('-', "_");
-        if !SURFACES.iter().any(|(name, ..)| *name == surface) {
-            broken.push(format!(
-                "crates/{} has no owner. Add `{surface}` to `SURFACES` in tests/architecture.rs, \
-                 with the one module of src/ that uses it.",
-                krate.folder,
-            ));
-        }
-        for dependency in krate
-            .dependencies
-            .iter()
-            .filter(|name| name.starts_with("laravel") || name.starts_with("redhaven"))
-        {
-            broken.push(format!(
-                "crates/{}/Cargo.toml depends on `{dependency}`. A crate of crates/ knows nothing \
-                 of the framework or of the Redhaven crates. Pass it what it needs from src/, or move the \
-                 code that needs `{dependency}` to src/.",
-                krate.folder,
-            ));
-        }
-    }
-
-    assert!(broken.is_empty(), "\n{}\n", broken.join("\n"));
-}
-
-#[test]
-fn each_crate_of_crates_says_that_it_is_internal() {
-    const INTERNAL: &str = "Internal to redhaven-conveyance, and not for direct use";
-    const DOCS: &str = "Internal to `redhaven-conveyance`, and not for direct use";
-    const README: [&str; 2] = [
-        "is internal to [`redhaven-conveyance`]",
-        "Don't add it to your `Cargo.toml`",
-    ];
-    const WARNING: &str = "This crate is internal to \
-        [`redhaven-conveyance`](https://crates.io/crates/redhaven-conveyance). Don't add it to your \
-        `Cargo.toml`.";
-    let mut broken = Vec::new();
-    for krate in crates() {
-        let folder = &krate.folder;
-        match &krate.readme {
-            None => broken.push(format!(
-                "crates/{folder} has no README.md. Copy the README.md of another crate of \
-                 crates/, with the name and the summary of `{}`.",
-                krate.name,
-            )),
-            Some(readme) => {
-                for sentence in README
-                    .iter()
-                    .filter(|sentence| !readme.contains(**sentence))
-                {
-                    broken.push(format!(
-                        "crates/{folder}/README.md doesn't say \"{sentence}\". Start it, \
-                         under its title, with: {WARNING}",
-                    ));
-                }
-            }
-        }
-        if !krate.description.starts_with(INTERNAL) {
-            broken.push(format!(
-                "The description in crates/{folder}/Cargo.toml doesn't start with \"{INTERNAL}\". \
-                 Start it with that, then a colon and what the crate holds.",
-            ));
-        }
-        let first_paragraph: Vec<_> = krate
-            .lib
-            .lines()
-            .map_while(|line| line.strip_prefix("//!"))
-            .take_while(|line| !line.trim().is_empty())
-            .map(str::trim)
-            .collect();
-        if !first_paragraph.join(" ").contains(DOCS) {
-            broken.push(format!(
-                "The first paragraph of the docs of crates/{folder}/src/lib.rs doesn't say \
-                 \"{DOCS}\". Start the `//!` docs with it, and say that an application adds \
-                 `redhaven-conveyance`.",
-            ));
-        }
-    }
-
-    assert!(
-        broken.is_empty(),
-        "\nAn application adds `redhaven-conveyance` alone, so each crate of crates/ says that it is \
-         internal, on crates.io and on docs.rs:\n{}\n",
-        broken.join("\n"),
-    );
-}
-
 /// The text of a `Cargo.toml` of the workspace, by its folder: `.` for the root.
 fn manifest(folder: &str) -> String {
     let path = format!("{}/{folder}/Cargo.toml", env!("CARGO_MANIFEST_DIR"));
@@ -526,7 +417,35 @@ fn the_published_crate_never_depends_on_tenantry() {
 }
 
 #[test]
-fn each_member_outside_crates_is_never_published() {
+fn the_parsers_keep_the_framework_out() {
+    let mut broken = Vec::new();
+    for (module, paths) in Source::read()
+        .modules
+        .iter()
+        .filter(|(module, _)| PARSERS.contains(&module.as_str()))
+    {
+        for (path, line) in paths {
+            let [first, _, ..] = path.as_slice() else {
+                continue;
+            };
+            if first == "crate" || first.starts_with("laravel") || first == "redhaven_tenant" {
+                broken.push(format!("src/{module}.rs:{line} uses `{}`", path.join("::")));
+            }
+        }
+    }
+    broken.dedup();
+
+    assert!(
+        broken.is_empty(),
+        "\n{}\nThe parsers and the SSH client know nothing of runs, tenants, or the framework. \
+         `src/source.rs` passes each what it needs, as plain values, and turns what it returns \
+         into `Records`. Move the code that needs the rest of the crate to src/source.rs.\n",
+        broken.join("\n"),
+    );
+}
+
+#[test]
+fn each_member_of_the_workspace_is_never_published() {
     let root = manifest(".");
     let members = root
         .lines()
@@ -537,7 +456,6 @@ fn each_member_outside_crates_is_never_published() {
         .trim_matches(['[', ']'])
         .split(',')
         .map(|member| member.trim().trim_matches('"'))
-        .filter(|member| !member.starts_with("crates/"))
     {
         if !manifest(member)
             .lines()
@@ -549,9 +467,9 @@ fn each_member_outside_crates_is_never_published() {
 
     assert!(
         broken.is_empty(),
-        "\n{} can be published. A member of the workspace outside crates/ holds tests or tools, \
-         and `cargo publish --workspace` would publish it beside `redhaven-conveyance`. Give its \
-         `[package]` the line `publish = false`, or move a library crate to crates/.\n",
+        "\n{} can be published. A member of the workspace holds tests or tools, and \
+         `cargo publish --workspace` would publish it beside `redhaven-conveyance`. Give its \
+         `[package]` the line `publish = false`. Code of the library goes in a module of src/.\n",
         broken.join(", "),
     );
 }
@@ -681,91 +599,15 @@ fn files() -> Vec<(String, String)> {
     files
 }
 
-/// Each file of the library crates, as `src/lib.rs`, with its text.
+/// Each file of the library, as `src/lib.rs`, with its text.
 fn library_files() -> Vec<(String, String)> {
-    let crates = crates()
-        .into_iter()
-        .map(|krate| (format!("crates/{}/src/lib.rs", krate.folder), krate.lib));
     files()
         .into_iter()
         .map(|(module, text)| (format!("src/{module}.rs"), text))
-        .chain(crates)
         .collect()
 }
 
-/// A crate of `crates/`.
-struct Crate {
-    folder: String,
-    name: String,
-    /// The names in the `[dependencies]` table of its `Cargo.toml`.
-    dependencies: Vec<String>,
-    /// The `description` of its `Cargo.toml`.
-    description: String,
-    /// Its `README.md`, if it has one.
-    readme: Option<String>,
-    lib: String,
-}
-
-/// Each crate of `crates/`, or none before the folder exists. Its code is in `src/lib.rs` alone.
-fn crates() -> Vec<Crate> {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/crates");
-    let mut crates = Vec::new();
-    let Ok(entries) = fs::read_dir(root) else {
-        return crates;
-    };
-    for entry in entries {
-        let path = entry.expect("crates/ is readable").path();
-        let folder = path
-            .file_name()
-            .expect("a folder")
-            .to_string_lossy()
-            .into_owned();
-        let manifest = fs::read_to_string(path.join("Cargo.toml"))
-            .unwrap_or_else(|_| panic!("crates/{folder}/Cargo.toml is readable"));
-        let sources: Vec<_> = fs::read_dir(path.join("src"))
-            .unwrap_or_else(|_| panic!("crates/{folder}/src is readable"))
-            .map(|entry| entry.expect("a file").file_name())
-            .collect();
-        assert_eq!(
-            sources,
-            ["lib.rs"],
-            "crates/{folder}/src has more files than lib.rs. The rules of tests/architecture.rs \
-             read lib.rs alone. Keep the crate in one file, or teach `crates()` to read the others."
-        );
-        let lib = fs::read_to_string(path.join("src/lib.rs")).expect("lib.rs is readable");
-        let name = manifest
-            .lines()
-            .find_map(|line| line.strip_prefix("name = \""))
-            .and_then(|name| name.strip_suffix('"'))
-            .unwrap_or_else(|| panic!("crates/{folder}/Cargo.toml has a name"))
-            .to_owned();
-        let dependencies = manifest
-            .split("\n[")
-            .find_map(|table| table.strip_prefix("dependencies]"))
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| line.split_once('=').map(|(name, _)| name.trim().to_owned()))
-            .collect();
-        let description = manifest
-            .lines()
-            .find_map(|line| line.strip_prefix("description = \""))
-            .and_then(|description| description.strip_suffix('"'))
-            .unwrap_or_default()
-            .to_owned();
-        let readme = fs::read_to_string(path.join("README.md")).ok();
-        crates.push(Crate {
-            folder,
-            name,
-            dependencies,
-            description,
-            readme,
-            lib,
-        });
-    }
-    crates
-}
-
-/// Each `//` comment of the library crates, as `src/lib.rs:12`. A doc comment doesn't count,
+/// Each `//` comment of the library, as `src/lib.rs:12`. A doc comment doesn't count,
 /// and neither does `//` in a string.
 fn comments() -> Vec<String> {
     let mut found = Vec::new();

@@ -5,12 +5,12 @@
 # The files that hold the rules of the crate, and the checks that run them. The `rules` job of CI
 # warns on a pull request that changes one, so a rule doesn't loosen in the change that breaks it.
 
-# Lints, bans, and the lint list of the library, which each crate of crates/ repeats.
+# Lints, bans, and the lint list of the library.
 /clippy.toml                  @therecluse26
 /Cargo.toml                   @therecluse26
 /src/lib.rs                   @therecluse26
 
-# The rules of the module graph, the crates, and comments. The model of a run and its `AWAITS`,
+# The rules of the module graph, the parsers, and comments. The model of a run and its `AWAITS`,
 # the oracle of runs, and the names of the deployments with Tenantry.
 /tests/architecture.rs        @therecluse26
 /tests/run_model.rs           @therecluse26

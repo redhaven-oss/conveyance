@@ -3834,16 +3834,20 @@ name = "redhaven-conveyance"
 version = "0.2.0"
 dependencies = [
  "arrow-array",
+ "arrow-schema",
+ "base64 0.22.1",
+ "bytes",
+ "calamine",
+ "chrono",
+ "csv",
  "laravel-rust",
+ "num-bigint 0.5.1",
  "parquet",
  "proc-macro2",
- "redhaven-conveyance-csv",
- "redhaven-conveyance-parquet",
- "redhaven-conveyance-rest",
- "redhaven-conveyance-sftp",
  "redhaven-conveyance-test-sftp",
- "redhaven-conveyance-xlsx",
  "redhaven-tenant",
+ "russh",
+ "russh-sftp",
  "rust_xlsxwriter",
  "serde",
  "serde_json",
@@ -3855,27 +3859,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "redhaven-conveyance-csv"
-version = "0.2.0"
-dependencies = [
- "csv",
-]
-
-[[package]]
-name = "redhaven-conveyance-parquet"
-version = "0.2.0"
-dependencies = [
- "arrow-array",
- "arrow-schema",
- "base64 0.22.1",
- "bytes",
- "chrono",
- "num-bigint 0.5.1",
- "parquet",
- "serde_json",
-]
-
-[[package]]
 name = "redhaven-conveyance-prototypes"
 version = "0.2.0"
 dependencies = [
@@ -3883,24 +3866,6 @@ dependencies = [
  "redhaven-conveyance",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "redhaven-conveyance-rest"
-version = "0.2.0"
-dependencies = [
- "serde_json",
-]
-
-[[package]]
-name = "redhaven-conveyance-sftp"
-version = "0.2.0"
-dependencies = [
- "redhaven-conveyance-test-sftp",
- "russh",
- "russh-sftp",
- "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -3923,14 +3888,6 @@ dependencies = [
  "redhaven-tenantry",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "redhaven-conveyance-xlsx"
-version = "0.2.0"
-dependencies = [
- "calamine",
- "rust_xlsxwriter",
 ]
 
 [[package]]

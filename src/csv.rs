@@ -1,88 +1,21 @@
-//! Internal to `redhaven-conveyance`, and not for direct use. An application adds
-//! `redhaven-conveyance`, and it brings this crate with it.
-//!
-//! Reads the records of a CSV text from a byte position. A page holds the header row, the records
-//! after the position, and the position after the last record. So a run that stops resumes at
-//! the position of its checkpoint, and reads each record once.
-//!
-//! The crate knows nothing of runs, tenants, or the framework. So the compiler keeps the rest of
-//! `redhaven-conveyance` out of it.
-
-#![warn(
-    missing_docs,
-    unreachable_pub,
-    clippy::allow_attributes,
-    clippy::dbg_macro,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::let_underscore_must_use,
-    clippy::panic,
-    clippy::print_stderr,
-    clippy::print_stdout,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::unwrap_used
-)]
-
 use std::io::{Read, Seek, SeekFrom};
 
-/// The records of one read, from [`read`].
 #[derive(Debug, PartialEq, Eq)]
-pub struct Page {
-    /// The names of the header row, in order.
-    pub headers: Vec<String>,
-    /// The records after the position, in order, at most as many as the read asked for. A
-    /// record's values follow the order of the headers. A record can have fewer or more values
-    /// than the headers.
-    pub records: Vec<Vec<String>>,
-    /// The byte position after the last record of the page. The next read starts there.
-    pub next: u64,
-    /// The text ends after the page: a read from `next` has no records.
-    pub end: bool,
-    /// The length of the whole text, in bytes.
-    pub length: u64,
+pub(crate) struct Page {
+    pub(crate) headers: Vec<String>,
+    pub(crate) records: Vec<Vec<String>>,
+    pub(crate) next: u64,
+    pub(crate) end: bool,
+    pub(crate) length: u64,
 }
 
-/// Why a read stopped.
 #[derive(Debug)]
-pub enum Error {
-    /// A record isn't UTF-8, or the text can't be read.
-    Unreadable {
-        /// The line of the record, from 1, or 0 when the read failed before a record.
-        line: u64,
-        /// What the parser said.
-        message: String,
-    },
-    /// The position is past the end of the text, so the text is shorter than when the position
-    /// was read.
-    PastTheEnd {
-        /// The position.
-        position: u64,
-        /// The length of the text.
-        length: u64,
-    },
+pub(crate) enum Error {
+    Unreadable { line: u64, message: String },
+    PastTheEnd { position: u64, length: u64 },
 }
 
-/// Reads at most `limit` records of `text` that start at the byte position `from`. A position of 0
-/// is the first record after the header row. The header row is read each time.
-///
-/// ```
-/// use std::io::Cursor;
-///
-/// let text = "id,name\n1,Ada\n2,Grace\n3,Edsger\n";
-/// let first = redhaven_conveyance_csv::read(Cursor::new(text), 0, 2).unwrap();
-/// assert_eq!(first.records, [["1", "Ada"], ["2", "Grace"]]);
-///
-/// let rest = redhaven_conveyance_csv::read(Cursor::new(text), first.next, 2).unwrap();
-/// assert_eq!(rest.records, [["3", "Edsger"]]);
-/// assert!(rest.end);
-/// ```
-///
-/// # Errors
-///
-/// [`Error::Unreadable`] when a record isn't UTF-8 or the text can't be read, and
-/// [`Error::PastTheEnd`] when `from` is past the end of the text.
-pub fn read<R: Read + Seek>(mut text: R, from: u64, limit: usize) -> Result<Page, Error> {
+pub(crate) fn read<R: Read + Seek>(mut text: R, from: u64, limit: usize) -> Result<Page, Error> {
     let length = text
         .seek(SeekFrom::End(0))
         .and_then(|_| text.stream_position())
