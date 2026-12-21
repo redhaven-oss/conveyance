@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use laravel::db::{self, Values, col, values};
@@ -352,6 +353,9 @@ pub async fn resume<F: Feed>(feed: &F, id: Uuid) -> laravel::Result<Report> {
     span.record("attempt", progress.attempts);
     match advance(feed, &tenant, id, progress).await {
         Ok(report) => {
+            if !F::KEEPS_STAGING {
+                unstage(&tenant, id, report.read, feed.batch_size()).await?;
+            }
             span.record("read", report.read);
             span.record("written", report.written);
             span.record("rejected", report.rejected);
@@ -399,19 +403,25 @@ pub async fn prune<F: Feed>(feed: &F, older_than: Duration) -> laravel::Result<u
         )
         .get()
         .await?;
-    let size = feed.batch_size().max(1);
     let mut deleted = 0;
     for (id, fetched) in runs {
-        for from in (0..count_of(fetched)).step_by(size) {
-            deleted += db::table(STAGING)
-                .filter(
-                    col(COLUMN).eq(tenant.as_str())
-                        & col("run_id").eq(id)
-                        & col("number").le(signed(from + count(size))),
-                )
-                .delete()
-                .await?;
-        }
+        deleted += unstage(&tenant, id, count_of(fetched), feed.batch_size()).await?;
+    }
+    Ok(deleted)
+}
+
+async fn unstage(tenant: &Tenant, id: Uuid, fetched: u64, size: usize) -> laravel::Result<u64> {
+    let size = size.max(1);
+    let mut deleted = 0;
+    for from in (0..fetched).step_by(size) {
+        deleted += db::table(STAGING)
+            .filter(
+                col(COLUMN).eq(tenant.as_str())
+                    & col("run_id").eq(id)
+                    & col("number").le(signed(from + count(size))),
+            )
+            .delete()
+            .await?;
     }
     Ok(deleted)
 }
@@ -729,6 +739,7 @@ async fn apply<F: Feed>(
             Box::pin(feed.check_batch(rows, &batch)).await?
         };
         let (accepted, unchecked) = sorted::<F>(valid, results)?;
+        let accepted = last_of_each_key(feed, accepted);
         if !unchecked.is_empty() {
             moved.written -= count(unchecked.len());
             moved.rejected += count(unchecked.len());
@@ -835,6 +846,22 @@ fn sorted<F: Feed>(
         }
     }
     Ok((accepted, rejected))
+}
+
+fn last_of_each_key<F: Feed>(feed: &F, rows: Vec<F::Input>) -> Vec<F::Input> {
+    let keys: Vec<Option<String>> = rows.iter().map(|row| feed.key(row)).collect();
+    let mut last = HashMap::new();
+    for (at, key) in keys.iter().enumerate() {
+        if let Some(key) = key {
+            last.insert(key, at);
+        }
+    }
+    rows.into_iter()
+        .zip(&keys)
+        .enumerate()
+        .filter(|(at, (_, key))| key.as_ref().is_none_or(|key| last.get(key) == Some(at)))
+        .map(|(_, (row, _))| row)
+        .collect()
 }
 
 async fn finish<F: Feed>(

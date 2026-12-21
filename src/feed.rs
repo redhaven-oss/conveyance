@@ -50,14 +50,14 @@ const BATCH: usize = 500;
 ///         })
 ///     }
 ///
+///     fn key(&self, row: &CustomerInput) -> Option<String> {
+///         Some(row.external_id.clone())
+///     }
+///
 ///     async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
-///         let mut last = std::collections::BTreeMap::new();
-///         for row in rows {
-///             last.insert(row.external_id.clone(), row);
-///         }
 ///         let tenant = batch.tenant().unwrap_or_default();
-///         let rows: Vec<_> = last
-///             .into_values()
+///         let rows: Vec<_> = rows
+///             .into_iter()
 ///             .map(|row| {
 ///                 values! {
 ///                     tenant_id: tenant,
@@ -92,6 +92,14 @@ pub trait Feed: Send + Sync + 'static {
     /// whole rule.
     const CENTRAL: bool = false;
 
+    /// Whether a run keeps its staged records once it is done, as its audit trail, until a
+    /// [`prune`](crate::prune). It is `true` by default. When it is `false`, the [`resume`]
+    /// that ends a run deletes the run's staging, a batch at a time. A resume of a done run
+    /// deletes what is left, as after a stop.
+    ///
+    /// [`resume`]: crate::resume
+    const KEEPS_STAGING: bool = true;
+
     /// Where the records come from.
     type Source: Source;
 
@@ -109,11 +117,22 @@ pub trait Feed: Send + Sync + 'static {
         record.to_json()
     }
 
+    /// The key of a valid input, such as the ID of its customer. Of the rows of a batch with one
+    /// key, only the last goes to [`write`](Feed::write), so one upsert of the batch writes each
+    /// key once. By default, a row has no key, and each row goes to `write`.
+    ///
+    /// A row that a later row of its key replaced counts as written.
+    fn key(&self, row: &Self::Input) -> Option<String> {
+        let _ = row;
+        None
+    }
+
     /// Writes a batch of valid inputs to the application's models, as with a model's `upsert`.
     ///
     /// The rows are in the order of their records. Two rows of a batch can have one key, as when a
-    /// file has a customer twice. One upsert of both fails on PostgreSQL, so keep the last row of
-    /// each key, as the example of [`Feed`] does.
+    /// file has a customer twice. One upsert of both fails on PostgreSQL, so give the feed a
+    /// [`key`](Feed::key), as the example of [`Feed`] does, and the batch has the last row of each
+    /// key.
     ///
     /// It runs in the transaction that moves the run's checkpoint past the batch. So a batch that
     /// fails moves nothing, and a resume gives the same rows again. A batch is written once: a
@@ -300,7 +319,8 @@ impl Run {
         self.read
     }
 
-    /// How many valid rows the feed's write got.
+    /// How many valid rows the run wrote: those that the feed's write got, and those that a later
+    /// row of their key replaced.
     #[must_use]
     pub fn written(&self) -> u64 {
         self.written

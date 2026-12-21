@@ -14,8 +14,8 @@
 use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh::keys::ssh_key::LineEnding;
@@ -51,6 +51,7 @@ pub struct SftpServer {
     pub other_key: String,
     refusing: Arc<AtomicBool>,
     sent: Arc<AtomicU64>,
+    connections: Arc<Mutex<Connections>>,
     accept: JoinHandle<()>,
 }
 
@@ -85,6 +86,8 @@ impl SftpServer {
             refusing: Arc::clone(&refusing),
             sent: Arc::clone(&sent),
         });
+        let connections = Arc::new(Mutex::new(Connections::default()));
+        let accepted = Arc::clone(&connections);
         #[expect(
             clippy::disallowed_methods,
             reason = "the server needs no tenant: it serves files to the test"
@@ -96,15 +99,22 @@ impl SftpServer {
                     channels: HashMap::new(),
                 };
                 let config = Arc::clone(&config);
+                let running = Arc::clone(&accepted);
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "the server needs no tenant: it serves files to the test"
                 )]
-                tokio::spawn(async move {
+                let task = tokio::spawn(async move {
                     if let Ok(session) = russh::server::run_stream(config, socket, handler).await {
+                        if let Ok(mut running) = running.lock() {
+                            running.handles.push(session.handle());
+                        }
                         session.await.ok();
                     }
                 });
+                if let Ok(mut accepted) = accepted.lock() {
+                    accepted.tasks.push(task);
+                }
             }
         });
 
@@ -123,7 +133,30 @@ impl SftpServer {
             other_key: openssh(&other),
             refusing,
             sent,
+            connections,
             accept,
+        }
+    }
+
+    /// Drops each connection that the server has, as a server that restarts does, and returns
+    /// once each has ended. The server takes new connections.
+    pub async fn disconnect(&self) {
+        let Connections { handles, tasks } = self
+            .connections
+            .lock()
+            .map_or_default(|mut connections| std::mem::take(&mut *connections));
+        for handle in handles {
+            handle
+                .disconnect(
+                    russh::Disconnect::ByApplication,
+                    "the server restarts".to_owned(),
+                    String::new(),
+                )
+                .await
+                .ok();
+        }
+        for task in tasks {
+            task.await.ok();
         }
     }
 
@@ -154,6 +187,13 @@ fn openssh(key: &PrivateKey) -> String {
     key.to_openssh(LineEnding::LF)
         .expect("a private key has an OpenSSH form")
         .to_string()
+}
+
+/// The connections of the server: the handle of each session, and the task that runs it.
+#[derive(Default)]
+struct Connections {
+    handles: Vec<russh::server::Handle>,
+    tasks: Vec<JoinHandle<()>>,
 }
 
 struct Shared {
