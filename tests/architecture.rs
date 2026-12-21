@@ -61,8 +61,9 @@ const SURFACES: [(&str, &[&str], &str); 19] = [
     (
         "laravel::http::client",
         &["source"],
-        "Only `src/source.rs` sends HTTP requests, for the pages of a `Rest` source. Add what you \
-         need to `Rest`, and give the other modules its `Records`.",
+        "Only `src/source.rs` sends HTTP requests: for the pages of a `Rest` source, and for the \
+         ranges of a file on a disk. Add what you need to `Rest` or `Ranged`, and give the other \
+         modules its `Records`.",
     ),
     (
         "laravel::validation",
@@ -93,8 +94,9 @@ const SURFACES: [(&str, &[&str], &str); 19] = [
     (
         "laravel::storage",
         &["source"],
-        "Only `src/source.rs` reaches the application's storage: it copies the file of a source on \
-         a disk. Add what you need to its `Stored`, and give the other modules its `Records`.",
+        "Only `src/source.rs` reaches the application's storage: it signs a URL of the file of a \
+         source on a disk, or copies it. Add what you need to its `Stored`, and give the other \
+         modules its `Records`.",
     ),
     (
         "laravel::config::filesystems::LocalDisk",
