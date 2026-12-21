@@ -309,7 +309,7 @@ async fn a_resume_after_a_file_on_an_sftp_server_changed_stops_the_run() -> lara
     served.write("customers.csv", CUSTOMERS, 1_700_000_000);
     let feed = ImportFrom::of(Csv::sftp(&served.sftp(), "customers.csv"));
     let id = start(&feed).await?;
-    outage(5, false);
+    outage(6, false);
     let stopped = resume(&feed, id)
         .await
         .expect_err("the outage stops the run after its first batch");

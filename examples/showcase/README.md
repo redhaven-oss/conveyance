@@ -12,13 +12,13 @@ cargo run -- migrate
 cargo run -- customers:import storage/imports/customers.csv
 ```
 
-The command prints `Run …: 6 records, 3 written, 3 in the quarantine.`. To start a run over HTTP, run the server and a queue worker:
+The command prints `Run …: 6 records, 3 written, 3 in the quarantine.`. To start a run over HTTP, run the server and a queue worker. The status of a run needs the token of `IMPORTS_TOKEN` in `.env`:
 
 ```sh
 cargo run -- serve
 cargo run -- queue:work
 curl -X POST localhost:8000/api/imports -H 'Content-Type: application/json' -d '{"file":"customers.csv"}'
-curl localhost:8000/api/imports/<run>
+curl localhost:8000/api/imports/runs/<run> -H 'Authorization: Bearer change-me'
 curl localhost:8000/api/imports/<run>/quarantine
 ```
 
@@ -44,6 +44,7 @@ The tests run on SQLite. `CONVEYANCE_TEST_DATABASE` names another database, as f
 | The three tables, from `create_tables!` | `database/migrations/2026_12_19_000000_create_conveyance_tables.rs` |
 | `start`, then the queued job of `resume_job!`, which calls `resume` | `src/http/mod.rs`, `start`, and `src/jobs/mod.rs`, `ResumeImport` |
 | `run` in a command, and its `Report` | `src/console/mod.rs` |
-| The audit trail of a run, in `conveyance_runs` | `src/http/mod.rs`, `show` |
+| The status of a run, at the route of `StatusRoute` | `src/app.rs`, `with_providers` |
+| The middleware that authorizes the route | `src/http/mod.rs`, `ensure_imports_token` |
 | The quarantine, with each record's errors | `src/http/mod.rs`, `quarantine` |
 | A run that a test drives: the faked queue, then the job | `tests/imports.rs` |

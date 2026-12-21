@@ -1,13 +1,21 @@
 use laravel::Application;
 use laravel::foundation::ApplicationBuilder;
+use redhaven_conveyance::StatusRoute;
 
-use crate::{console, routes};
+use crate::feeds::ImportCustomers;
+use crate::{console, http, routes};
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .with_migrations(migrations())
+        .with_providers(|providers| {
+            providers.add(StatusRoute::<ImportCustomers>::at(
+                "/imports",
+                http::ensure_imports_token,
+            ));
+        })
         .with_commands(|commands, _| {
             commands.add::<console::ImportCustomers>();
         })

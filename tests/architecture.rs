@@ -9,9 +9,9 @@ use syn::visit::{self, Visit};
 use syn::{Item, UseTree};
 
 /// The modules of `src/`, from the bottom layer up. A module uses only the modules below it.
-const LAYERS: [&str; 13] = [
+const LAYERS: [&str; 14] = [
     "csv", "xlsx", "parquet", "sftp", "rest", "record", "error", "source", "input", "feed",
-    "tenant", "run", "job",
+    "tenant", "run", "job", "route",
 ];
 
 /// The parsers and the SSH client: the modules that know nothing of runs, tenants, or the
@@ -20,7 +20,7 @@ const PARSERS: [&str; 5] = ["csv", "xlsx", "parquet", "sftp", "rest"];
 
 /// The framework's surfaces and the parsers, with the only modules that use each one,
 /// and what the others do instead. A path is on the longest surface that it starts with.
-const SURFACES: [(&str, &[&str], &str); 16] = [
+const SURFACES: [(&str, &[&str], &str); 19] = [
     (
         "crate::csv",
         &["source"],
@@ -86,9 +86,9 @@ const SURFACES: [(&str, &[&str], &str); 16] = [
          tenant. The application's job carries the tenant with the tenancy package's middleware.",
     ),
     (
-        "redhaven_tenant",
+        "redhaven_tenant_contract",
         &["tenant"],
-        "Only `src/tenant.rs` reads `redhaven-tenant`: where the work is, and whether the program \
+        "Only `src/tenant.rs` reads `redhaven-tenant-contract`: where the work is, and whether the program \
          has a tenancy package. Add what you need to it, and give the other modules its `Tenant`.",
     ),
     (
@@ -117,6 +117,25 @@ const SURFACES: [(&str, &[&str], &str); 16] = [
         "Only `src/tenant.rs` reads the framework's context: it looks for an older Tenantry only \
          inside an application. Other modules call helpers of the framework, which find the \
          context themselves.",
+    ),
+    (
+        "laravel::routing",
+        &["route"],
+        "Only `src/route.rs` registers a route: the route of a run's status, which the \
+         application turns on. A run never answers a request. Add what you need to `StatusRoute` \
+         or `show_status`.",
+    ),
+    (
+        "laravel::http",
+        &["route"],
+        "Only `src/route.rs` answers a request, with the JSON of a run's status. Add what you need \
+         to `show_status`, and give the other modules plain values.",
+    ),
+    (
+        "laravel::foundation",
+        &["route"],
+        "Only `src/route.rs` plugs into the application, with `StatusRoute`, a provider that the \
+         application adds. Conveyance has no provider of its own that the application must add.",
     ),
     (
         "laravel_database",
@@ -267,9 +286,9 @@ fn src_never_enters_a_scope() {
     let mut found = Vec::new();
     for (module, paths) in &Source::read().modules {
         for (path, line) in paths {
-            let enters = path
-                .windows(2)
-                .any(|pair| pair[0] == "redhaven_tenant" && (pair[1] == "enter" || pair[1] == "*"));
+            let enters = path.windows(2).any(|pair| {
+                pair[0] == "redhaven_tenant_contract" && (pair[1] == "enter" || pair[1] == "*")
+            });
             if enters {
                 found.push(format!(
                     "src/{module}.rs:{line} names `{}`",
@@ -282,7 +301,7 @@ fn src_never_enters_a_scope() {
 
     assert!(
         found.is_empty(),
-        "\n{}\nOnly a tenancy package enters a scope of `redhaven-tenant`, and a glob `use` of it \
+        "\n{}\nOnly a tenancy package enters a scope of `redhaven-tenant-contract`, and a glob `use` of it \
          brings `enter` in. Conveyance reads the scope that the caller is in, with \
          `Tenant::of` in src/tenant.rs. Work that must go on later is a queued job of the \
          application, which the tenancy package's middleware runs in the tenant, such as \
@@ -411,7 +430,7 @@ fn the_published_crate_never_depends_on_tenantry() {
     assert!(
         broken.is_empty(),
         "\nThe manifest of `redhaven-conveyance` names Tenantry:\n{}\nConveyance depends on \
-         `redhaven-tenant` alone, in each section, `[dev-dependencies]` too, so an application \
+         `redhaven-tenant-contract` alone, in each section, `[dev-dependencies]` too, so an application \
          chooses its tenancy package. Put a test that needs Tenantry in `with-tenantry/`, which \
          is never published, and remove the line.\n",
         broken.join("\n"),
@@ -430,7 +449,10 @@ fn the_parsers_keep_the_framework_out() {
             let [first, _, ..] = path.as_slice() else {
                 continue;
             };
-            if first == "crate" || first.starts_with("laravel") || first == "redhaven_tenant" {
+            if first == "crate"
+                || first.starts_with("laravel")
+                || first == "redhaven_tenant_contract"
+            {
                 broken.push(format!("src/{module}.rs:{line} uses `{}`", path.join("::")));
             }
         }

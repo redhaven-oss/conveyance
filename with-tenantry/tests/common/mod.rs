@@ -7,14 +7,14 @@ use laravel::db::{self, Connection, Driver, Values, values};
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
 use redhaven_conveyance::{Batch, Csv, Feed, Record};
-use redhaven_tenant::TenantTable;
+use redhaven_tenant_contract::TenantTable;
 use redhaven_tenantry::TenantId;
 use serde_json::{Value, json};
 
 laravel::db::migrations!(pub fn app_migrations = "tests/migrations/app");
 redhaven_tenantry::tenant_migrations!(pub fn tenant_migrations = "tests/migrations/tenant");
 
-redhaven_tenant::tenant_table!(TenantTable::new("customers", "tenant_id"));
+redhaven_tenant_contract::tenant_table!(TenantTable::new("customers", "tenant_id"));
 
 /// The input of a customer: what a record of the customers' CSV fills.
 #[laravel::input]

@@ -10,8 +10,8 @@ use laravel::http::StatusCode;
 use laravel::http::client::{self, Request};
 use laravel::validation::InvalidInput;
 use redhaven_conveyance::{
-    Batch, Csv, Error, Feed, Mapped, Parquet, Record, Records, Source, Xlsx, prune, resume, run,
-    start,
+    Batch, Csv, Error, Feed, Mapped, Parquet, Record, Records, Source, State, Xlsx, prune, resume,
+    run, start, status,
 };
 
 #[laravel::test(app = common::create)]
@@ -190,7 +190,9 @@ async fn an_outage_at_any_statement_resumes_with_each_record_applied_once() -> l
         }
         stopped += errors.len();
         assert_eq!(counts(&report), (6, 3, 3), "{tenant_id}");
-        let claimed = errors.len() - usize::from(at == 0) - after_the_end;
+        // An error at the first two statements, the read of the run's status and the claim,
+        // stops the attempt before it claims the run.
+        let claimed = errors.len() - usize::from(at <= 1) - after_the_end;
         assert_eq!(
             report.attempts,
             1 + u64::try_from(claimed).unwrap(),
@@ -220,7 +222,7 @@ async fn a_failed_attempt_keeps_its_error_until_the_run_is_done() -> laravel::Re
     let feed = ImportCustomers::of(CUSTOMERS);
     let id = start(&feed).await?;
     let other = start(&feed).await?;
-    outage(4, false);
+    outage(5, false);
 
     let error = resume(&feed, id)
         .await
@@ -244,6 +246,169 @@ async fn a_failed_attempt_keeps_its_error_until_the_run_is_done() -> laravel::Re
     assert_eq!(counts(&report), (6, 3, 3));
     assert_eq!(report.attempts, 2);
     assert_eq!(row(id).await?, Some(("done".to_owned(), None)));
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_status_read_gives_a_pending_run_then_the_report_of_the_done_run() -> laravel::Result<()>
+{
+    let feed = ImportCustomers::of(CUSTOMERS);
+    let id = start(&feed).await?;
+
+    let pending = status::<ImportCustomers>(id).await?.expect("the run");
+    let report = resume(&feed, id).await?;
+    let done = status::<ImportCustomers>(id).await?.expect("the run");
+
+    assert_eq!(pending.state, State::Pending);
+    assert_eq!(
+        (counts(&pending.report), pending.report.attempts),
+        ((0, 0, 0), 0)
+    );
+    assert_eq!(pending.finished_at, None);
+    assert_eq!(done.state, State::Done);
+    assert_eq!(done.report, report);
+    assert_eq!(done.error, None);
+    assert!(done.started_at <= done.updated_at);
+    assert_eq!(done.finished_at, Some(done.updated_at));
+    Ok(())
+}
+
+/// The customers' import, whose write fails from the record `from` on.
+struct FailsFrom {
+    from: u64,
+}
+
+impl Feed for FailsFrom {
+    const NAME: &'static str = "customers";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::text(CUSTOMERS)
+    }
+
+    fn input(&self, record: &Record) -> serde_json::Value {
+        ImportCustomers::of(CUSTOMERS).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        if batch.first() >= self.from {
+            return Err(Outage.into());
+        }
+        write_customers(rows, batch).await
+    }
+
+    fn batch_size(&self) -> usize {
+        2
+    }
+}
+
+/// Each column of the run's row that a run changes.
+async fn row_of(id: laravel::str::Uuid) -> laravel::Result<Option<RunRow>> {
+    db::table("conveyance_runs")
+        .select([
+            "status",
+            "cursor",
+            "exhausted",
+            "fetched",
+            "applied",
+            "written",
+            "rejected",
+            "attempts",
+            "error",
+            "started_at",
+            "updated_at",
+            "finished_at",
+        ])
+        .filter(col("id").eq(id))
+        .first()
+        .await
+}
+
+type RunRow = (
+    String,
+    Option<String>,
+    bool,
+    i64,
+    i64,
+    i64,
+    i64,
+    i64,
+    Option<String>,
+    laravel::time::Timestamp,
+    laravel::time::Timestamp,
+    Option<laravel::time::Timestamp>,
+);
+
+#[laravel::test(app = common::create)]
+async fn a_failed_run_reads_as_failed_with_its_committed_batches_and_its_error_and_stays_as_it_is()
+-> laravel::Result<()> {
+    let feed = FailsFrom { from: 5 };
+    let id = start(&feed).await?;
+    let _ = resume(&feed, id).await.expect_err("the write fails");
+    let before = row_of(id).await?;
+    let attempts = attempts();
+
+    let failed = status::<FailsFrom>(id).await?.expect("the run");
+
+    assert_eq!(failed.state, State::Failed);
+    assert_eq!(
+        (counts(&failed.report), failed.report.attempts),
+        ((6, 2, 2), 1)
+    );
+    assert_eq!(
+        failed.error.as_deref(),
+        Some("the test stopped this statement")
+    );
+    assert_eq!(failed.finished_at, None);
+    let statements = attempts.lock().unwrap().clone();
+    assert_eq!(statements.len(), 1, "{statements:?}");
+    assert!(statements[0].starts_with("select "), "{statements:?}");
+    assert_eq!(row_of(id).await?, before);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_crashed_run_reads_as_running_with_its_committed_batches() -> laravel::Result<()> {
+    let feed = ImportCustomers::of(CUSTOMERS);
+    let id = start(&feed).await?;
+    let outages = outage(8, true);
+    let _ = resume(&feed, id)
+        .await
+        .expect_err("the outage stops the attempt");
+    outages.end();
+
+    let crashed = status::<ImportCustomers>(id).await?.expect("the run");
+
+    let (status, _, _, fetched, applied, written, rejected, attempts, error, _, _, _) =
+        row_of(id).await?.expect("the row");
+    assert_eq!((status.as_str(), error), ("running", None));
+    assert!(applied > 0, "a batch was committed");
+    assert_eq!(crashed.state, State::Running);
+    assert_eq!(crashed.error, None);
+    let signed = |count: u64| i64::try_from(count).unwrap();
+    assert_eq!(
+        (
+            signed(crashed.report.read),
+            signed(crashed.report.written),
+            signed(crashed.report.rejected),
+            signed(crashed.report.attempts)
+        ),
+        (fetched, written, rejected, attempts)
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_status_read_of_another_feed_or_an_unknown_id_is_no_run() -> laravel::Result<()> {
+    let id = start(&ImportCustomers::of(CUSTOMERS)).await?;
+
+    assert_eq!(status::<ImportPlans>(id).await?, None);
+    assert_eq!(
+        status::<ImportCustomers>(laravel::str::uuid7()).await?,
+        None
+    );
+    assert!(status::<ImportCustomers>(id).await?.is_some());
     Ok(())
 }
 
@@ -358,7 +523,7 @@ async fn a_run_reads_a_file_and_stops_when_the_file_changed() -> laravel::Result
     let path = file("changing", CUSTOMERS);
     let feed = ImportFile { path: path.clone() };
     let id = start(&feed).await?;
-    outage(5, false);
+    outage(6, false);
     let stopped = resume(&feed, id)
         .await
         .expect_err("the outage stops the run after its first batch");
@@ -385,7 +550,7 @@ async fn a_run_stops_when_one_byte_of_its_file_changed_in_place() -> laravel::Re
         .set_modified(read)?;
     let feed = ImportFile { path: path.clone() };
     let id = start(&feed).await?;
-    outage(5, false);
+    outage(6, false);
     let stopped = resume(&feed, id)
         .await
         .expect_err("the outage stops the run after its first batch");
@@ -539,7 +704,7 @@ async fn a_run_of_a_workbook_stops_when_the_file_changed() -> laravel::Result<()
         batch: 2,
     };
     let id = start(&feed).await?;
-    outage(5, false);
+    outage(6, false);
     let stopped = resume(&feed, id)
         .await
         .expect_err("the outage stops the run after its first batch");
@@ -791,7 +956,7 @@ async fn a_run_of_a_parquet_file_stops_when_the_file_changed() -> laravel::Resul
         batch: 2,
     };
     let id = start(&feed).await?;
-    outage(5, false);
+    outage(6, false);
     let stopped = resume(&feed, id)
         .await
         .expect_err("the outage stops the run after its first batch");
@@ -960,7 +1125,7 @@ async fn a_resume_after_a_file_on_a_disk_changed_stops_the_run() -> laravel::Res
     disk.put("imports/customers.csv", CUSTOMERS).await?;
     let feed = ImportFrom::of(Csv::disk("local", "imports/customers.csv"));
     let id = start(&feed).await?;
-    outage(5, false);
+    outage(6, false);
     let stopped = resume(&feed, id)
         .await
         .expect_err("the outage stops the run after its first batch");

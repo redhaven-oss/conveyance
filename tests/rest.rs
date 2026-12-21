@@ -241,7 +241,7 @@ async fn a_crash_between_pages_resumes_at_the_next_page() -> laravel::Result<()>
     let http = api(&failures);
     let feed = ImportFrom { source: numbered() };
     let id = start(&feed).await?;
-    let outages = outage(10, true);
+    let outages = outage(11, true);
 
     let crashed = resume(&feed, id)
         .await

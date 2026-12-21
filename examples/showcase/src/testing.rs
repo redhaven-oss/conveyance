@@ -18,6 +18,7 @@ pub fn create() -> Application {
             ("APP_URL", "http://localhost"),
             ("CACHE_STORE", "memory"),
             ("QUEUE_CONNECTION", "sync"),
+            ("IMPORTS_TOKEN", "test-token"),
         ])
         .refresh_database()
         .create()

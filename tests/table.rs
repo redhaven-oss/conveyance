@@ -98,7 +98,7 @@ async fn a_crash_resumes_after_the_last_key_and_reads_the_rows_added_after_it()
     insert_customers().await?;
     let feed = ImportFrom(Table::on("app", "legacy_customers"));
     let id = start(&feed).await?;
-    let outages = outage(5, true);
+    let outages = outage(6, true);
 
     let crashed = resume(&feed, id)
         .await

@@ -1,5 +1,6 @@
 //! A request starts a run of the customers' import, and the application's job resumes it. The
-//! run's audit trail and its quarantine answer at `/api/imports/{run}`.
+//! run's status answers at `/api/imports/runs/{run}`, the route of Conveyance's `StatusRoute`,
+//! with the imports' token, and its quarantine at `/api/imports/{run}/quarantine`.
 
 use app::jobs::ResumeImport;
 use laravel::db;
@@ -20,7 +21,8 @@ async fn a_request_starts_an_import_and_its_job_runs_it(app: Application) -> lar
     let run = body["run"].as_str().expect("the run's ID").to_owned();
     queue.assert_pushed_times::<ResumeImport>(1);
     let pending: Value = app
-        .get(format!("/api/imports/{run}"))
+        .get(format!("/api/imports/runs/{run}"))
+        .header("authorization", "Bearer test-token")
         .await
         .assert_ok()
         .json();
@@ -31,7 +33,8 @@ async fn a_request_starts_an_import_and_its_job_runs_it(app: Application) -> lar
     }
 
     let done: Value = app
-        .get(format!("/api/imports/{run}"))
+        .get(format!("/api/imports/runs/{run}"))
+        .header("authorization", "Bearer test-token")
         .await
         .assert_ok()
         .json();
@@ -93,7 +96,8 @@ async fn the_command_runs_an_import_to_its_end(app: Application) -> laravel::Res
 async fn an_unknown_run_is_404_and_a_path_outside_the_imports_is_422(app: Application) {
     let id = laravel::str::uuid7();
 
-    app.get(format!("/api/imports/{id}"))
+    app.get(format!("/api/imports/runs/{id}"))
+        .header("authorization", "Bearer test-token")
         .await
         .assert_status(404);
     app.post("/api/imports")
@@ -104,4 +108,25 @@ async fn an_unknown_run_is_404_and_a_path_outside_the_imports_is_422(app: Applic
         .json(json!({}))
         .await
         .assert_status(422);
+}
+
+#[laravel::test]
+async fn the_status_of_a_run_needs_the_imports_token(app: Application) -> laravel::Result<()> {
+    let run = redhaven_conveyance::start(&app::feeds::ImportCustomers {
+        path: "customers.csv".to_owned(),
+    })
+    .await?;
+
+    app.get(format!("/api/imports/runs/{run}"))
+        .await
+        .assert_status(403);
+    app.get(format!("/api/imports/runs/{run}"))
+        .header("authorization", "Bearer wrong")
+        .await
+        .assert_status(403);
+    app.get(format!("/api/imports/runs/{run}"))
+        .header("authorization", "Bearer test-token")
+        .await
+        .assert_ok();
+    Ok(())
 }

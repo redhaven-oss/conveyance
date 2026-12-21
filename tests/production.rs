@@ -120,7 +120,7 @@ async fn a_worker_that_stops_leaves_the_run_to_the_next_one() {
                 batch: 5,
             };
             let id = start(&feed).await?;
-            let stopped = common::outage(9, true);
+            let stopped = common::outage(10, true);
 
             let error = resume(&feed, id).await.expect_err("the outage stops it");
             stopped.end();

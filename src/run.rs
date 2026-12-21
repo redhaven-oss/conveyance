@@ -3,7 +3,11 @@ use std::time::Duration;
 
 use laravel::db::{self, Values, col, values};
 use laravel::str::Uuid;
+use laravel::time::Timestamp;
+use serde::Serialize;
 use serde_json::Value;
+use tracing::Span;
+use tracing::field::Empty;
 
 use crate::error::Error;
 use crate::feed::{Batch, Feed, Run};
@@ -48,7 +52,7 @@ const LONGEST_ERROR: usize = 2_000;
 /// `conveyance_quarantine` holds each record that its input rejected, with its errors.
 ///
 /// Conveyance names the three tables and their column `tenant_id` to the tenancy package, through
-/// `redhaven-tenant`. So the tenancy package deletes the rows of a tenant that it deletes. The
+/// `redhaven-tenant-contract`. So the tenancy package deletes the rows of a tenant that it deletes. The
 /// [crate docs](crate#tenants) say where the migration goes with a tenancy package.
 ///
 /// The tables this macro creates never change. A later release that changes them adds a macro of
@@ -124,7 +128,7 @@ macro_rules! create_tables {
 }
 
 /// What a run did, from [`run`], [`start`], or [`resume`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct Report {
     /// The run's ID.
@@ -137,6 +141,66 @@ pub struct Report {
     pub rejected: u64,
     /// How many times a call claimed the run, this one too.
     pub attempts: u64,
+}
+
+/// What the row of a run says now, from [`status`].
+///
+/// Its JSON, which [`show_status`](crate::show_status) answers with, has `status`, the fields of
+/// its [`Report`], and the three times in RFC 3339, such as `"2026-12-21T09:30:00Z"`:
+///
+/// ```json
+/// {
+///   "status": "failed",
+///   "run": "019b4f3e-7a10-7c3e-9d2a-5b6c7d8e9f01",
+///   "read": 6,
+///   "written": 2,
+///   "rejected": 2,
+///   "attempts": 1,
+///   "started_at": "2026-12-21T09:30:00Z",
+///   "updated_at": "2026-12-21T09:30:02Z",
+///   "finished_at": null
+/// }
+/// ```
+///
+/// It leaves out `error`, which can quote the values of a record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct Status {
+    /// Where the run is.
+    #[serde(rename = "status")]
+    pub state: State,
+    /// The counts of the run's committed batches. A run that is done has the counts of the
+    /// report that [`resume`] returned.
+    #[serde(flatten)]
+    pub report: Report,
+    /// The error of the last attempt that failed, or `None`. A run that is done has none.
+    ///
+    /// It can quote the values of a record, which are tenant data, so the JSON leaves it out.
+    #[serde(skip)]
+    pub error: Option<String>,
+    /// When [`start`] made the run.
+    pub started_at: Timestamp,
+    /// When the run last changed.
+    pub updated_at: Timestamp,
+    /// When the run was done, or `None`.
+    pub finished_at: Option<Timestamp>,
+}
+
+/// Where a run is, in the column `status` of `conveyance_runs`. Its JSON is the column's text,
+/// such as `"done"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum State {
+    /// [`start`] made the run, and no call has claimed it yet.
+    Pending,
+    /// An attempt claimed the run. It still runs, or it stopped without an error, as when its
+    /// worker crashed.
+    Running,
+    /// The last attempt stopped with an error. A resume goes on from the checkpoint.
+    Failed,
+    /// The run applied each record of its source, and its feed's `finish` ran.
+    Done,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,8 +266,8 @@ pub async fn run<F: Feed>(feed: &F) -> laravel::Result<Report> {
 ///
 /// [`Error::InvalidName`], an error of the tenant, such as [`Error::Outside`], or the database's
 /// error.
-pub async fn start<F: Feed>(feed: &F) -> laravel::Result<Uuid> {
-    let tenant = check::<F>(feed)?;
+pub async fn start<F: Feed>(_: &F) -> laravel::Result<Uuid> {
+    let tenant = check::<F>()?;
     let id = laravel::str::uuid7();
     let now = laravel::now().timestamp();
     db::table(RUNS)
@@ -243,16 +307,64 @@ pub async fn start<F: Feed>(feed: &F) -> laravel::Result<Uuid> {
 /// [`Error::UnknownRun`], [`Error::InvalidName`], an error of the tenant, such as
 /// [`Error::Outside`], the error of the source or of the feed's write, or the database's error.
 /// The run keeps its checkpoint, and its `error` and `status` say what failed.
+///
+/// # Tracing
+///
+/// Each call is a `tracing` span, `conveyance.run`, with the fields `feed`, `run`, and `tenant`,
+/// the run's tenant, which a run of no tenant leaves out. At its end, the span has the run's
+/// `attempt`, its counts `read`, `written`, and `rejected`, and `status`: `done`, or `failed` with
+/// `otel.status_code` set to `error`. The span holds no error and no value of a record, since
+/// both can quote tenant data.
+///
+/// Its events, each with a `name` and the fields after it:
+///
+/// - `conveyance.retry`, `attempt`, `applied`: the call claimed a run whose last attempt failed.
+/// - `conveyance.resume`, `attempt`, `applied`: the call claimed a run that an earlier attempt
+///   claimed and never ended, as when its worker crashed. A second worker of the same run sees
+///   the same.
+/// - `conveyance.quarantine`, at the `debug` level, `number`, `fields`: a record went to the
+///   quarantine. `number` is its number in the source, and `fields` the names of the fields with
+///   errors, after a comma.
+/// - `conveyance.batch`, `first`, `records`, `written`, `rejected`: the run committed a batch.
+///   `first` is the number of its first record, and the counts are the batch's.
+/// - `conveyance.done`, `read`, `written`, `rejected`: the call ended the run.
+#[tracing::instrument(
+    name = "conveyance.run",
+    skip_all,
+    fields(
+        feed = F::NAME,
+        run = %id,
+        tenant = Empty,
+        attempt = Empty,
+        read = Empty,
+        written = Empty,
+        rejected = Empty,
+        status = Empty,
+        otel.status_code = Empty,
+    )
+)]
 pub async fn resume<F: Feed>(feed: &F, id: Uuid) -> laravel::Result<Report> {
-    let tenant = check::<F>(feed)?;
+    let tenant = check::<F>()?;
+    let span = Span::current();
+    if let Some(tenant) = tenant.id() {
+        span.record("tenant", tenant);
+    }
     let progress = claim::<F>(&tenant, id).await?;
+    span.record("attempt", progress.attempts);
     match advance(feed, &tenant, id, progress).await {
-        Ok(report) if F::KEEPS_STAGING => Ok(report),
         Ok(report) => {
-            unstage(&tenant, id, report.read, feed.batch_size()).await?;
+            if !F::KEEPS_STAGING {
+                unstage(&tenant, id, report.read, feed.batch_size()).await?;
+            }
+            span.record("read", report.read);
+            span.record("written", report.written);
+            span.record("rejected", report.rejected);
+            span.record("status", "done");
             Ok(report)
         }
         Err(error) => {
+            span.record("status", "failed");
+            span.record("otel.status_code", "error");
             fail::<F>(&tenant, id, &error).await?;
             Err(error)
         }
@@ -273,7 +385,7 @@ pub async fn resume<F: Feed>(feed: &F, id: Uuid) -> laravel::Result<Report> {
 /// [`Error::InvalidName`], an error of the tenant, such as [`Error::Outside`], or the database's
 /// error. A prune that stops keeps what it deleted, and the next prune goes on.
 pub async fn prune<F: Feed>(feed: &F, older_than: Duration) -> laravel::Result<u64> {
-    let tenant = check::<F>(feed)?;
+    let tenant = check::<F>()?;
     let Ok(before) = laravel::now().timestamp().checked_sub(older_than) else {
         return Ok(0);
     };
@@ -314,7 +426,95 @@ async fn unstage(tenant: &Tenant, id: Uuid, fetched: u64, size: usize) -> larave
     Ok(deleted)
 }
 
-fn check<F: Feed>(_: &F) -> Result<Tenant, Error> {
+/// Reads the run `id` of the feed `F` in the work's tenant, and returns its status, or `None`
+/// when the tenant has no such run.
+///
+/// It reads the tenant as [`resume`] does, before any SQL. A run of another tenant or another
+/// feed is `None`, as an unknown ID is.
+///
+/// It writes nothing, and takes no lock. It never claims or resumes the run. So an application
+/// can poll a run that a queued job resumes:
+///
+/// ```no_run
+/// # use redhaven_conveyance::{Batch, Csv, Feed, State};
+/// # #[laravel::input]
+/// # struct CustomerInput { email: String }
+/// # struct ImportCustomers;
+/// # impl Feed for ImportCustomers {
+/// #     const NAME: &'static str = "customers";
+/// #     type Source = Csv;
+/// #     type Input = CustomerInput;
+/// #     fn source(&self) -> Csv { Csv::text("") }
+/// #     async fn write(&self, _: Vec<CustomerInput>, _: &Batch) -> laravel::Result<()> { Ok(()) }
+/// # }
+/// # async fn poll(run: laravel::str::Uuid) -> laravel::Result<()> {
+/// let status = redhaven_conveyance::status::<ImportCustomers>(run).await?;
+/// if let Some(status) = status.filter(|status| status.state == State::Done) {
+///     println!("{} records, {} written", status.report.read, status.report.written);
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// [`Error::InvalidName`], an error of the tenant, such as [`Error::Outside`], or the database's
+/// error.
+pub async fn status<F: Feed>(id: Uuid) -> laravel::Result<Option<Status>> {
+    type Row = (
+        String,
+        i64,
+        i64,
+        i64,
+        i64,
+        Option<String>,
+        Timestamp,
+        Timestamp,
+        Option<Timestamp>,
+    );
+    let tenant = check::<F>()?;
+    let row: Option<Row> = db::table(RUNS)
+        .select([
+            "status",
+            "fetched",
+            "written",
+            "rejected",
+            "attempts",
+            "error",
+            "started_at",
+            "updated_at",
+            "finished_at",
+        ])
+        .filter(of_the_run::<F>(&tenant, id))
+        .use_write_connection()
+        .first()
+        .await?;
+    Ok(row.map(
+        |(state, read, written, rejected, attempts, error, started_at, updated_at, finished_at)| {
+            Status {
+                state: match state.as_str() {
+                    "pending" => State::Pending,
+                    "failed" => State::Failed,
+                    "done" => State::Done,
+                    _ => State::Running,
+                },
+                report: Report {
+                    run: id,
+                    read: count_of(read),
+                    written: count_of(written),
+                    rejected: count_of(rejected),
+                    attempts: count_of(attempts),
+                },
+                error,
+                started_at,
+                updated_at,
+                finished_at,
+            }
+        },
+    ))
+}
+
+fn check<F: Feed>() -> Result<Tenant, Error> {
     let name = F::NAME.chars().count();
     if !(1..=LONGEST_NAME).contains(&name) {
         return Err(Error::InvalidName { name: F::NAME });
@@ -327,6 +527,12 @@ fn of_the_run<F: Feed>(tenant: &Tenant, id: Uuid) -> db::Condition {
 }
 
 async fn claim<F: Feed>(tenant: &Tenant, id: Uuid) -> laravel::Result<Progress> {
+    let before: Option<(String,)> = db::table(RUNS)
+        .select(["status"])
+        .filter(of_the_run::<F>(tenant, id))
+        .use_write_connection()
+        .first()
+        .await?;
     db::table(RUNS)
         .filter(of_the_run::<F>(tenant, id) & col("status").ne("done"))
         .update(values! {
@@ -335,7 +541,23 @@ async fn claim<F: Feed>(tenant: &Tenant, id: Uuid) -> laravel::Result<Progress> 
             updated_at: laravel::now().timestamp(),
         })
         .await?;
-    reread::<F>(tenant, id).await
+    let progress = reread::<F>(tenant, id).await?;
+    match before.as_ref().map(|(status,)| status.as_str()) {
+        Some("failed") => tracing::info!(
+            name: "conveyance.retry",
+            attempt = progress.attempts,
+            applied = progress.applied,
+            "a run goes on after its last attempt failed"
+        ),
+        Some("running") => tracing::info!(
+            name: "conveyance.resume",
+            attempt = progress.attempts,
+            applied = progress.applied,
+            "a run goes on after an attempt that never ended it"
+        ),
+        _ => {}
+    }
+    Ok(progress)
 }
 
 async fn reread<F: Feed>(tenant: &Tenant, id: Uuid) -> laravel::Result<Progress> {
@@ -533,16 +755,50 @@ async fn apply<F: Feed>(
         if !accepted.is_empty() {
             feed.write(accepted, &batch).await?;
         }
+        let fields = rejected
+            .iter()
+            .map(|(number, _, errors)| (*number, fields_of(errors)))
+            .collect();
         if !rejected.is_empty() {
             db::table(QUARANTINE)
                 .insert(quarantined::<F>(tenant, id, rejected))
                 .await?;
         }
-        Ok(Some(moved))
+        Ok(Some((moved, fields)))
     })
     .await?;
 
-    Ok(applied)
+    Ok(applied.map(|(moved, fields)| committed(progress, moved, fields)))
+}
+
+fn committed(before: &Progress, after: Progress, fields: Vec<(i64, String)>) -> Progress {
+    for (number, fields) in fields {
+        tracing::debug!(
+            name: "conveyance.quarantine",
+            number,
+            fields,
+            "a record went to the quarantine"
+        );
+    }
+    tracing::info!(
+        name: "conveyance.batch",
+        first = before.applied + 1,
+        records = after.applied - before.applied,
+        written = after.written - before.written,
+        rejected = after.rejected - before.rejected,
+        "a run committed a batch"
+    );
+    after
+}
+
+fn fields_of(errors: &Value) -> String {
+    errors.as_object().map_or_default(|errors| {
+        errors
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(",")
+    })
 }
 
 fn quarantined<F: Feed>(
@@ -622,7 +878,7 @@ async fn finish<F: Feed>(
         progress.written,
         progress.rejected,
     );
-    db::transaction(async |_| {
+    let ended = db::transaction(async |_| {
         let done = db::table(RUNS)
             .filter(
                 of_the_run::<F>(tenant, id)
@@ -638,12 +894,22 @@ async fn finish<F: Feed>(
                 finished_at: now,
             })
             .await?;
-        if done > 0 {
+        let ended = done > 0;
+        if ended {
             Box::pin(feed.finish(&run)).await?;
         }
-        Ok(())
+        Ok(ended)
     })
     .await?;
+    if ended {
+        tracing::info!(
+            name: "conveyance.done",
+            read = progress.fetched,
+            written = progress.written,
+            rejected = progress.rejected,
+            "a run is done"
+        );
+    }
 
     Ok(None)
 }

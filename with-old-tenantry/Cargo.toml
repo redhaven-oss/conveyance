@@ -1,5 +1,5 @@
 # The tests of Conveyance with Tenantry 0.12.0, from crates.io, which says nothing through
-# `redhaven-tenant`. They need a package of their own, outside the workspace, with its own lock
+# `redhaven-tenant-contract`. They need a package of their own, outside the workspace, with its own lock
 # file: one lock file holds one 0.12 of `redhaven-tenantry`, and the workspace's `with-tenantry`
 # needs 0.12.1 or later. `scripts/check` and CI run them. Never published.
 [package]
@@ -20,7 +20,7 @@ laravel-rust = { version = "0.4", default-features = false, features = [
     "database-sqlite",
 ] }
 redhaven-conveyance = { path = ".." }
-redhaven-tenant = "1"
+redhaven-tenant-contract = "1"
 redhaven-tenantry = "=0.12.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

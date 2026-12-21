@@ -1,7 +1,9 @@
-//! The handlers of the imports: one starts a run, and two read its audit trail.
+//! The handlers of the imports: one starts a run, and one reads its quarantine. The status of a
+//! run answers at the route of Conveyance's `StatusRoute`, behind `ensure_imports_token`.
 
+use laravel::config::Section;
 use laravel::db::{self, col};
-use laravel::http::StatusCode;
+use laravel::http::{Next, StatusCode, middleware};
 use laravel::prelude::*;
 use laravel::str::Uuid;
 use redhaven_conveyance::start as start_run;
@@ -39,30 +41,30 @@ pub async fn start(Valid(form): Valid<NewImport>) -> laravel::Result<(StatusCode
     Ok((StatusCode::ACCEPTED, Json(json!({ "run": run }))))
 }
 
-/// The row of a run in `conveyance_runs`: its audit trail.
-pub async fn show(Params(run): Params<Uuid>) -> laravel::Result<Json<Value>> {
-    type Row = (String, String, i64, i64, i64, i64, i64, Option<String>);
-    let row: Option<Row> = db::table("conveyance_runs")
-        .select([
-            "feed", "status", "fetched", "applied", "written", "rejected", "attempts", "error",
-        ])
-        .filter(col("id").eq(run) & col("tenant_id").eq(""))
-        .first()
-        .await?;
-    let (feed, status, fetched, applied, written, rejected, attempts, error) =
-        row.or_abort(StatusCode::NOT_FOUND)?;
+/// The token that a request needs to read the status of a run.
+#[derive(Clone, Section)]
+pub struct Imports {
+    /// The token, sent as `Authorization: Bearer <token>`. Without it, no request may read a run.
+    #[env("IMPORTS_TOKEN")]
+    pub token: Option<String>,
+}
 
-    Ok(Json(json!({
-        "run": run,
-        "feed": feed,
-        "status": status,
-        "read": fetched,
-        "applied": applied,
-        "written": written,
-        "rejected": rejected,
-        "attempts": attempts,
-        "error": error,
-    })))
+/// Lets a request through when it carries the imports' token. Conveyance's route of a run's
+/// status has no check of its own of who may read runs: the application gives it this one.
+#[middleware]
+pub async fn ensure_imports_token(
+    imports: Section<Imports>,
+    request: Request,
+    next: Next,
+) -> laravel::Result<Response> {
+    let sent = request
+        .header("authorization")
+        .and_then(|header| header.strip_prefix("Bearer "));
+    laravel::abort_unless(
+        imports.token.is_some() && sent == imports.token.as_deref(),
+        403,
+    )?;
+    Ok(next.run(request).await)
 }
 
 /// The records of a run that their input rejected, with their errors.

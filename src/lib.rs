@@ -41,7 +41,7 @@
 //! # Tenants
 //!
 //! A tenancy package runs each piece of work in a tenant, or in central, which is work for the
-//! platform and for no tenant. It says so through the crate `redhaven-tenant`, which Conveyance
+//! platform and for no tenant. It says so through the crate `redhaven-tenant-contract`, which Conveyance
 //! reads. Conveyance needs Tenantry 0.12.1 or later. An earlier Tenantry says nothing there. Adding
 //! a crate doesn't update the lock file, so an application that already has Tenantry can keep an
 //! earlier one when it adds Conveyance. The provider of an earlier Tenantry sets a section of the
@@ -64,7 +64,7 @@
 //! - Work in no tenant and not in central is [`Error::Outside`]. A task from `tokio::spawn` or
 //!   `laravel::task::spawn` starts there, and so does a queued job on a worker. Give the job its
 //!   tenant, with the `middleware` of [`resume_job!`] and Tenantry's `in_tenant`.
-//! - A scope that a later 1.x of `redhaven-tenant` adds is [`Error::UnknownScope`], with a tenancy
+//! - A scope that a later 1.x of `redhaven-tenant-contract` adds is [`Error::UnknownScope`], with a tenancy
 //!   package or without one.
 //! - A tenant's ID has 1 to 63 characters. Any other ID is [`Error::InvalidTenant`].
 //!
@@ -120,6 +120,7 @@ mod job;
 mod parquet;
 mod record;
 mod rest;
+mod route;
 mod run;
 mod sftp;
 mod source;
@@ -130,7 +131,8 @@ pub use self::error::Error;
 pub use self::feed::{Batch, Feed, Run};
 pub use self::input::Input;
 pub use self::record::Record;
-pub use self::run::{Report, prune, resume, run, start};
+pub use self::route::{StatusRoute, show_status};
+pub use self::run::{Report, State, Status, prune, resume, run, start, status};
 pub use self::source::{
     Csv, Mapped, Parquet, Records, Rest, Sftp, SftpServer, Source, Table, Xlsx,
 };
