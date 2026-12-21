@@ -51,7 +51,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "insert",
         ],
     ),
-    ("run::claim", &["update", "reread"]),
+    ("run::claim", &["first", "update", "reread"]),
     ("run::fail", &["update"]),
     (
         "run::fetch",
@@ -97,6 +97,9 @@ struct Progress {
 enum Step {
     /// Between two attempts. It starts one while it has attempts left.
     Idle,
+    /// `run::claim`: the read of the row's status, which says whether the attempt goes on after a
+    /// failed one, or after one that never ended the run. Only an event of `tracing` reads it.
+    Look,
     /// `run::claim`: the update of the row to `running`, unless it is `done`.
     Claim,
     /// `run::reread` in `run::claim`. An error here returns before `run::fail`.
@@ -292,7 +295,7 @@ impl Model for Run {
             Action::Error(index) => {
                 let worker = &mut state.workers[index];
                 worker.step = match worker.step {
-                    Step::Claim | Step::ReadClaim | Step::Fail => Step::Idle,
+                    Step::Look | Step::Claim | Step::ReadClaim | Step::Fail => Step::Idle,
                     _ => Step::Fail,
                 };
                 worker.progress = None;
@@ -387,8 +390,9 @@ impl Run {
         worker.step = match std::mem::replace(&mut worker.step, Step::Idle) {
             Step::Idle => {
                 worker.attempts -= 1;
-                Step::Claim
+                Step::Look
             }
+            Step::Look => Step::Claim,
             Step::Claim => {
                 if state.row.status != Status::Done {
                     state.row.status = Status::Running;
