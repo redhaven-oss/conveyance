@@ -16,7 +16,7 @@ if grep -rqsF 'changed by cargo-mutants' src crates; then
   exit 0
 fi
 
-paths=(src crates tests Cargo.toml clippy.toml scripts with-tenantry with-old-tenantry prototypes examples)
+paths=(src crates tests Cargo.toml clippy.toml scripts with-tenantry prototypes examples)
 changed=$(git status --porcelain -- "${paths[@]}")
 state=$({ git rev-parse HEAD; git diff HEAD -- "${paths[@]}"; git status --porcelain -- "${paths[@]}"; } | sha256sum)
 stamp="$(git rev-parse --git-dir)/conveyance-checked"

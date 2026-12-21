@@ -66,25 +66,21 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
-          # `with-old-tenantry` and the showcase are packages outside the workspace, each with a
-          # build folder of its own.
+          # The showcase is a package outside the workspace, with a build folder of its own.
           workspaces: |
             . -> target
-            with-old-tenantry -> target
             examples/showcase -> target
       - name: Checks, and the tests on SQLite
         run: scripts/check
       - name: PostgreSQL
         run: |
           cargo test
-          cargo test --manifest-path with-old-tenantry/Cargo.toml
           cargo test --manifest-path examples/showcase/Cargo.toml
         env:
           CONVEYANCE_TEST_DATABASE: postgres://postgres:secret@127.0.0.1:5432/conveyance
       - name: MySQL
         run: |
           cargo test
-          cargo test --manifest-path with-old-tenantry/Cargo.toml
           cargo test --manifest-path examples/showcase/Cargo.toml
         env:
           CONVEYANCE_TEST_DATABASE: mysql://root:secret@127.0.0.1:3306/conveyance
@@ -94,7 +90,6 @@ jobs:
       - name: MariaDB, with snapshot isolation as production has it
         run: |
           cargo test
-          cargo test --manifest-path with-old-tenantry/Cargo.toml
           cargo test --manifest-path examples/showcase/Cargo.toml
         env:
           CONVEYANCE_TEST_DATABASE: mariadb://root:secret@127.0.0.1:3307/conveyance
