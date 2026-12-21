@@ -124,10 +124,10 @@ pub enum Error {
         /// The number of characters of the tenant's ID.
         length: usize,
     },
-    /// The work is in a scope of `redhaven-tenant` that this version of Conveyance doesn't know.
-    /// A later 1.x release of `redhaven-tenant` can add one.
+    /// The work is in a scope of `redhaven-tenant-contract` that this version of Conveyance doesn't know.
+    /// A later 1.x release of `redhaven-tenant-contract` can add one.
     #[error(
-        "the work on a run of `{feed}` is in a scope of `redhaven-tenant` that this version of \
+        "the work on a run of `{feed}` is in a scope of `redhaven-tenant-contract` that this version of \
          Conveyance doesn't know; update `redhaven-conveyance`"
     )]
     UnknownScope {
@@ -135,7 +135,7 @@ pub enum Error {
         feed: &'static str,
     },
     /// The application has the provider of a Tenantry older than 0.12.1, which doesn't say through
-    /// `redhaven-tenant` which tenant the work is for. So the tenants would share each run.
+    /// `redhaven-tenant-contract` which tenant the work is for. So the tenants would share each run.
     ///
     /// Conveyance tells that Tenantry by the config section that its provider sets. The
     /// [crate docs](crate#tenants) say what it can't see.

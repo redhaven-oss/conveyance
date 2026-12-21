@@ -6,7 +6,7 @@ Three rules hold for each gap:
 
 1. A source is a `Source`: a stateless `read(cursor, limit)`, whose cursor is its whole state. The run stores the cursor, so each source resumes the same way, and `tests/run_model.rs` holds for it.
 2. Code that needs nothing of the framework goes in a module of its own, as `src/csv.rs` does, and in `PARSERS` of `tests/architecture.rs`. One module of `src/` is the way in to it.
-3. Conveyance never depends on a tenancy package, and never enters a scope. A gap that needs the tenant reads `redhaven_tenant::current()`.
+3. Conveyance never depends on a tenancy package, and never enters a scope. A gap that needs the tenant reads `redhaven_tenant_contract::current()`.
 
 ## The gaps
 
