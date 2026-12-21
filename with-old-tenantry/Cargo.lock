@@ -3647,7 +3647,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-conveyance"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3665,6 +3665,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

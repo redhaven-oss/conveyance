@@ -188,7 +188,9 @@ async fn an_outage_at_any_statement_resumes_with_each_record_applied_once() -> l
         }
         stopped += errors.len();
         assert_eq!(counts(&report), (6, 3, 3), "{tenant_id}");
-        let claimed = errors.len() - usize::from(at == 0) - after_the_end;
+        // An error at the first two statements, the read of the run's status and the claim,
+        // stops the attempt before it claims the run.
+        let claimed = errors.len() - usize::from(at <= 1) - after_the_end;
         assert_eq!(
             report.attempts,
             1 + u64::try_from(claimed).unwrap(),
@@ -218,7 +220,7 @@ async fn a_failed_attempt_keeps_its_error_until_the_run_is_done() -> laravel::Re
     let feed = ImportCustomers::of(CUSTOMERS);
     let id = start(&feed).await?;
     let other = start(&feed).await?;
-    outage(4, false);
+    outage(5, false);
 
     let error = resume(&feed, id)
         .await
@@ -368,7 +370,7 @@ async fn a_failed_run_reads_as_failed_with_its_committed_batches_and_its_error_a
 async fn a_crashed_run_reads_as_running_with_its_committed_batches() -> laravel::Result<()> {
     let feed = ImportCustomers::of(CUSTOMERS);
     let id = start(&feed).await?;
-    let outages = outage(7, true);
+    let outages = outage(8, true);
     let _ = resume(&feed, id)
         .await
         .expect_err("the outage stops the attempt");
@@ -519,7 +521,7 @@ async fn a_run_reads_a_file_and_stops_when_the_file_changed() -> laravel::Result
     let path = file("changing", CUSTOMERS);
     let feed = ImportFile { path: path.clone() };
     let id = start(&feed).await?;
-    outage(5, false);
+    outage(6, false);
     let stopped = resume(&feed, id)
         .await
         .expect_err("the outage stops the run after its first batch");
@@ -546,7 +548,7 @@ async fn a_run_stops_when_one_byte_of_its_file_changed_in_place() -> laravel::Re
         .set_modified(read)?;
     let feed = ImportFile { path: path.clone() };
     let id = start(&feed).await?;
-    outage(5, false);
+    outage(6, false);
     let stopped = resume(&feed, id)
         .await
         .expect_err("the outage stops the run after its first batch");
@@ -700,7 +702,7 @@ async fn a_run_of_a_workbook_stops_when_the_file_changed() -> laravel::Result<()
         batch: 2,
     };
     let id = start(&feed).await?;
-    outage(5, false);
+    outage(6, false);
     let stopped = resume(&feed, id)
         .await
         .expect_err("the outage stops the run after its first batch");
@@ -952,7 +954,7 @@ async fn a_run_of_a_parquet_file_stops_when_the_file_changed() -> laravel::Resul
         batch: 2,
     };
     let id = start(&feed).await?;
-    outage(5, false);
+    outage(6, false);
     let stopped = resume(&feed, id)
         .await
         .expect_err("the outage stops the run after its first batch");
@@ -1121,7 +1123,7 @@ async fn a_resume_after_a_file_on_a_disk_changed_stops_the_run() -> laravel::Res
     disk.put("imports/customers.csv", CUSTOMERS).await?;
     let feed = ImportFrom::of(Csv::disk("local", "imports/customers.csv"));
     let id = start(&feed).await?;
-    outage(5, false);
+    outage(6, false);
     let stopped = resume(&feed, id)
         .await
         .expect_err("the outage stops the run after its first batch");
