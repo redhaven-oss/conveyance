@@ -53,9 +53,7 @@ pub(crate) fn serve<R: Read + Seek>(
         Err(error) => return refuse(requests, error),
     };
     for (limit, reply) in requests {
-        let page = pages.page(limit);
-        let failed = page.is_err();
-        if reply.send(page).is_err() || failed {
+        if reply.send(pages.page(limit)).is_err() {
             return;
         }
     }

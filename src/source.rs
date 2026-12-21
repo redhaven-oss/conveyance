@@ -293,11 +293,21 @@ fn refused(error: CsvError) -> Error {
 /// let named = Xlsx::file("storage/app/imports/crm.xlsx").sheet("Customers");
 /// let stored = Xlsx::disk("s3", "imports/crm.xlsx").sheet("Customers");
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Xlsx {
     workbook: Place<Arc<[u8]>>,
     sheet: Option<Arc<str>>,
     parked: Parked,
+}
+
+impl Clone for Xlsx {
+    fn clone(&self) -> Self {
+        Self {
+            workbook: self.workbook.clone(),
+            sheet: self.sheet.clone(),
+            parked: Parked::default(),
+        }
+    }
 }
 
 impl Xlsx {
@@ -423,12 +433,6 @@ impl Xlsx {
 
 #[derive(Debug, Default)]
 struct Parked(Mutex<Option<(u32, mpsc::Sender<Request>)>>);
-
-impl Clone for Parked {
-    fn clone(&self) -> Self {
-        Self::default()
-    }
-}
 
 impl Parked {
     fn take(&self, from: u32) -> Option<mpsc::Sender<Request>> {
