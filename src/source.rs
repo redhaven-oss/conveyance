@@ -14,7 +14,7 @@ use laravel::time::Timestamp;
 use laravel::time::civil::{Date, DateTime, Time};
 use tokio::sync::oneshot;
 
-use crate::csv::{Error as CsvError, Page};
+use crate::csv::{Error as CsvError, Headers, Page};
 use crate::error::Error;
 use crate::parquet::{Error as ParquetError, Page as Groups, Position};
 use crate::record::Record;
@@ -136,17 +136,22 @@ impl Records {
 /// let remote = Csv::sftp(&server, "exports/customers.csv");
 /// let text = Csv::text("Customer ID,Email\nC-1,ada@example.com\n");
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Csv {
     text: Place<Arc<str>>,
+    headers: Mutex<Option<Arc<Headers>>>,
+}
+
+impl Clone for Csv {
+    fn clone(&self) -> Self {
+        Self::at(self.text.clone())
+    }
 }
 
 impl Csv {
     /// The CSV file at `path`. Each read opens the file again, and checks its time of last change.
     pub fn file(path: impl Into<PathBuf>) -> Self {
-        Self {
-            text: Place::File(path.into()),
-        }
+        Self::at(Place::File(path.into()))
     }
 
     /// The CSV file at `path` on the disk `disk` of `laravel::storage`, such as an S3 bucket.
@@ -155,25 +160,27 @@ impl Csv {
     /// source has no copy yet. The cursor holds the file's time of last change, as the disk
     /// reports it.
     pub fn disk(disk: impl Into<Arc<str>>, path: impl Into<Arc<str>>) -> Self {
-        Self {
-            text: Place::Disk(Stored::on(disk.into(), path.into())),
-        }
+        Self::at(Place::Disk(Stored::on(disk.into(), path.into())))
     }
 
     /// The CSV file at `path` on the SFTP server `server`.
     ///
-    /// A resume connects once, and reads the file from the checkpoint for each batch. The cursor
-    /// holds the file's time of last change, as the server reports it.
+    /// A resume connects once, and reads the file from the checkpoint for each batch. It reads
+    /// the header row once. The cursor holds the file's time of last change, as the server
+    /// reports it.
     pub fn sftp(server: &Sftp, path: impl Into<Arc<str>>) -> Self {
-        Self {
-            text: Place::Sftp(Remote::on(server.clone(), path.into())),
-        }
+        Self::at(Place::Sftp(Remote::on(server.clone(), path.into())))
     }
 
     /// A CSV text in memory.
     pub fn text(text: impl Into<Arc<str>>) -> Self {
+        Self::at(Place::Memory(text.into()))
+    }
+
+    fn at(text: Place<Arc<str>>) -> Self {
         Self {
-            text: Place::Memory(text.into()),
+            text,
+            headers: Mutex::default(),
         }
     }
 }
@@ -183,21 +190,28 @@ impl Source for Csv {
         let (text, cursor, mark) = self.text.local(cursor).await?;
         let from = cursor.map(position).transpose()?;
         let next = start(from);
+        let known = self.headers.lock().ok().and_then(|headers| headers.clone());
         #[expect(
             clippy::disallowed_methods,
             reason = "the read needs no tenant: the run read it before, and the thread gets only \
                       the text and the position"
         )]
-        let read = laravel::task::spawn_blocking(move || match text {
-            Local::Memory(text) => crate::csv::read(Cursor::new(text.as_bytes()), next, limit),
-            Local::File(path) => {
-                let file = std::fs::File::open(&path).map_err(|error| CsvError::Unreadable {
-                    line: 0,
-                    message: format!("{}: {error}", path.display()),
-                })?;
-                crate::csv::read(file, next, limit)
+        let read = laravel::task::spawn_blocking(move || {
+            let known = known.as_deref();
+            match text {
+                Local::Memory(text) => {
+                    crate::csv::read(Cursor::new(text.as_bytes()), next, limit, known)
+                }
+                Local::File(path) => {
+                    let file =
+                        std::fs::File::open(&path).map_err(|error| CsvError::Unreadable {
+                            line: 0,
+                            message: format!("{}: {error}", path.display()),
+                        })?;
+                    crate::csv::read(file, next, limit, known)
+                }
+                Local::Remote(file) => crate::csv::read(buffered(file), next, limit, known),
             }
-            Local::Remote(file) => crate::csv::read(buffered(file), next, limit),
         });
         let page = read.await?.map_err(refused)?;
         if let Some((_, length)) = from
@@ -210,6 +224,9 @@ impl Source for Csv {
                 ),
             }
             .into());
+        }
+        if let Ok(mut headers) = self.headers.lock() {
+            *headers = Some(Arc::new(page.headers.clone()));
         }
 
         Ok(marked(records(page), mark))
@@ -243,7 +260,7 @@ fn records(page: Page) -> Records {
     } = page;
 
     Records {
-        records: named(&headers, records),
+        records: named(&headers.names, records),
         cursor: format!("{next}/{length}"),
         end,
     }
@@ -715,8 +732,8 @@ fn not_parquet(error: ParquetError) -> Error {
 /// their path, such as `address.city`. Its cursor is the page, and the number of its records
 /// read. A failed request fails the read, so a resume sends the request for the same page again.
 ///
-/// A read sends the request for its page again, so a batch smaller than a page fetches the page
-/// once for each batch. A page that loses a record read before fails the read with
+/// A resume fetches each page once: the reads of one page share it. A read from another page
+/// fetches that page. A page that loses a record read before fails the read with
 /// [`Error::SourceChanged`]. A record that moves to another page is lost, or read twice. The
 /// checkpoint holds the next page's URL or cursor, as the API sent it.
 ///
@@ -732,11 +749,30 @@ fn not_parquet(error: ParquetError) -> Error {
 ///     .records("/data")
 ///     .page_cursor("cursor", "/meta/next_cursor");
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Rest {
     request: PendingRequest,
     records: Arc<str>,
     pages: Pages,
+    fetched: Mutex<Option<Arc<Fetched>>>,
+}
+
+impl Clone for Rest {
+    fn clone(&self) -> Self {
+        Self {
+            request: self.request.clone(),
+            records: Arc::clone(&self.records),
+            pages: self.pages.clone(),
+            fetched: Mutex::default(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Fetched {
+    page: String,
+    records: Vec<Vec<(String, String)>>,
+    next: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -749,12 +785,13 @@ enum Pages {
 impl Rest {
     /// The API that `request` reads. Its body is the array of records, and its `Link` header
     /// names the next page by `rel="next"`. A next URL keeps the request's options, and its
-    /// query parameters too.
+    /// query parameters too, but those that the next URL already has.
     pub fn new(request: PendingRequest) -> Self {
         Self {
             request,
             records: Arc::from(""),
             pages: Pages::Link,
+            fetched: Mutex::default(),
         }
     }
 
@@ -792,9 +829,56 @@ impl Rest {
 impl Source for Rest {
     async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
         let (read, page) = cursor.map_or(Ok((0, "")), on_page)?;
+        let kept = self
+            .fetched
+            .lock()
+            .ok()
+            .and_then(|fetched| fetched.clone())
+            .filter(|fetched| fetched.page == page);
+        let fetched = if let Some(fetched) = kept {
+            fetched
+        } else {
+            let fetched = Arc::new(self.fetch(cursor, page).await?);
+            if let Ok(mut slot) = self.fetched.lock() {
+                *slot = Some(Arc::clone(&fetched));
+            }
+            fetched
+        };
+        let Fetched { records, next, .. } = &*fetched;
+        if read > records.len() {
+            return Err(Error::SourceChanged {
+                change: format!(
+                    "its page had {read} records or more, and has {} records",
+                    records.len()
+                ),
+            }
+            .into());
+        }
+        let length = records.len();
+        let records: Vec<Record> = records
+            .iter()
+            .skip(read)
+            .take(limit)
+            .cloned()
+            .map(Record::new)
+            .collect();
+        let read = read + records.len();
+
+        Ok(match next {
+            Some(next) if read == length => Records::new(records, format!("0 {next}"), false),
+            _ => Records::new(records, format!("{read} {page}"), read == length),
+        })
+    }
+}
+
+impl Rest {
+    async fn fetch(&self, cursor: Option<&str>, page: &str) -> laravel::Result<Fetched> {
         let request = match (&self.pages, page) {
             (_, "") => self.request.clone(),
-            (Pages::Link, url) => self.request.request(self.request.method().clone(), url),
+            (Pages::Link, url) => self.request.request(
+                self.request.method().clone(),
+                unrepeated(&self.request, url),
+            ),
             (Pages::Number { query } | Pages::Cursor { query, .. }, page) => {
                 self.request.clone().query([(&**query, page)])
             }
@@ -818,29 +902,41 @@ impl Source for Rest {
             Pages::Number { .. } => Some(next_number(cursor, page)?),
             Pages::Cursor { .. } => next,
         };
-        if read > records.len() {
-            return Err(Error::SourceChanged {
-                change: format!(
-                    "its page had {read} records or more, and has {} records",
-                    records.len()
-                ),
-            }
-            .into());
-        }
-        let length = records.len();
-        let records: Vec<Record> = records
-            .into_iter()
-            .skip(read)
-            .take(limit)
-            .map(Record::new)
-            .collect();
-        let read = read + records.len();
-
-        Ok(match next {
-            Some(next) if read == length => Records::new(records, format!("0 {next}"), false),
-            _ => Records::new(records, format!("{read} {page}"), read == length),
+        Ok(Fetched {
+            page: page.to_owned(),
+            records,
+            next,
         })
     }
+}
+
+fn unrepeated(request: &PendingRequest, next: &str) -> String {
+    let own = request
+        .request(request.method().clone(), "http://localhost/")
+        .url()
+        .ok();
+    let (Some(own), Ok(mut next)) = (own, Url::parse(next)) else {
+        return next.to_owned();
+    };
+    let mut own: Vec<&str> = own.query().unwrap_or_default().split('&').collect();
+    let kept: Vec<&str> = next
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|pair| {
+            own.iter()
+                .position(|own| own == pair)
+                .map(|at| own.swap_remove(at))
+                .is_none()
+        })
+        .collect();
+    let kept = kept.join("&");
+    next.set_query(
+        Some(&kept)
+            .filter(|kept| !kept.is_empty())
+            .map(String::as_str),
+    );
+    next.into()
 }
 
 fn on_page(cursor: &str) -> Result<(usize, &str), Error> {
@@ -1229,8 +1325,10 @@ fn unmarked<'a>(cursor: &'a str, now: &str) -> Result<&'a str, Error> {
 ///
 /// A connection checks the server's host key before the login, and stops at another key. A read
 /// asks the server for the bytes from the checkpoint, and for those that the file's parser needs,
-/// such as the header row of a CSV file or the footer of a Parquet file. A failed request stops
-/// the run, and the next resume connects again. The application's config holds the host key and
+/// such as the header row of a CSV file or the footer of a Parquet file. A read whose open of the
+/// file fails on the connection of an earlier read connects again, and opens the file once more,
+/// as after a connection that dropped. A request that fails after the open stops the run, and the
+/// next resume connects again. The application's config holds the host key and
 /// the login. The `Debug` text of a server holds no password and no key.
 ///
 /// ```
@@ -1348,14 +1446,6 @@ impl Remote {
     }
 
     async fn connection(&self) -> Result<Arc<Connection>, Error> {
-        let connected = self
-            .connection
-            .lock()
-            .ok()
-            .and_then(|connection| connection.clone());
-        if let Some(connection) = connected {
-            return Ok(connection);
-        }
         let connection = crate::sftp::connect(&self.server.login)
             .await
             .map_err(|error| self.refused(error))?;
@@ -1367,12 +1457,19 @@ impl Remote {
     }
 
     async fn open(&self) -> Result<(RemoteFile, Arc<str>), Error> {
-        let file = self
-            .connection()
-            .await?
-            .open(&self.path)
-            .await
-            .map_err(|error| self.refused(error))?;
+        let connected = self
+            .connection
+            .lock()
+            .ok()
+            .and_then(|connection| connection.clone());
+        let opened = match connected {
+            Some(connection) => match connection.open(&self.path).await {
+                Err(SftpError::Failed { .. }) => self.connection().await?.open(&self.path).await,
+                opened => opened,
+            },
+            None => self.connection().await?.open(&self.path).await,
+        };
+        let file = opened.map_err(|error| self.refused(error))?;
         let mark = file.modified.map_or_else(
             || "-".to_owned(),
             |seconds| (u128::from(seconds) * 1_000_000_000).to_string(),
@@ -1551,7 +1648,10 @@ mod tests {
     #[test]
     fn a_value_past_the_headers_is_named_by_its_column() {
         let page = Page {
-            headers: vec!["a".into()],
+            headers: Headers {
+                names: vec!["a".into()],
+                end: 2,
+            },
             records: vec![vec!["1".into(), "2".into(), "3".into()]],
             next: 9,
             end: true,

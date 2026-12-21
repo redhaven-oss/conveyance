@@ -154,13 +154,10 @@ async fn a_run_reads_each_page_of_an_api() -> laravel::Result<()> {
         urls,
         [
             format!("{API}/linked"),
-            format!("{API}/linked"),
             format!("{API}/linked?after=C-4"),
-            format!("{API}/numbered"),
             format!("{API}/numbered"),
             format!("{API}/numbered?page=2"),
             format!("{API}/numbered?page=3"),
-            format!("{API}/cursored"),
             format!("{API}/cursored"),
             format!("{API}/cursored?cursor=c2"),
         ]
@@ -169,6 +166,41 @@ async fn a_run_reads_each_page_of_an_api() -> laravel::Result<()> {
         request.url().ends_with("?after=C-4")
             && request.has_header("authorization", "Bearer the token")
     });
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_next_link_gets_the_query_parameters_of_the_request_that_it_lacks() -> laravel::Result<()>
+{
+    let http =
+        client::fake()
+            .prevent_stray_requests()
+            .with("api.example.com/*", |request: &Request| {
+                match query(request, "after") {
+                    None => client::response()
+                        .header(
+                            "link",
+                            r#"<https://api.example.com/items?per_page=2&after=1>; rel="next""#,
+                        )
+                        .json(json!([{ "id": "1" }])),
+                    Some(_) => client::response().json(json!([{ "id": "2" }])),
+                }
+            });
+    let source =
+        Rest::new(client::get(format!("{API}/items")).query([("per_page", "2"), ("fields", "id")]));
+
+    let first = source.read(None, 2).await?;
+    let second = source.read(Some(&first.cursor), 2).await?;
+
+    assert_eq!(second.records[0].get("id"), Some("2"));
+    let urls: Vec<String> = http.sent().iter().map(|r| r.url().to_owned()).collect();
+    assert_eq!(
+        urls,
+        [
+            format!("{API}/items?per_page=2&fields=id"),
+            format!("{API}/items?after=1&per_page=2&fields=id"),
+        ]
+    );
     Ok(())
 }
 
