@@ -8,7 +8,7 @@ Run `scripts/check` before you finish a change. It runs what CI runs on SQLite. 
 
 Each rule of this crate is a check, and each failure names its fix:
 
-- `Cargo.toml`: the lints for each target. `clippy.toml`: what a test may do that the library may not. A banned function or type goes there, with its fix as the `reason`. Each spawn that loses the tenant is banned there, and so is `redhaven_tenant::enter`.
+- `Cargo.toml`: the lints for each target. `clippy.toml`: what a test may do that the library may not. A banned function or type goes there, with its fix as the `reason`. Each spawn that loses the tenant is banned there, and so is `redhaven_tenant_contract::enter`.
 - The top of `src/lib.rs`: the lints for the library alone.
 - The parsers: code that needs nothing of the framework. `src/csv.rs` is the CSV parser, `src/xlsx.rs` is the XLSX reader, `src/parquet.rs` is the Parquet reader, `src/sftp.rs` is the SSH client, `src/rest.rs` is the JSON reader of a page of an API, and `src/source.rs` is the way in to each. `tests/architecture.rs` keeps the rest of the crate and the framework out of them. Conveyance is one crate, `redhaven-conveyance`.
 - `tests/architecture.rs`: which module uses which, in `LAYERS`, and which modules use each framework surface and each parser, in `SURFACES`. `src/` never enters a scope. The library has no `//` comments, and no doc lines on items that aren't `pub`. The manifest of `redhaven-conveyance` never names Tenantry, and each member of the workspace has `publish = false`. `with-tenantry/` is such a member: it holds the tests of Conveyance with Tenantry, and `with-tenantry/tests/deployments.rs` fails when the name of one deployment starts another, since a deployment drops its tenants' databases by prefix. `with-old-tenantry/` holds the tests with Tenantry 0.12.0, outside the workspace, with its own lock file. Each package that the workspace excludes has `publish = false`, and `scripts/check` runs its tests.
@@ -21,7 +21,7 @@ When a review corrects the same mistake twice, add a check instead of a line in 
 
 ## Tenants
 
-Conveyance holds tenant data, and reads the tenant through `redhaven-tenant = "1"`. Only `with-tenantry/` and `with-old-tenantry/` depend on `redhaven-tenantry`. `start` and `resume` read `redhaven_tenant::current()` before any SQL. Each table of Conveyance is a `tenant_table!`, with the column `tenant_id`. A test that needs a tenancy package uses `tenancy!` in a test binary of its own, as `tests/tenants.rs` does.
+Conveyance holds tenant data, and reads the tenant through `redhaven-tenant-contract = "1"`. Only `with-tenantry/` and `with-old-tenantry/` depend on `redhaven-tenantry`. `start` and `resume` read `redhaven_tenant_contract::current()` before any SQL. Each table of Conveyance is a `tenant_table!`, with the column `tenant_id`. A test that needs a tenancy package uses `tenancy!` in a test binary of its own, as `tests/tenants.rs` does.
 
 ## Docs
 

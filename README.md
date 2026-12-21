@@ -4,7 +4,7 @@ Declared, checkpointed syncs into the models of Laravel for Rust.
 
 A feed declares one sync: its source, the `#[laravel::input]` struct that each record fills, and how a batch of valid inputs is written to the application's models. A run is one pass of a feed over its source. Each run commits a checkpoint after each batch. So a run that stops at any step resumes after its last committed batch, and applies each record once. Each run keeps its audit trail, and the records that its input rejects go to the quarantine, with their errors.
 
-Conveyance holds tenant data. It reads the tenant of the running work through `redhaven-tenant`, so each tenant has its own runs, with any tenancy package or none.
+Conveyance holds tenant data. It reads the tenant of the running work through `redhaven-tenant-contract`, so each tenant has its own runs, with any tenancy package or none.
 
 [`docs/design.md`](docs/design.md) gives the design, and [`ROADMAP.md`](ROADMAP.md) what is still missing. [`examples/showcase`](examples/showcase) is an application that uses each feature.
 
@@ -329,7 +329,7 @@ It registers `GET {prefix}/runs/{run}` in the `api` group, so `/api/imports/runs
 
 ## Tenants
 
-Conveyance reads where the work is with `redhaven_tenant::current()`, before any SQL. The [crate docs](src/lib.rs) give the whole rule. In short:
+Conveyance reads where the work is with `redhaven_tenant_contract::current()`, before any SQL. The [crate docs](src/lib.rs) give the whole rule. In short:
 
 - Without a tenancy package, work in a tenant has the tenant's runs, and all other work has the runs of no tenant.
 - With a tenancy package, a feed has the tenant's runs in a tenant. A feed with `const CENTRAL: bool = true` belongs to the platform, and runs only in central.

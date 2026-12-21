@@ -6,16 +6,16 @@ mod common;
 use common::*;
 use laravel::testing::prelude::*;
 use redhaven_conveyance::{Error, run, start};
-use redhaven_tenant::Current;
+use redhaven_tenant_contract::Current;
 
 #[test]
 fn the_program_has_no_tenancy_package_and_still_names_conveyance_s_tables() {
-    let mut tables: Vec<_> = redhaven_tenant::tenant_tables()
+    let mut tables: Vec<_> = redhaven_tenant_contract::tenant_tables()
         .map(|table| (table.table(), table.column()))
         .collect();
     tables.sort_unstable();
 
-    assert!(redhaven_tenant::tenancy().is_none());
+    assert!(redhaven_tenant_contract::tenancy().is_none());
     assert_eq!(
         tables,
         [

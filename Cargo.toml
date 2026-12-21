@@ -79,7 +79,7 @@ parquet = { version = "60", default-features = false, features = [
     "zstd",
 ] }
 # Which tenant the running work is for, from the application's tenancy package, if it has one.
-redhaven-tenant = "1"
+redhaven-tenant-contract = "1"
 # The JSON of a run's status.
 serde = { version = "1", features = ["derive"] }
 # The SSH client of an SFTP source, without C code.

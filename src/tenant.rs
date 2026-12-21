@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel::config::Config;
 use laravel::context::Context;
-use redhaven_tenant::{Current, Id, TenantTable};
+use redhaven_tenant_contract::{Current, Id, TenantTable};
 
 use crate::error::Error;
 use crate::feed::Feed;
@@ -25,17 +25,22 @@ const _: () = assert!(align_of::<Config>() > ANSWER && OLD_TENANTRY.len() < ANSW
 static LAST_CHECKED: AtomicUsize = AtomicUsize::new(0);
 static LAST_CONFIG: Mutex<Option<Arc<Config>>> = Mutex::new(None);
 
-redhaven_tenant::tenant_table!(TenantTable::new(RUNS, COLUMN));
-redhaven_tenant::tenant_table!(TenantTable::new(STAGING, COLUMN));
-redhaven_tenant::tenant_table!(TenantTable::new(QUARANTINE, COLUMN));
+redhaven_tenant_contract::tenant_table!(TenantTable::new(RUNS, COLUMN));
+redhaven_tenant_contract::tenant_table!(TenantTable::new(STAGING, COLUMN));
+redhaven_tenant_contract::tenant_table!(TenantTable::new(QUARANTINE, COLUMN));
 
 pub(crate) struct Tenant(Option<Id>);
 
 impl Tenant {
     pub(crate) fn of<F: Feed>() -> Result<Self, Error> {
-        let tenancy = redhaven_tenant::tenancy().is_some();
+        let tenancy = redhaven_tenant_contract::tenancy().is_some();
         refuse_old_tenantry(tenancy, old_tenantry, F::NAME)?;
-        tenant_of(redhaven_tenant::current(), tenancy, F::CENTRAL, F::NAME)
+        tenant_of(
+            redhaven_tenant_contract::current(),
+            tenancy,
+            F::CENTRAL,
+            F::NAME,
+        )
     }
 
     pub(crate) fn as_str(&self) -> &str {
