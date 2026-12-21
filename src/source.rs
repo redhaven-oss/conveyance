@@ -1,6 +1,6 @@
 use std::io::{BufReader, Cursor};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use laravel::config::filesystems::LocalDisk;
@@ -12,6 +12,7 @@ use laravel::storage::NotFound;
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
 use laravel::time::civil::{Date, DateTime, Time};
+use tokio::sync::oneshot;
 
 use crate::csv::{Error as CsvError, Page};
 use crate::error::Error;
@@ -19,7 +20,7 @@ use crate::parquet::{Error as ParquetError, Page as Groups, Position};
 use crate::record::Record;
 use crate::rest::{Error as RestError, Page as RestPage};
 use crate::sftp::{Connection, Error as SftpError, File as RemoteFile, Login, Server as SftpLogin};
-use crate::xlsx::{Error as XlsxError, Page as Sheet};
+use crate::xlsx::{Error as XlsxError, Page as Sheet, Request, serve};
 
 /// Where the records of a feed come from.
 ///
@@ -296,14 +297,17 @@ fn refused(error: CsvError) -> Error {
 pub struct Xlsx {
     workbook: Place<Arc<[u8]>>,
     sheet: Option<Arc<str>>,
+    parked: Parked,
 }
 
 impl Xlsx {
-    /// The first sheet of the XLSX file at `path`. Each read opens the file again.
+    /// The first sheet of the XLSX file at `path`. A resume opens the file once, and each read
+    /// goes on from where the last read stopped. Each read checks the file's time of last change.
     pub fn file(path: impl Into<PathBuf>) -> Self {
         Self {
             workbook: Place::File(path.into()),
             sheet: None,
+            parked: Parked::default(),
         }
     }
 
@@ -317,17 +321,19 @@ impl Xlsx {
         Self {
             workbook: Place::Disk(Stored::on(disk.into(), path.into())),
             sheet: None,
+            parked: Parked::default(),
         }
     }
 
     /// The first sheet of the XLSX file at `path` on the SFTP server `server`.
     ///
-    /// A resume connects once, and reads the file for each batch. The cursor holds the file's time
+    /// A resume connects once, and opens the file once. The cursor holds the file's time
     /// of last change, as the server reports it.
     pub fn sftp(server: &Sftp, path: impl Into<Arc<str>>) -> Self {
         Self {
             workbook: Place::Sftp(Remote::on(server.clone(), path.into())),
             sheet: None,
+            parked: Parked::default(),
         }
     }
 
@@ -336,6 +342,7 @@ impl Xlsx {
         Self {
             workbook: Place::Memory(bytes.into()),
             sheet: None,
+            parked: Parked::default(),
         }
     }
 
@@ -346,6 +353,7 @@ impl Xlsx {
         Self {
             workbook: self.workbook,
             sheet: Some(name.into()),
+            parked: Parked::default(),
         }
     }
 }
@@ -354,28 +362,20 @@ impl Source for Xlsx {
     async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
         let (workbook, cursor, mark) = self.workbook.local(cursor).await?;
         let from = cursor.map(row).transpose()?;
-        let sheet = self.sheet.clone();
         let next = from.map_or(0, |(row, _)| row);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the read needs no tenant: the run read it before, and the thread gets only \
-                      the workbook, the sheet and the row"
-        )]
-        let read = laravel::task::spawn_blocking(move || {
-            let sheet = sheet.as_deref();
-            match workbook {
-                Local::Memory(bytes) => crate::xlsx::read(Cursor::new(bytes), sheet, next, limit),
-                Local::File(path) => {
-                    let file =
-                        std::fs::File::open(&path).map_err(|error| XlsxError::Unreadable {
-                            message: format!("{}: {error}", path.display()),
-                        })?;
-                    crate::xlsx::read(file, sheet, next, limit)
-                }
-                Local::Remote(file) => crate::xlsx::read(buffered(file), sheet, next, limit),
-            }
-        });
-        let page = read.await?.map_err(unreadable)?;
+        let requests = match self.parked.take(next) {
+            Some(requests) => requests,
+            None => self.serve(workbook, next),
+        };
+        let (reply, page) = oneshot::channel();
+        let stopped = || XlsxError::Unreadable {
+            message: "the reader of the sheet stopped".to_owned(),
+        };
+        let page = match requests.send((limit, reply)) {
+            Ok(()) => page.await.unwrap_or_else(|_| Err(stopped())),
+            Err(_) => Err(stopped()),
+        }
+        .map_err(unreadable)?;
         if let Some((_, length)) = from
             && length != page.length
         {
@@ -387,8 +387,62 @@ impl Source for Xlsx {
             }
             .into());
         }
+        if !page.end {
+            self.parked.park(page.next, requests);
+        }
 
         Ok(marked(sheet_records(page), mark))
+    }
+}
+
+impl Xlsx {
+    fn serve(&self, workbook: Local<Arc<[u8]>>, from: u32) -> mpsc::Sender<Request> {
+        let (requests, served) = mpsc::channel();
+        let sheet = self.sheet.clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the reader needs no tenant: the run read it before, and the thread gets only \
+                      the workbook, the sheet and the row"
+        )]
+        let _reader = laravel::task::spawn_blocking(move || {
+            let sheet = sheet.as_deref();
+            match workbook {
+                Local::Memory(bytes) => serve(Ok(Cursor::new(bytes)), sheet, from, &served),
+                Local::File(path) => {
+                    let file = std::fs::File::open(&path).map_err(|error| XlsxError::Unreadable {
+                        message: format!("{}: {error}", path.display()),
+                    });
+                    serve(file, sheet, from, &served);
+                }
+                Local::Remote(file) => serve(Ok(buffered(file)), sheet, from, &served),
+            }
+        });
+        requests
+    }
+}
+
+#[derive(Debug, Default)]
+struct Parked(Mutex<Option<(u32, mpsc::Sender<Request>)>>);
+
+impl Clone for Parked {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl Parked {
+    fn take(&self, from: u32) -> Option<mpsc::Sender<Request>> {
+        let mut parked = self.0.lock().ok()?;
+        match parked.take() {
+            Some((next, requests)) if next == from => Some(requests),
+            _ => None,
+        }
+    }
+
+    fn park(&self, next: u32, requests: mpsc::Sender<Request>) {
+        if let Ok(mut parked) = self.0.lock() {
+            *parked = Some((next, requests));
+        }
     }
 }
 

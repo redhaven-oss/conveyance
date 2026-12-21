@@ -8,7 +8,8 @@ use laravel::db::{self, col, values};
 use laravel::http::StatusCode;
 use laravel::validation::InvalidInput;
 use redhaven_conveyance::{
-    Batch, Csv, Error, Feed, Mapped, Parquet, Record, Source, Xlsx, prune, resume, run, start,
+    Batch, Csv, Error, Feed, Mapped, Parquet, Record, Records, Source, Xlsx, prune, resume, run,
+    start,
 };
 
 #[laravel::test(app = common::create)]
@@ -508,6 +509,30 @@ async fn a_run_of_a_workbook_stops_when_the_file_changed() -> laravel::Result<()
         ],
         "the first batch is written, and no record after it"
     );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_read_of_a_workbook_from_an_earlier_cursor_reads_from_its_row() -> laravel::Result<()> {
+    let source = Xlsx::bytes(workbook(CUSTOMERS)).sheet("Customers");
+    let ids = |records: &Records| -> Vec<String> {
+        records
+            .records
+            .iter()
+            .filter_map(|record| record.get("Customer ID").map(str::to_owned))
+            .collect()
+    };
+
+    let first = source.read(None, 2).await?;
+    let second = source.read(Some(&first.cursor), 2).await?;
+    let again = source.read(Some(&first.cursor), 2).await?;
+    let third = source.read(Some(&again.cursor), 2).await?;
+
+    assert_eq!(ids(&first), ["C-1", "C-2"]);
+    assert_eq!(ids(&second), ["C-3", "C-4"]);
+    assert_eq!(ids(&again), ["C-3", "C-4"]);
+    assert_eq!(ids(&third), ["C-5", "C-1"]);
+    assert!(third.end);
     Ok(())
 }
 
