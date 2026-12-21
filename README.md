@@ -33,8 +33,6 @@ redhaven_conveyance::create_tables!();
 A feed is a struct that implements `Feed`. Its fields are what one sync needs, such as the path of a file.
 
 ```rust
-use std::collections::BTreeMap;
-
 use laravel::db::{self, values};
 use redhaven_conveyance::{Batch, Csv, Feed, Record};
 use serde::{Deserialize, Serialize};
@@ -72,14 +70,14 @@ impl Feed for ImportCustomers {
         })
     }
 
+    fn key(&self, row: &CustomerInput) -> Option<String> {
+        Some(row.external_id.clone())
+    }
+
     async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
-        let mut last = BTreeMap::new();
-        for row in rows {
-            last.insert(row.external_id.clone(), row);
-        }
         let tenant = batch.tenant().unwrap_or_default();
-        let rows: Vec<_> = last
-            .into_values()
+        let rows: Vec<_> = rows
+            .into_iter()
             .map(|row| values! {
                 tenant_id: tenant,
                 external_id: row.external_id,
@@ -97,6 +95,7 @@ impl Feed for ImportCustomers {
 
 - `NAME` is the feed's stored name. Each run keeps it, so a change of the name hides the feed's runs.
 - `input` gives the JSON that the input decodes from. By default, it is each value as a string, by its name. `Record::number` gives a number when the text is one, and the text otherwise, so the input's rules reject it.
+- `key` gives the key of a valid input, such as its customer's ID. Of the rows of a batch with one key, `write` gets only the last, so one upsert writes each key once. By default, a row has no key, and `write` gets each row.
 - `write` gets the valid inputs of one batch, in the order of their records. It runs in the transaction that moves the checkpoint. So a batch that fails moves nothing, and a resume writes the same rows again.
 - `batch_size` is 500 by default.
 
@@ -156,7 +155,7 @@ Conveyance reads CSV, XLSX, Parquet, REST APIs, and tables of a database:
 - `Parquet::file(path)` reads a Parquet file. A resume opens the file once, and each read of the resume goes on from where the last one stopped. Each read checks the file's time of last change.
 - `Parquet::bytes(bytes)` reads a Parquet file in memory.
 - `Csv::disk("s3", "imports/customers.csv")`, `Xlsx::disk(..)`, and `Parquet::disk(..)` read a file on a disk of `laravel::storage`, such as an S3 bucket, a Laravel Cloud bucket, or a local disk. The disk's config holds the credentials. A resume copies the file to a temporary file once, and each read of the resume reads the copy.
-- `Csv::sftp(&server, "exports/customers.csv")`, `Xlsx::sftp(..)`, and `Parquet::sftp(..)` read a file on an SFTP server. A resume connects once, and each read asks the server for the bytes from the checkpoint, and for those that the file's parser needs, such as the header row or the footer of a Parquet file. No read downloads the whole file, and nothing is copied to disk.
+- `Csv::sftp(&server, "exports/customers.csv")`, `Xlsx::sftp(..)`, and `Parquet::sftp(..)` read a file on an SFTP server. A resume connects once, and each read asks the server for the bytes from the checkpoint, and for those that the file's parser needs, such as the footer of a Parquet file. A `Csv` reads the header row once. No read downloads the whole file, and nothing is copied to disk. A read whose open of the file fails on the connection of an earlier read connects again, and opens the file once more.
 - `Table::on("legacy", "customers")` reads a table of the connection `legacy` of the application's database config, in the order of its key, `id`. `.by("code")` names another key.
 - `Rest::new(request)` reads the pages of an API, from a request of `laravel::http::client`, with its URL, its auth, and its headers.
 
@@ -186,7 +185,7 @@ let source = Rest::new(client::get("https://api.example.com/customers").token(co
     .page_cursor("cursor", "/meta/next_cursor");
 ```
 
-A `Rest` record is a JSON object of an array of the body. `.records("/data")` names the array by its JSON pointer, and the body itself is the array without it. The next page is the `Link` header's `rel="next"`, `.page_number("page")`, or `.page_cursor("cursor", "/meta/next_cursor")`. A page number stops at a page without records, and a cursor at a missing, null, or empty one. A nested object's fields are named by their path, such as `address.city`. A string is its text, a number and a boolean their JSON, a null an empty value, and an array or an empty object its JSON text. A `Rest` cursor holds the number of records read of its page, and the page: its URL, its number, or its cursor. A failed request stops the run, and the next resume sends the request for the same page. A body that isn't JSON, or has no array of objects at the pointer, fails with `Error::Unreadable`, which names the URL without its query.
+A `Rest` record is a JSON object of an array of the body. `.records("/data")` names the array by its JSON pointer, and the body itself is the array without it. The next page is the `Link` header's `rel="next"`, `.page_number("page")`, or `.page_cursor("cursor", "/meta/next_cursor")`. A page number stops at a page without records, and a cursor at a missing, null, or empty one. A nested object's fields are named by their path, such as `address.city`. A string is its text, a number and a boolean their JSON, a null an empty value, and an array or an empty object its JSON text. A next URL of a `Link` header gets the request's query parameters that it lacks, so a parameter that it has is sent once. A resume fetches each page once, and the reads of one page share it. A `Rest` cursor holds the number of records read of its page, and the page: its URL, its number, or its cursor. A failed request stops the run, and the next resume sends the request for the same page. A body that isn't JSON, or has no array of objects at the pointer, fails with `Error::Unreadable`, which names the URL without its query.
 
 A `Table` record names its values by the row's columns. Each value is the text of its column's value: a number as its decimal, a boolean as the database gives it, such as `true` or `1`, a date, a time, and a timestamp as ISO 8601, a UUID as its text, and a JSON value as its JSON text. A null is an empty value. The key is a column of unique, non-null integers or texts, such as the primary key. A `Table` cursor holds the last key read, so a read takes the rows after it in the order of the key. A key of another type, a null key, and a column of bytes fail with `Error::Unreadable`, which names the column.
 
@@ -267,7 +266,7 @@ A record in the quarantine wrote no row, so the delete would delete its row too.
 
 ## The audit trail and the quarantine
 
-The run's row in `conveyance_runs` is its audit trail: its feed, status, counts, attempts, last error, and the times it started and ended. Its staged records stay in `conveyance_staging`, by their number, until a `prune`. Each rejected record is in `conveyance_quarantine`, with its number, its fields, and the errors of its input or its batch check, by field. A ragged record or a value of the wrong type gets an error of its own, under `record` or its field.
+The run's row in `conveyance_runs` is its audit trail: its feed, status, counts, attempts, last error, and the times it started and ended. Its staged records stay in `conveyance_staging`, by their number, until a `prune`, or until the run is done, for a feed whose `KEEPS_STAGING` is `false`. Each rejected record is in `conveyance_quarantine`, with its number, its fields, and the errors of its input or its batch check, by field. A ragged record or a value of the wrong type gets an error of its own, under `record` or its field.
 
 Each table has `tenant_id`, which holds the run's tenant, and is empty for a run of no tenant. Read them with a filter on it.
 
@@ -280,6 +279,8 @@ use std::time::Duration;
 
 let deleted = redhaven_conveyance::prune(&feed, Duration::from_hours(24 * 30)).await?;
 ```
+
+A feed that needs no audit trail of its records sets `const KEEPS_STAGING: bool = false;`. Then the resume that ends a run deletes the run's staging, a batch at a time. A resume of a done run deletes what is left, as after a stop. The run's row and its quarantine stay.
 
 ## Tenants
 
@@ -333,19 +334,19 @@ A test without the tenancy package passes work that fails in production, such as
 - The time of last change of an S3 object is in whole seconds. So an object that changed in place, with the same length, in the same second as the run's last copy, passes.
 - A test fakes a disk with `laravel::storage::fake("s3")`, before the application resolves a disk, and puts the file on it.
 - The time of last change of a file on an SFTP server is in whole seconds, as SFTP version 3 reports it. So a file that changed in place, with the same length, in the same second as the run's last read, passes.
-- A read of a file on an SFTP server reads the header row of a CSV file again at each batch. The client asks for some bytes ahead of each read, so a read takes up to a few hundred KiB more than its records. The first read of an `Xlsx` resume asks the server for the sheet up to the checkpoint, and opening a workbook asks for its parts more than once: some times the size of the file. The first read of a `Parquet` resume asks for the footer, and for the row group of the checkpoint. Each later read goes on from the last.
+- The client of an SFTP server asks for some bytes ahead of each read, so a read takes up to a few hundred KiB more than its records. The first read of an `Xlsx` resume asks the server for the sheet up to the checkpoint, and opening a workbook asks for its parts more than once: some times the size of the file. The first read of a `Parquet` resume asks for the footer, and for the row group of the checkpoint. Each later read goes on from the last.
 - An SFTP login is a password or a private key. Conveyance has no SSH agent, no keyboard-interactive login, and no user certificate. It reads no `known_hosts` file: the application gives the host key.
 - A `Table` reads in the order of its key. So a row that changes after the run read it, or a new row with a key before the cursor, waits for the next run. A key of texts is in the order of the column's collation, the same in each read.
 - A `Table` reads its connection whatever the work's tenant. A tenancy package that gives each tenant a database of its own doesn't change the connection that a `Table` names.
-- A `Rest` read sends the request for its page again at each batch. So a `batch_size` smaller than a page fetches the page once for each batch. Give the feed a `batch_size` of at least a page.
+- A `Rest` resume holds the records of one page in memory, from its first read of the page to the read of the next page.
 - A `Rest` page number of an API whose records move between pages, such as one that sorts new records first, loses records, or reads them twice. Use a cursor or a `Link` header where the API has one. An API has no mark of change, so a page that changed, and kept the records read before, passes.
-- A `Rest` next URL keeps the request's options, its query parameters too. So a query parameter that the `Link` URL also holds is sent twice. Give the request no query parameters of its pages.
-- A `Rest` checkpoint holds the next page's URL or cursor, as the API sent it. A `Link` header with a comma in a URL isn't read.
-- A failed request to an SFTP server, such as a connection that drops, stops the run. Conveyance doesn't retry it within the resume. The application's job retries the resume.
+- A `Rest` next URL keeps the request's options, its query parameters too, but those that the `Link` URL has with the same value. So a query parameter whose value the `Link` URL changes, such as an offset, is sent twice. Put such a parameter in the request's URL, not in its query parameters.
+- A `Rest` checkpoint holds the next page's URL or cursor, as the API sent it.
+- A read of a file on an SFTP server connects again once, when its open of the file fails on the connection of an earlier read. A request that fails after the open, such as when the connection drops in the middle of a read, stops the run. The application's job retries the resume.
 - A `Csv` record is text. `Record::number` reads an integer or a decimal, and nothing else, such as `1,200` or `$12`. Map such a value in `input` yourself.
-- A batch can hold two records of one key. One upsert of both fails on PostgreSQL with "ON CONFLICT DO UPDATE command cannot affect row a second time". `write` keeps the last record of each key, as the example does. Across batches, the later batch wins.
+- A batch can hold two records of one key. One upsert of both fails on PostgreSQL with "ON CONFLICT DO UPDATE command cannot affect row a second time". Give the feed a `key`, as the example does, and `write` gets the last record of each key. Across batches, the later batch wins.
 - Two runs that write the same rows at the same time can deadlock on MySQL and MariaDB. The database stops one, and its attempt fails. The next resume goes on from its checkpoint. A queued job retries by itself.
-- Each run's staged records stay in `conveyance_staging` after the run is done, until a `prune`.
+- Each run's staged records stay in `conveyance_staging` after the run is done, until a `prune`, unless the feed's `KEEPS_STAGING` is `false`.
 - A run applies one batch in one transaction, with the feed's `write`. A large `batch_size` holds the transaction longer, and the locks of its rows.
 - `resume` of a run whose feed changed its `Input` or its `write` applies the rest of the source with the new code. The earlier batches keep what the old code wrote.
 - A source reads each page apart. A source whose order changes between reads, such as a query without `order_by`, gives some records twice and others never.

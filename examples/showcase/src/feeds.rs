@@ -1,7 +1,5 @@
 //! The feed of the customers' CSV, and the input that validates each record.
 
-use std::collections::BTreeMap;
-
 use laravel::db::{self, Values, values};
 use redhaven_conveyance::{Batch, Csv, Feed, Record};
 use serde::{Deserialize, Serialize};
@@ -47,17 +45,17 @@ impl Feed for ImportCustomers {
         })
     }
 
+    // A file can have a customer twice in a batch. One upsert can't write a key twice on
+    // PostgreSQL, so the key makes the last record of each key win.
+    fn key(&self, row: &CustomerInput) -> Option<String> {
+        Some(row.external_id.clone())
+    }
+
     async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
-        // A file can have a customer twice in a batch. One upsert can't write a key twice on
-        // PostgreSQL, so the last record of each key wins.
-        let mut last = BTreeMap::new();
-        for row in rows {
-            last.insert(row.external_id.clone(), row);
-        }
         let tenant = batch.tenant().unwrap_or_default();
         let now = laravel::now().timestamp();
-        let rows: Vec<Values> = last
-            .into_values()
+        let rows: Vec<Values> = rows
+            .into_iter()
             .map(|row| {
                 values! {
                     tenant_id: tenant,
