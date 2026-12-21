@@ -222,6 +222,49 @@ async fn the_reads_after_the_first_of_a_workbook_go_on_from_where_it_stopped() -
 }
 
 #[laravel::test(app = common::create)]
+async fn the_reads_after_the_first_of_a_parquet_file_go_on_from_where_it_stopped()
+-> laravel::Result<()> {
+    let served = Served::start().await;
+    let mut text = String::from("Customer ID,Email,Name,Seats\n");
+    for row in 0..20_000 {
+        writeln!(
+            text,
+            "C-{row},customer-{row}@example.com,Customer {row},{row}"
+        )
+        .unwrap();
+    }
+    let bytes = parquet_in_groups(&text, 20_000);
+    std::fs::write(served.root.path().join("large.parquet"), &bytes).unwrap();
+    let source = Parquet::sftp(&served.sftp(), "large.parquet");
+    let first = source.read(None, 1_000).await?;
+    let opened = served.server.sent();
+
+    let mut cursor = first.cursor;
+    let mut records = first.records.len();
+    let mut reads = 1;
+    loop {
+        let read = source.read(Some(&cursor), 1_000).await?;
+        records += read.records.len();
+        reads += 1;
+        if read.end {
+            break;
+        }
+        cursor = read.cursor;
+    }
+
+    assert_eq!((records, reads), (20_000, 20));
+    let sent = served.server.sent() - opened;
+    assert!(
+        sent < bytes.len() as u64,
+        "the {} reads after the first, of a Parquet file of {} bytes in one row group, asked the \
+         server for {sent} bytes",
+        reads - 1,
+        bytes.len()
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
 async fn a_resume_after_a_file_on_an_sftp_server_changed_stops_the_run() -> laravel::Result<()> {
     let served = Served::start().await;
     served.write("customers.csv", CUSTOMERS, 1_700_000_000);

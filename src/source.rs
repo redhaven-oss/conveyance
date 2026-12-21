@@ -20,7 +20,7 @@ use crate::parquet::{Error as ParquetError, Page as Groups, Position};
 use crate::record::Record;
 use crate::rest::{Error as RestError, Page as RestPage};
 use crate::sftp::{Connection, Error as SftpError, File as RemoteFile, Login, Server as SftpLogin};
-use crate::xlsx::{Error as XlsxError, Page as Sheet, Request, serve};
+use crate::xlsx::{Error as XlsxError, Page as Sheet};
 
 /// Where the records of a feed come from.
 ///
@@ -297,7 +297,7 @@ fn refused(error: CsvError) -> Error {
 pub struct Xlsx {
     workbook: Place<Arc<[u8]>>,
     sheet: Option<Arc<str>>,
-    parked: Parked,
+    parked: Parked<u32, Sheet, XlsxError>,
 }
 
 impl Clone for Xlsx {
@@ -373,19 +373,18 @@ impl Source for Xlsx {
         let (workbook, cursor, mark) = self.workbook.local(cursor).await?;
         let from = cursor.map(row).transpose()?;
         let next = from.map_or(0, |(row, _)| row);
-        let requests = match self.parked.take(next) {
-            Some(requests) => requests,
-            None => self.serve(workbook, next),
-        };
-        let (reply, page) = oneshot::channel();
-        let stopped = || XlsxError::Unreadable {
-            message: "the reader of the sheet stopped".to_owned(),
-        };
-        let page = match requests.send((limit, reply)) {
-            Ok(()) => page.await.unwrap_or_else(|_| Err(stopped())),
-            Err(_) => Err(stopped()),
-        }
-        .map_err(unreadable)?;
+        let (page, requests) = self
+            .parked
+            .ask(
+                next,
+                limit,
+                || self.serve(workbook, next),
+                || XlsxError::Unreadable {
+                    message: STOPPED.to_owned(),
+                },
+            )
+            .await;
+        let page = page.map_err(unreadable)?;
         if let Some((_, length)) = from
             && length != page.length
         {
@@ -406,7 +405,11 @@ impl Source for Xlsx {
 }
 
 impl Xlsx {
-    fn serve(&self, workbook: Local<Arc<[u8]>>, from: u32) -> mpsc::Sender<Request> {
+    fn serve(
+        &self,
+        workbook: Local<Arc<[u8]>>,
+        from: u32,
+    ) -> mpsc::Sender<Asked<Sheet, XlsxError>> {
         let (requests, served) = mpsc::channel();
         let sheet = self.sheet.clone();
         #[expect(
@@ -417,25 +420,55 @@ impl Xlsx {
         let _reader = laravel::task::spawn_blocking(move || {
             let sheet = sheet.as_deref();
             match workbook {
-                Local::Memory(bytes) => serve(Ok(Cursor::new(bytes)), sheet, from, &served),
+                Local::Memory(bytes) => {
+                    crate::xlsx::serve(Ok(Cursor::new(bytes)), sheet, from, &served);
+                }
                 Local::File(path) => {
                     let file = std::fs::File::open(&path).map_err(|error| XlsxError::Unreadable {
                         message: format!("{}: {error}", path.display()),
                     });
-                    serve(file, sheet, from, &served);
+                    crate::xlsx::serve(file, sheet, from, &served);
                 }
-                Local::Remote(file) => serve(Ok(buffered(file)), sheet, from, &served),
+                Local::Remote(file) => crate::xlsx::serve(Ok(buffered(file)), sheet, from, &served),
             }
         });
         requests
     }
 }
 
-#[derive(Debug, Default)]
-struct Parked(Mutex<Option<(u32, mpsc::Sender<Request>)>>);
+const STOPPED: &str = "the reader of the file stopped";
 
-impl Parked {
-    fn take(&self, from: u32) -> Option<mpsc::Sender<Request>> {
+type Asked<P, E> = (usize, oneshot::Sender<Result<P, E>>);
+
+type Reader<K, P, E> = Option<(K, mpsc::Sender<Asked<P, E>>)>;
+
+#[derive(Debug)]
+struct Parked<K, P, E>(Mutex<Reader<K, P, E>>);
+
+impl<K, P, E> Default for Parked<K, P, E> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl<K: std::marker::Copy + PartialEq, P, E> Parked<K, P, E> {
+    async fn ask(
+        &self,
+        from: K,
+        limit: usize,
+        start: impl FnOnce() -> mpsc::Sender<Asked<P, E>>,
+        stopped: impl Fn() -> E,
+    ) -> (Result<P, E>, mpsc::Sender<Asked<P, E>>) {
+        let requests = self.take(from).unwrap_or_else(start);
+        let (reply, page) = oneshot::channel();
+        let page = match requests.send((limit, reply)) {
+            Ok(()) => page.await.unwrap_or_else(|_| Err(stopped())),
+            Err(_) => Err(stopped()),
+        };
+        (page, requests)
+    }
+
+    fn take(&self, from: K) -> Option<mpsc::Sender<Asked<P, E>>> {
         let mut parked = self.0.lock().ok()?;
         match parked.take() {
             Some((next, requests)) if next == from => Some(requests),
@@ -443,7 +476,7 @@ impl Parked {
         }
     }
 
-    fn park(&self, next: u32, requests: mpsc::Sender<Request>) {
+    fn park(&self, next: K, requests: mpsc::Sender<Asked<P, E>>) {
         if let Ok(mut parked) = self.0.lock() {
             *parked = Some((next, requests));
         }
@@ -512,16 +545,28 @@ fn unreadable(error: XlsxError) -> Error {
 /// let file = Parquet::file("storage/app/imports/customers.parquet");
 /// let stored = Parquet::disk("s3", "imports/customers.parquet");
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Parquet {
     file: Place<Arc<[u8]>>,
+    parked: Parked<Position, Groups, ParquetError>,
+}
+
+impl Clone for Parquet {
+    fn clone(&self) -> Self {
+        Self {
+            file: self.file.clone(),
+            parked: Parked::default(),
+        }
+    }
 }
 
 impl Parquet {
-    /// The Parquet file at `path`. Each read opens the file again.
+    /// The Parquet file at `path`. A resume opens the file once, and each read goes on from where
+    /// the last read stopped. Each read checks the file's time of last change.
     pub fn file(path: impl Into<PathBuf>) -> Self {
         Self {
             file: Place::File(path.into()),
+            parked: Parked::default(),
         }
     }
 
@@ -533,16 +578,18 @@ impl Parquet {
     pub fn disk(disk: impl Into<Arc<str>>, path: impl Into<Arc<str>>) -> Self {
         Self {
             file: Place::Disk(Stored::on(disk.into(), path.into())),
+            parked: Parked::default(),
         }
     }
 
     /// The Parquet file at `path` on the SFTP server `server`.
     ///
-    /// A resume connects once, and reads the footer and the row groups of each batch from the
-    /// server. The cursor holds the file's time of last change, as the server reports it.
+    /// A resume connects once, and opens the file once: it reads the footer once, and each row
+    /// group once. The cursor holds the file's time of last change, as the server reports it.
     pub fn sftp(server: &Sftp, path: impl Into<Arc<str>>) -> Self {
         Self {
             file: Place::Sftp(Remote::on(server.clone(), path.into())),
+            parked: Parked::default(),
         }
     }
 
@@ -550,6 +597,7 @@ impl Parquet {
     pub fn bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
         Self {
             file: Place::Memory(bytes.into()),
+            parked: Parked::default(),
         }
     }
 }
@@ -559,23 +607,18 @@ impl Source for Parquet {
         let (file, cursor, mark) = self.file.local(cursor).await?;
         let from = cursor.map(group).transpose()?;
         let position = from.map_or_else(Position::default, |(position, _)| position);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the read needs no tenant: the run read it before, and the thread gets only \
-                      the file and the position"
-        )]
-        let read = laravel::task::spawn_blocking(move || match file {
-            Local::Memory(bytes) => crate::parquet::read_bytes(bytes, position, limit),
-            Local::File(path) => {
-                let file =
-                    std::fs::File::open(&path).map_err(|error| ParquetError::Unreadable {
-                        message: format!("{}: {error}", path.display()),
-                    })?;
-                crate::parquet::read(file, position, limit)
-            }
-            Local::Remote(file) => crate::parquet::read_seekable(buffered(file), position, limit),
-        });
-        let page = read.await?.map_err(not_parquet)?;
+        let (page, requests) = self
+            .parked
+            .ask(
+                position,
+                limit,
+                || serve_parquet(file, position),
+                || ParquetError::Unreadable {
+                    message: STOPPED.to_owned(),
+                },
+            )
+            .await;
+        let page = page.map_err(not_parquet)?;
         if let Some((_, length)) = from
             && length != page.length
         {
@@ -588,8 +631,35 @@ impl Source for Parquet {
             .into());
         }
 
+        if !page.end {
+            self.parked.park(page.next, requests);
+        }
+
         Ok(marked(group_records(page), mark))
     }
+}
+
+fn serve_parquet(
+    file: Local<Arc<[u8]>>,
+    from: Position,
+) -> mpsc::Sender<Asked<Groups, ParquetError>> {
+    let (requests, served) = mpsc::channel();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the reader needs no tenant: the run read it before, and the thread gets only \
+                  the file and the position"
+    )]
+    let _reader = laravel::task::spawn_blocking(move || match file {
+        Local::Memory(bytes) => crate::parquet::serve_bytes(bytes, from, &served),
+        Local::File(path) => {
+            let file = std::fs::File::open(&path).map_err(|error| ParquetError::Unreadable {
+                message: format!("{}: {error}", path.display()),
+            });
+            crate::parquet::serve_file(file, from, &served);
+        }
+        Local::Remote(file) => crate::parquet::serve_seekable(buffered(file), from, &served),
+    });
+    requests
 }
 
 fn group(cursor: &str) -> Result<(Position, u64), Error> {

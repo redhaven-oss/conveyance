@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
@@ -9,10 +10,14 @@ use chrono::{DateTime, NaiveTime};
 use num_bigint::{BigInt, Sign};
 use parquet::basic::LogicalType;
 use parquet::data_type::Decimal;
-use parquet::file::reader::{ChunkReader, FileReader, Length, SerializedFileReader};
+use parquet::file::reader::{
+    ChunkReader, FileReader, Length, RowGroupReader, SerializedFileReader,
+};
+use parquet::record::reader::RowIter;
 use parquet::record::{Field, Row};
 use parquet::schema::types::Type;
 use serde_json::{Map, Number, Value};
+use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Position {
@@ -35,27 +40,83 @@ pub(crate) enum Error {
     PastTheEnd { position: Position, groups: usize },
 }
 
-pub(crate) fn read(file: File, from: Position, limit: usize) -> Result<Page, Error> {
-    let length = file.metadata().map_err(unreadable)?.len();
-    page(file, length, from, limit)
+pub(crate) type Request = (usize, oneshot::Sender<Result<Page, Error>>);
+
+pub(crate) fn serve_file(file: Result<File, Error>, from: Position, requests: &Receiver<Request>) {
+    serve(file.and_then(sized), from, requests);
 }
 
-pub(crate) fn read_seekable<R: Read + Seek + Send + 'static>(
-    mut file: R,
+pub(crate) fn serve_seekable<R: Read + Seek + Send + 'static>(
+    file: R,
     from: Position,
-    limit: usize,
-) -> Result<Page, Error> {
+    requests: &Receiver<Request>,
+) {
+    serve(seekable(file), from, requests);
+}
+
+pub(crate) fn serve_bytes(bytes: Arc<[u8]>, from: Position, requests: &Receiver<Request>) {
+    serve(Ok(in_memory(bytes)), from, requests);
+}
+
+fn sized(file: File) -> Result<(File, u64), Error> {
+    let length = file.metadata().map_err(unreadable)?.len();
+    Ok((file, length))
+}
+
+fn seekable<R: Read + Seek + Send + 'static>(mut file: R) -> Result<(Seekable<R>, u64), Error> {
     let length = file.seek(SeekFrom::End(0)).map_err(unreadable)?;
     let file = Seekable {
         file: Arc::new(Mutex::new(file)),
         length,
     };
-    page(file, length, from, limit)
+    Ok((file, length))
 }
 
-pub(crate) fn read_bytes(bytes: Arc<[u8]>, from: Position, limit: usize) -> Result<Page, Error> {
+fn in_memory(bytes: Arc<[u8]>) -> (Bytes, u64) {
     let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    page(Bytes::from_owner(bytes), length, from, limit)
+    (Bytes::from_owner(bytes), length)
+}
+
+fn serve<R: ChunkReader + 'static>(
+    file: Result<(R, u64), Error>,
+    from: Position,
+    requests: &Receiver<Request>,
+) {
+    let opened = file.and_then(|(file, length)| {
+        let reader = SerializedFileReader::new(file).map_err(unreadable)?;
+        Ok((reader, length))
+    });
+    let (reader, length) = match opened {
+        Ok(opened) => opened,
+        Err(error) => return refuse(requests, error),
+    };
+    let groups = match row_groups(&reader) {
+        Ok(groups) => groups,
+        Err(error) => return refuse(requests, error),
+    };
+    let mut pages = match Pages::start(&reader, &groups, from, length) {
+        Ok(pages) => pages,
+        Err(error) => return refuse(requests, error),
+    };
+    for (limit, reply) in requests {
+        if reply.send(pages.page(limit)).is_err() {
+            return;
+        }
+    }
+}
+
+fn refuse(requests: &Receiver<Request>, error: Error) {
+    if let Ok((_, reply)) = requests.recv() {
+        reply.send(Err(error)).ok();
+    }
+}
+
+fn row_groups<R: ChunkReader + 'static>(
+    reader: &SerializedFileReader<R>,
+) -> Result<Vec<Box<dyn RowGroupReader + '_>>, Error> {
+    (0..reader.num_row_groups())
+        .map(|group| reader.get_row_group(group).map_err(unreadable))
+        .collect()
 }
 
 struct Seekable<R> {
@@ -106,71 +167,128 @@ impl<R: Read + Seek> Read for Window<R> {
     }
 }
 
-fn page<R: ChunkReader + 'static>(
-    file: R,
+struct Pages<'a> {
+    groups: &'a [Box<dyn RowGroupReader + 'a>],
+    rows_of: Vec<usize>,
+    headers: Vec<String>,
+    units: Vec<Nanos>,
+    at: Position,
+    rows: Option<RowIter<'a>>,
     length: u64,
+}
+
+impl<'a> Pages<'a> {
+    fn start<R: ChunkReader + 'static>(
+        reader: &SerializedFileReader<R>,
+        groups: &'a [Box<dyn RowGroupReader + 'a>],
+        from: Position,
+        length: u64,
+    ) -> Result<Self, Error> {
+        let metadata = reader.metadata();
+        let columns = metadata
+            .file_metadata()
+            .schema_descr()
+            .root_schema()
+            .get_fields();
+        let rows_of: Vec<usize> = metadata
+            .row_groups()
+            .iter()
+            .map(|group| usize::try_from(group.num_rows()).unwrap_or(0))
+            .collect();
+        let rows_of_the_first = rows_of.get(from.group).copied().unwrap_or(0);
+        if from.group > rows_of.len() || from.row > rows_of_the_first {
+            return Err(Error::PastTheEnd {
+                position: from,
+                groups: rows_of.len(),
+            });
+        }
+
+        Ok(Self {
+            groups,
+            rows_of,
+            headers: columns
+                .iter()
+                .map(|column| column.name().to_owned())
+                .collect(),
+            units: columns.iter().map(|column| Nanos::of(column)).collect(),
+            at: from,
+            rows: None,
+            length,
+        })
+    }
+
+    fn page(&mut self, limit: usize) -> Result<Page, Error> {
+        let mut records = Vec::new();
+        while let Some(group) = self.groups.get(self.at.group) {
+            let wanted = limit.saturating_sub(records.len());
+            if wanted == 0 {
+                break;
+            }
+            if self.rows.is_none() {
+                let mut rows = group.get_row_iter(None).map_err(unreadable)?;
+                for _ in 0..self.at.row {
+                    if rows.next().is_none() {
+                        break;
+                    }
+                }
+                self.rows = Some(rows);
+            }
+            let Some(rows) = self.rows.as_mut() else {
+                break;
+            };
+            for row in rows.take(wanted) {
+                records.push(values(&row.map_err(unreadable)?, &self.units));
+                self.at.row = self.at.row.saturating_add(1);
+            }
+            if self.at.row < self.rows_of.get(self.at.group).copied().unwrap_or(0) {
+                break;
+            }
+            self.at = Position {
+                group: self.at.group.saturating_add(1),
+                row: 0,
+            };
+            self.rows = None;
+        }
+
+        Ok(Page {
+            headers: self.headers.clone(),
+            records,
+            next: self.at,
+            end: self.at.group >= self.groups.len(),
+            length: self.length,
+        })
+    }
+}
+
+#[cfg(test)]
+fn once<R: ChunkReader + 'static>(
+    file: Result<(R, u64), Error>,
     from: Position,
     limit: usize,
 ) -> Result<Page, Error> {
+    let (file, length) = file?;
     let reader = SerializedFileReader::new(file).map_err(unreadable)?;
-    let metadata = reader.metadata();
-    let columns = metadata
-        .file_metadata()
-        .schema_descr()
-        .root_schema()
-        .get_fields();
-    let headers = columns
-        .iter()
-        .map(|column| column.name().to_owned())
-        .collect();
-    let units: Vec<_> = columns.iter().map(|column| Nanos::of(column)).collect();
-    let groups = metadata.num_row_groups();
-    let rows = |group: usize| {
-        metadata
-            .row_groups()
-            .get(group)
-            .map_or(0, |group| usize::try_from(group.num_rows()).unwrap_or(0))
-    };
-    if from.group > groups || from.row > rows(from.group) {
-        return Err(Error::PastTheEnd {
-            position: from,
-            groups,
-        });
-    }
+    let groups = row_groups(&reader)?;
+    Pages::start(&reader, &groups, from, length)?.page(limit)
+}
 
-    let mut records = Vec::new();
-    let mut at = from;
-    for group in from.group..groups {
-        let wanted = limit.saturating_sub(records.len());
-        if wanted == 0 {
-            break;
-        }
-        let rows_of_the_group = reader.get_row_group(group).map_err(unreadable)?;
-        for row in rows_of_the_group
-            .get_row_iter(None)
-            .map_err(unreadable)?
-            .skip(at.row)
-            .take(wanted)
-        {
-            records.push(values(&row.map_err(unreadable)?, &units));
-            at.row = at.row.saturating_add(1);
-        }
-        if at.row < rows(group) {
-            break;
-        }
-        at = Position {
-            group: group.saturating_add(1),
-            row: 0,
-        };
-    }
+#[cfg(test)]
+fn read(file: File, from: Position, limit: usize) -> Result<Page, Error> {
+    once(sized(file), from, limit)
+}
 
-    Ok(Page {
-        headers,
-        records,
-        next: at,
-        end: at.group >= groups,
-        length,
-    })
+#[cfg(test)]
+fn read_seekable<R: Read + Seek + Send + 'static>(
+    file: R,
+    from: Position,
+    limit: usize,
+) -> Result<Page, Error> {
+    once(seekable(file), from, limit)
+}
+
+#[cfg(test)]
+fn read_bytes(bytes: Arc<[u8]>, from: Position, limit: usize) -> Result<Page, Error> {
+    once(Ok(in_memory(bytes)), from, limit)
 }
 
 #[derive(Clone, Copy)]
@@ -397,6 +515,32 @@ mod tests {
 
     fn names(records: &[Vec<String>]) -> Vec<&str> {
         records.iter().map(|record| record[1].as_str()).collect()
+    }
+
+    #[test]
+    fn the_pages_of_one_reader_are_the_pages_of_a_read_from_the_position_of_each() {
+        for group in 1..=6 {
+            let bytes = customers(group);
+            for limit in 1..=6 {
+                let (file, length) = in_memory(Arc::clone(&bytes));
+                let reader = SerializedFileReader::new(file).unwrap();
+                let groups = row_groups(&reader).unwrap();
+                let mut pages = Pages::start(&reader, &groups, at(0, 0), length).unwrap();
+                let mut from = at(0, 0);
+                loop {
+                    let next = pages.page(limit).unwrap();
+                    assert_eq!(
+                        next,
+                        page(&bytes, from, limit),
+                        "a page of {limit} from {from:?}, a row group of {group}"
+                    );
+                    if next.end {
+                        break;
+                    }
+                    from = next.next;
+                }
+            }
+        }
     }
 
     #[test]
