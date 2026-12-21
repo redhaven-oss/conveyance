@@ -207,6 +207,10 @@ mod tests {
             ),
             Some("https://a.example/2")
         );
+        assert_eq!(
+            next_link(r"<https://a.example/1>; title=a\, <https://a.example/2>; rel=next"),
+            Some("https://a.example/2")
+        );
         for none in [
             "",
             r#"<https://a.example/9>; rel="last""#,
