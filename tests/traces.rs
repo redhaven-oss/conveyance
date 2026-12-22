@@ -4,10 +4,12 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use common::deployment::Deployment;
 use common::*;
-use laravel::db::ErrorKind;
+use laravel::db::{self, ErrorKind, values};
 use laravel::str::Uuid;
 use redhaven_conveyance::{resume, run, start};
 use tracing::field::{Field, Visit};
@@ -124,6 +126,35 @@ fn events(seen: &[Seen], name: &str) -> Vec<BTreeMap<String, String>> {
         .collect()
 }
 
+/// The sum of each counter, by the name of its metric. A layer of metrics makes a label of each
+/// other field, its message too, so the feed is the only one.
+fn metrics(seen: &[Seen]) -> BTreeMap<String, u64> {
+    let mut metrics = BTreeMap::new();
+    for mut fields in events(seen, "conveyance.count") {
+        assert_eq!(fields.remove("feed").as_deref(), Some("customers"));
+        for (name, value) in fields {
+            let metric = name.strip_prefix("monotonic_counter.");
+            let metric = metric.unwrap_or_else(|| panic!("`{name}` would be a label"));
+            *metrics.entry(metric.to_owned()).or_default() += value.parse::<u64>().unwrap();
+        }
+    }
+    metrics
+}
+
+/// The metrics of the records of `CUSTOMERS`, each counted once, and of `runs`.
+fn counted(runs: &[(&str, u64)]) -> BTreeMap<String, u64> {
+    [
+        ("conveyance.records.read", 6),
+        ("conveyance.records.written", 3),
+        ("conveyance.records.rejected", 3),
+        ("conveyance.runs.done", 1),
+    ]
+    .iter()
+    .chain(runs)
+    .map(|(name, value)| ((*name).to_owned(), *value))
+    .collect()
+}
+
 #[laravel::test(app = common::create)]
 async fn a_run_is_a_span_with_an_event_for_each_batch_each_quarantined_record_and_its_end()
 -> laravel::Result<()> {
@@ -186,6 +217,7 @@ async fn a_run_is_a_span_with_an_event_for_each_batch_each_quarantined_record_an
     );
     assert_eq!(events(&seen, "conveyance.retry"), NONE);
     assert_eq!(events(&seen, "conveyance.resume"), NONE);
+    assert_eq!(metrics(&seen), counted(&[]));
     Ok(())
 }
 
@@ -275,6 +307,13 @@ async fn a_run_after_a_failed_attempt_is_a_retry() -> laravel::Result<()> {
         [fields(&[("attempt", "2"), ("applied", "2")])]
     );
     assert_eq!(events(&seen, "conveyance.resume"), NONE);
+    assert_eq!(
+        metrics(&seen),
+        counted(&[
+            ("conveyance.attempts.failed", 1),
+            ("conveyance.runs.retried", 1)
+        ])
+    );
     Ok(())
 }
 
@@ -288,6 +327,13 @@ async fn a_run_after_an_attempt_that_never_ended_it_is_a_resume() -> laravel::Re
     );
     assert_eq!(events(&seen, "conveyance.retry"), NONE);
     assert_eq!(events(&seen, "conveyance.done").len(), 1);
+    assert_eq!(
+        metrics(&seen),
+        counted(&[
+            ("conveyance.attempts.failed", 1),
+            ("conveyance.runs.resumed", 1)
+        ])
+    );
     Ok(())
 }
 
@@ -314,6 +360,38 @@ async fn a_cancelled_transaction_is_an_event_and_its_batch_is_one() -> laravel::
     assert_eq!(events(&seen, "conveyance.quarantine").len(), 3);
     assert_eq!(events(&seen, "conveyance.done").len(), 1);
     assert_eq!(events(&seen, "conveyance.retry"), NONE);
+    assert_eq!(metrics(&seen), counted(&[]));
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn an_after_batch_that_fails_is_an_event_without_its_error() -> laravel::Result<()> {
+    let feed = Watched {
+        fails: true,
+        ..Watched::of(CUSTOMERS)
+    };
+
+    let (report, seen) = Box::pin(Kept::of(within(tenant("acme"), run(&feed)))).await;
+
+    let id = report?.run.to_string();
+    let failed = |first: &str| {
+        fields(&[
+            ("feed", "customers"),
+            ("run", &id),
+            ("tenant", "acme"),
+            ("first", first),
+        ])
+    };
+    assert_eq!(
+        events(&seen, "conveyance.after_batch_failed"),
+        [failed("1"), failed("3"), failed("5")]
+    );
+    assert_eq!(events(&seen, "conveyance.done").len(), 1);
+    let texts = || seen.iter().flat_map(|seen| seen.fields.values());
+    assert!(
+        texts().all(|text| !text.contains("ada@example.com")),
+        "{seen:?}"
+    );
     Ok(())
 }
 
@@ -331,5 +409,39 @@ async fn a_resume_of_a_done_run_ends_nothing() -> laravel::Result<()> {
     assert_eq!(events(&seen, "conveyance.done"), NONE);
     assert_eq!(events(&seen, "conveyance.batch"), NONE);
     assert_eq!(named(&seen, "conveyance.run").len(), 1);
+    assert_eq!(metrics(&seen), BTreeMap::new());
     Ok(())
+}
+
+/// A second worker reads the status `running`. Then the first ends the run, before the claim of the
+/// second. The hook runs before the claim's statement has a connection, so it can end the run there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_whose_run_ends_before_its_claim_resumes_nothing() {
+    let deployment = Deployment::new("ended");
+    deployment
+        .run(deployment.configure().create(), async || {
+            let feed = ImportCustomers::of(CUSTOMERS);
+            let id = start(&feed).await?;
+            let set = |status: &'static str| {
+                db::table("conveyance_runs").update(values! { status: status })
+            };
+            set("running").await?;
+            let ended = AtomicBool::new(false);
+            db::manager().before_executing(move |query| {
+                if query.sql.starts_with("update") && !ended.swap(true, Ordering::SeqCst) {
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(async { set("done").await })
+                    })?;
+                }
+                Ok(())
+            });
+
+            let (report, seen) = Box::pin(Kept::of(resume(&feed, id))).await;
+
+            assert_eq!(report?.attempts, 0, "it claimed nothing");
+            assert_eq!(events(&seen, "conveyance.resume"), NONE);
+            assert_eq!(metrics(&seen), BTreeMap::new());
+            Ok(())
+        })
+        .await;
 }

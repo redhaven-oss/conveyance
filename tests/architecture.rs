@@ -115,15 +115,15 @@ const SURFACES: [(&str, &[&str], &str); 18] = [
     (
         "laravel::routing",
         &["route"],
-        "Only `src/route.rs` registers a route: the route of a run's status, which the \
-         application turns on. A run never answers a request. Add what you need to `StatusRoute` \
-         or `show_status`.",
+        "Only `src/route.rs` registers a route: the routes of a feed's runs, which the \
+         application turns on. A run never answers a request. Add what you need to `StatusRoute`, \
+         `show_status`, or `show_runs`.",
     ),
     (
         "laravel::http",
         &["route"],
-        "Only `src/route.rs` answers a request, with the JSON of a run's status. Add what you need \
-         to `show_status`, and give the other modules plain values.",
+        "Only `src/route.rs` answers a request, with the JSON of a feed's runs. Add what you need \
+         to `show_status` or `show_runs`, and give the other modules plain values.",
     ),
     (
         "laravel::foundation",

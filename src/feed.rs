@@ -164,7 +164,8 @@ pub trait Feed: Send + Sync + 'static {
     /// Then nothing of the batch stays, and the run reads the batch's records again, and calls
     /// [`check_batch`](Feed::check_batch) and this again. So send nothing outside the database here,
     /// such as an email: a batch can send it twice. Work for after the commit goes in
-    /// `laravel::db::after_commit`.
+    /// [`after_batch`](Feed::after_batch), whose failure doesn't stop the run, or in
+    /// `laravel::db::after_commit`, whose failure does.
     ///
     /// # Errors
     ///
@@ -217,6 +218,59 @@ pub trait Feed: Send + Sync + 'static {
     ) -> impl Future<Output = laravel::Result<Vec<Result<Self::Input, InvalidInput>>>> + Send {
         let _ = batch;
         std::future::ready(Ok(rows.into_iter().map(Ok).collect()))
+    }
+
+    /// Runs after a batch committed, outside its transaction, such as to push the run's progress to
+    /// a websocket. By default, it does nothing.
+    ///
+    /// It gets the batch and the counts, and never a record or an input:
+    ///
+    /// ```
+    /// use redhaven_conveyance::{Batch, BatchCounts};
+    ///
+    /// async fn after_batch(batch: &Batch, counts: &BatchCounts) -> laravel::Result<()> {
+    ///     let run = counts.run();
+    ///     push(batch.run(), run.written(), run.rejected()).await
+    /// }
+    /// # async fn push(_: laravel::str::Uuid, _: u64, _: u64) -> laravel::Result<()> { Ok(()) }
+    /// ```
+    ///
+    /// It runs in the run's tenant, as [`write`](Feed::write) does. It runs for each committed
+    /// batch, also for one whose records were all rejected. A batch that rolled back has no call,
+    /// and a batch that ran again after a deadlock has one.
+    ///
+    /// It runs at most once for a batch. A worker that stops between the commit and the call, as
+    /// in a crash, skips it, and no resume makes up for it. So a call is a hint: read the run with
+    /// [`status`](crate::status), or act on its end in [`finish`](Feed::finish).
+    ///
+    /// The run waits for it, so a slow one slows the run. Queue slow work.
+    ///
+    /// The call of the last batch comes before the same worker's [`finish`](Feed::finish). With two
+    /// workers of one run, the calls can come in another order than the batches, and one can come
+    /// after `finish`.
+    ///
+    /// A run inside a transaction of the caller never calls it, since its batches commit only with
+    /// that transaction.
+    ///
+    /// # Errors
+    ///
+    /// Its own error, which stops nothing: the run goes on. The run emits the event
+    /// `conveyance.after_batch_failed` without the error, which can quote tenant data. Report the
+    /// error here to keep it.
+    ///
+    /// # Panics
+    ///
+    /// A panic isn't caught. It ends the call of [`resume`], as a panic of [`write`](Feed::write)
+    /// does. The batch stays committed, and the next resume goes on after it.
+    ///
+    /// [`resume`]: crate::resume
+    fn after_batch(
+        &self,
+        batch: &Batch,
+        counts: &BatchCounts,
+    ) -> impl Future<Output = laravel::Result<()>> + Send {
+        let _ = (batch, counts);
+        std::future::ready(Ok(()))
     }
 
     /// Ends a run, in the transaction that marks it done, after its last batch. By default, it
@@ -277,7 +331,7 @@ pub trait Feed: Send + Sync + 'static {
     }
 }
 
-/// What a [`Feed::write`] needs to know of its batch.
+/// What a [`Feed::write`] needs to know of its batch. [`Feed::after_batch`] gets it too.
 #[derive(Debug)]
 pub struct Batch {
     tenant: Option<String>,
@@ -310,6 +364,51 @@ impl Batch {
     #[must_use]
     pub fn first(&self) -> u64 {
         self.first
+    }
+}
+
+/// The counts of a batch that committed, for [`Feed::after_batch`].
+#[derive(Debug)]
+pub struct BatchCounts {
+    records: u64,
+    written: u64,
+    rejected: u64,
+    run: Run,
+}
+
+impl BatchCounts {
+    pub(crate) fn of(records: u64, written: u64, rejected: u64, run: Run) -> Self {
+        Self {
+            records,
+            written,
+            rejected,
+            run,
+        }
+    }
+
+    /// How many records the batch has: those written and those rejected.
+    #[must_use]
+    pub fn records(&self) -> u64 {
+        self.records
+    }
+
+    /// How many valid rows the batch wrote, as [`Run::written`] counts them.
+    #[must_use]
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+
+    /// How many records the batch put in the quarantine.
+    #[must_use]
+    pub fn rejected(&self) -> u64 {
+        self.rejected
+    }
+
+    /// The run, with its counts up to this batch. The source can have more records than
+    /// [`Run::read`] says, since the run reads them a batch at a time.
+    #[must_use]
+    pub fn run(&self) -> &Run {
+        &self.run
     }
 }
 
