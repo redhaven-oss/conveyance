@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use laravel::config::database::ConnectionConfig;
-use laravel::db::{self, Values, col, values};
+use laravel::db::{self, DatabaseError, ErrorKind, ServerError, Values, col, values};
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
 use redhaven_conveyance::{Batch, Csv, Feed, Record, Report};
@@ -310,6 +310,81 @@ impl Outages {
     /// Ends the outage: each later statement reaches the database.
     pub fn end(&self) {
         self.over.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The error of a statement whose transaction the database cancelled for `kind`, with the error
+/// number `errno` of MySQL and MariaDB. The error is a real one of the database, changed.
+pub async fn cancelled(kind: ErrorKind, errno: Option<u16>) -> laravel::Error {
+    let error = db::table("no_such_table")
+        .count()
+        .await
+        .expect_err("the database has no such table");
+    let error: &DatabaseError = error.downcast_ref().expect("an error of the database");
+    let mut error: ServerError = error.as_server_error().expect("of its server").clone();
+    error.kind = kind;
+    error.mysql_errno = errno;
+    DatabaseError::Database(error).into()
+}
+
+/// The customers of `CUSTOMERS`, whose write of each batch and whose `finish` the database cancels
+/// `times` times, after they did their work.
+pub struct Cancels {
+    pub times: usize,
+    pub kind: ErrorKind,
+    pub errno: Option<u16>,
+    /// The number of the first record, and the external IDs, of each write, and 0 for `finish`.
+    pub calls: Mutex<Vec<(u64, Vec<String>)>>,
+}
+
+impl Cancels {
+    pub fn of(times: usize, kind: ErrorKind, errno: Option<u16>) -> Self {
+        Self {
+            times,
+            kind,
+            errno,
+            calls: Mutex::default(),
+        }
+    }
+
+    async fn call(&self, first: u64, ids: Vec<String>) -> laravel::Result<()> {
+        let before = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((first, ids));
+            calls.iter().filter(|call| call.0 == first).count() - 1
+        };
+        if before < self.times {
+            return Err(cancelled(self.kind, self.errno).await);
+        }
+        Ok(())
+    }
+}
+
+impl Feed for Cancels {
+    const NAME: &'static str = "customers";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::text(CUSTOMERS)
+    }
+
+    fn input(&self, record: &Record) -> Value {
+        ImportCustomers::of(CUSTOMERS).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        let ids = rows.iter().map(|row| row.external_id.clone()).collect();
+        write_customers(rows, batch).await?;
+        self.call(batch.first(), ids).await
+    }
+
+    async fn finish(&self, _: &redhaven_conveyance::Run) -> laravel::Result<()> {
+        self.call(0, Vec::new()).await
+    }
+
+    fn batch_size(&self) -> usize {
+        2
     }
 }
 

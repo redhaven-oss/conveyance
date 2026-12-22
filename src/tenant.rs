@@ -1,6 +1,6 @@
 use redhaven_tenant_contract::{Current, Id, TenantTable};
 
-use crate::error::Error;
+use crate::error::{Error, NoTenant};
 use crate::feed::Feed;
 
 pub(crate) const RUNS: &str = "conveyance_runs";
@@ -24,6 +24,13 @@ impl Tenant {
             F::CENTRAL,
             F::NAME,
         )
+    }
+
+    pub(crate) fn only() -> Result<Self, NoTenant> {
+        match redhaven_tenant_contract::current() {
+            Current::Tenant(id) if !id.as_str().is_empty() => Ok(Self(Some(id))),
+            _ => Err(NoTenant),
+        }
     }
 
     pub(crate) fn as_str(&self) -> &str {

@@ -1,8 +1,8 @@
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::mpsc;
 
-use calamine::{DataRef, ExcelDateTime, Reader, Xlsx, XlsxCellReader};
-use tokio::sync::oneshot;
+use calamine::{Cell, DataRef, ExcelDateTime, Reader, Xlsx, XlsxCellReader};
+use chrono::TimeDelta;
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Page {
@@ -37,30 +37,30 @@ fn read<R: Read + Seek>(
     Pages::start(&mut workbook, &name, from, length)?.page(limit)
 }
 
-pub(crate) fn serve<R: Read + Seek>(
+pub(crate) async fn serve<R: Read + Seek>(
     file: Result<R, Error>,
     sheet: Option<&str>,
     from: u32,
-    requests: &mpsc::Receiver<Request>,
+    mut requests: mpsc::UnboundedReceiver<Request>,
 ) {
     let started = file.and_then(|file| open(file, sheet));
     let (mut workbook, name, length) = match started {
         Ok(opened) => opened,
-        Err(error) => return refuse(requests, error),
+        Err(error) => return refuse(requests, error).await,
     };
     let mut pages = match Pages::start(&mut workbook, &name, from, length) {
         Ok(pages) => pages,
-        Err(error) => return refuse(requests, error),
+        Err(error) => return refuse(requests, error).await,
     };
-    for (limit, reply) in requests {
+    while let Some((limit, reply)) = requests.recv().await {
         if reply.send(pages.page(limit)).is_err() {
             return;
         }
     }
 }
 
-fn refuse(requests: &mpsc::Receiver<Request>, error: Error) {
-    if let Ok((_, reply)) = requests.recv() {
+async fn refuse(mut requests: mpsc::UnboundedReceiver<Request>, error: Error) {
+    if let Some((_, reply)) = requests.recv().await {
         reply.send(Err(error)).ok();
     }
 }
@@ -89,7 +89,7 @@ struct Pages<'a, R: Read + Seek> {
     header: Option<u32>,
     headers: Vec<String>,
     from: u32,
-    held: Option<(u32, usize, String)>,
+    held: Option<Cell<DataRef<'a>>>,
     end: bool,
     length: u64,
 }
@@ -109,42 +109,41 @@ impl<'a, R: Read + Seek> Pages<'a, R> {
         })
     }
 
-    fn cell(&mut self) -> Result<Option<(u32, usize, String)>, Error> {
-        if let Some(held) = self.held.take() {
-            return Ok(Some(held));
+    fn cell(&mut self) -> Result<Option<Cell<DataRef<'a>>>, Error> {
+        match self.held.take() {
+            Some(held) => Ok(Some(held)),
+            None => self.cells.next_cell().map_err(unreadable),
         }
-        while let Some(cell) = self.cells.next_cell().map_err(unreadable)? {
-            let value = text(cell.get_value());
-            if value.is_empty() {
-                continue;
-            }
-            let (row, column) = cell.get_position();
-            let column =
-                usize::try_from(column.saturating_sub(self.first_column)).unwrap_or(usize::MAX);
-            return Ok(Some((row, column, value)));
-        }
-        Ok(None)
     }
 
     fn page(&mut self, limit: usize) -> Result<Page, Error> {
         let mut records: Vec<Vec<String>> = Vec::new();
         let mut last = None;
         while !self.end {
-            let Some((row, column, value)) = self.cell()? else {
+            let Some(cell) = self.cell()? else {
                 self.end = true;
                 break;
             };
+            let (row, column) = cell.get_position();
+            if row < self.from && self.header.is_some_and(|header| header != row) {
+                continue;
+            }
+            let value = text(cell.get_value());
+            if value.is_empty() {
+                continue;
+            }
+            let column =
+                usize::try_from(column.saturating_sub(self.first_column)).unwrap_or(usize::MAX);
             let values = match self.header {
                 None => {
                     self.header = Some(row);
                     &mut self.headers
                 }
                 Some(named) if row == named => &mut self.headers,
-                Some(_) if row < self.from => continue,
                 Some(_) => {
                     if last != Some(row) {
                         if records.len() >= limit {
-                            self.held = Some((row, column, value));
+                            self.held = Some(cell);
                             break;
                         }
                         records.push(Vec::new());
@@ -201,8 +200,7 @@ fn text(value: &DataRef<'_>) -> String {
 
 fn date_text(date: &ExcelDateTime) -> String {
     let text = if date.is_duration() {
-        date.as_duration()
-            .map(|duration| format!("PT{}S", duration.num_seconds()))
+        date.as_duration().map(duration_text)
     } else {
         date.as_datetime().map(|time| {
             let text = time.to_string().replacen(' ', "T", 1);
@@ -213,6 +211,14 @@ fn date_text(date: &ExcelDateTime) -> String {
         })
     };
     text.unwrap_or_else(|| date.as_f64().to_string())
+}
+
+fn duration_text(duration: TimeDelta) -> String {
+    let millis = duration.num_milliseconds();
+    let sign = if millis < 0 { "-" } else { "" };
+    let millis = millis.unsigned_abs();
+    let text = format!("PT{sign}{}.{:03}", millis / 1000, millis % 1000);
+    format!("{}S", text.trim_end_matches('0').trim_end_matches('.'))
 }
 
 fn unreadable(error: impl std::fmt::Display) -> Error {
@@ -461,6 +467,34 @@ mod tests {
                 "#DIV/0!"
             ]]
         );
+    }
+
+    #[test]
+    fn a_duration_keeps_its_milliseconds_without_the_noise_of_its_days() {
+        let durations = [
+            (0.0, "PT0S"),
+            (0.001, "PT0.001S"),
+            (0.1 + 0.2, "PT0.3S"),
+            (1.05, "PT1.05S"),
+            (29.999_999, "PT30S"),
+            (100.0, "PT100S"),
+            (93_630.25, "PT93630.25S"),
+            (-1.0, "PT-1S"),
+            (-0.5, "PT-0.5S"),
+        ];
+        let bytes = workbook(|sheet| {
+            let duration = Format::new().set_num_format("[h]:mm:ss.000");
+            sheet.write(0, 0, "duration").unwrap();
+            for (row, (seconds, _)) in (1..).zip(durations) {
+                sheet
+                    .write_with_format(row, 0, seconds / 86_400.0, &duration)
+                    .unwrap();
+            }
+        });
+
+        let page = page(&bytes, 0, 20);
+
+        assert_eq!(page.records, durations.map(|(_, text)| [text]));
     }
 
     #[test]

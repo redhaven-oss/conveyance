@@ -5,11 +5,21 @@
 mod common;
 
 use std::fmt::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::deployment::{Deployment, together};
-use common::{ImportCustomers, customers, quarantine, runs, staged};
-use laravel::db;
-use redhaven_conveyance::{Report, resume, start};
+use common::deployment::{Deployment, driver, together};
+use common::{
+    CUSTOMERS, Cancels, CustomerInput, ImportCustomers, conveyance, counts, customers,
+    expected_customers, expected_quarantine, quarantine, runs, staged, tenant, within,
+    write_customers,
+};
+use laravel::db::{self, Driver, ErrorKind, col, values};
+use redhaven_conveyance::{
+    Batch, Csv, Error, Feed, Record, Records, Report, Source, forget_tenant, resume, run, start,
+};
+use serde_json::Value;
+use tokio::sync::{Barrier, Notify};
 
 /// A CSV of `rows` customers. Each seventh has an invalid email, and each customer's ID comes
 /// twice, so the second record of it wins.
@@ -109,6 +119,105 @@ async fn many_workers_of_one_run_apply_each_record_once() {
         .await;
 }
 
+/// Two customers of a CSV text, whose write updates one at a time. Between the two, the first write
+/// of each run waits until the other run wrote its first customer. An upsert would hang here: on
+/// MySQL, it also locks the end of the table, so the other run could never write its first one.
+struct Crossed {
+    text: &'static str,
+    met: Arc<Barrier>,
+    writes: Arc<AtomicUsize>,
+}
+
+impl Feed for Crossed {
+    const NAME: &'static str = "crossed";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::text(self.text)
+    }
+
+    fn input(&self, record: &Record) -> Value {
+        ImportCustomers::of(self.text).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        let write = self.writes.fetch_add(1, Ordering::SeqCst);
+        for (at, row) in rows.into_iter().enumerate() {
+            db::table("customers")
+                .filter(col("external_id").eq(row.external_id))
+                .filter(col("tenant_id").eq(batch.tenant().unwrap_or_default()))
+                .update(values! { name: row.name })
+                .await?;
+            // SQLite runs one transaction at a time, so there the other run would never come.
+            if at == 0 && write < 2 && driver() != Driver::Sqlite {
+                self.met.wait().await;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[laravel::test]
+async fn two_runs_that_deadlock_on_the_same_rows_both_end_in_their_first_attempt() {
+    let deployment = Deployment::new("deadlock");
+    deployment
+        .run(deployment.configure().create(), async || {
+            let met = Arc::new(Barrier::new(2));
+            let writes = Arc::new(AtomicUsize::new(0));
+            let text = "Customer ID,Email,Name,Seats\n\
+                        C-1,ada@example.com,Ada Lovelace,1\n\
+                        C-2,grace@example.com,Grace Hopper,2\n";
+            let turned = "Customer ID,Email,Name,Seats\n\
+                          C-2,grace@example.com,Grace Hopper,2\n\
+                          C-1,ada@example.com,Ada Lovelace,1\n";
+            run(&ImportCustomers::of(text)).await?;
+
+            let reports: Vec<laravel::Result<Report>> = together([text, turned].map(|text| {
+                let feed = Crossed {
+                    text,
+                    met: Arc::clone(&met),
+                    writes: Arc::clone(&writes),
+                };
+                async move { run(&feed).await }
+            }))
+            .await;
+
+            for report in reports {
+                let report = report?;
+                assert_eq!((report.written, report.attempts), (2, 1));
+            }
+            assert_eq!(customers().await?.len(), 2);
+            let writes = writes.load(Ordering::SeqCst);
+            // A cancelled run writes again, and can lock its first customer before the other run gets
+            // it. Then the two deadlock again.
+            let deadlocked = driver() != Driver::Sqlite;
+            assert_eq!(writes > 2, deadlocked, "{writes} writes of two batches");
+            Ok(())
+        })
+        .await;
+}
+
+/// MariaDB fails a write of a row that changed after the snapshot of its transaction with 1020, and
+/// cancels the transaction. The framework then drops the connection, which a test that never
+/// commits can't lose.
+#[laravel::test]
+async fn a_transaction_that_mariadb_cancels_for_its_snapshot_runs_again() {
+    let deployment = Deployment::new("snapshot");
+    deployment
+        .run(deployment.configure().create(), async || {
+            let feed = Cancels::of(1, ErrorKind::Other, Some(1020));
+
+            let report = run(&feed).await?;
+
+            assert_eq!((counts(&report), report.attempts), ((6, 3, 3), 1));
+            assert_eq!(customers().await?, expected_customers(""));
+            assert_eq!(quarantine().await?, expected_quarantine(""));
+            Ok(())
+        })
+        .await;
+}
+
 #[laravel::test]
 async fn a_worker_that_stops_leaves_the_run_to_the_next_one() {
     let deployment = Deployment::new("stopped");
@@ -132,6 +241,90 @@ async fn a_worker_that_stops_leaves_the_run_to_the_next_one() {
             let staged: Vec<i64> = staged().await?.into_iter().map(|row| row.1).collect();
             assert_eq!(staged, (1..=60).collect::<Vec<_>>());
             assert_eq!(customers().await?.len(), last_emails(rows).len());
+            Ok(())
+        })
+        .await;
+}
+
+/// The first write of the run has begun, and its transaction is open.
+static WRITING: Notify = Notify::const_new();
+/// The delete of the tenant's rows is done.
+static FORGOTTEN: Notify = Notify::const_new();
+
+/// The CSV of the customers. Its second read waits until the tenant is forgotten.
+struct UntilForgotten;
+
+impl Source for UntilForgotten {
+    async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
+        if cursor.is_some() {
+            FORGOTTEN.notified().await;
+        }
+        Csv::text(CUSTOMERS).read(cursor, limit).await
+    }
+}
+
+/// The customers in batches of three. Its write holds the transaction open for a while. Then the
+/// third record goes to the quarantine.
+struct SlowWrite;
+
+impl Feed for SlowWrite {
+    const NAME: &'static str = "customers";
+    type Source = UntilForgotten;
+    type Input = CustomerInput;
+
+    fn source(&self) -> UntilForgotten {
+        UntilForgotten
+    }
+
+    fn input(&self, record: &Record) -> serde_json::Value {
+        ImportCustomers::of(CUSTOMERS).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await?;
+        WRITING.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        Ok(())
+    }
+
+    fn batch_size(&self) -> usize {
+        3
+    }
+}
+
+#[laravel::test]
+async fn a_run_in_progress_of_a_forgotten_tenant_stops_and_leaves_no_row_behind() {
+    let deployment = Deployment::new("forgotten");
+    deployment
+        .run(deployment.configure().create(), async || {
+            let id = within(tenant("acme"), start(&SlowWrite)).await?;
+
+            let done = together([true, false].map(|worker| async move {
+                if worker {
+                    let report = Box::pin(within(tenant("acme"), resume(&SlowWrite, id))).await;
+                    return report.map(|report| report.read);
+                }
+                WRITING.notified().await;
+                let deleted = within(tenant("acme"), forget_tenant()).await;
+                FORGOTTEN.notify_one();
+                deleted
+            }))
+            .await;
+
+            let [resumed, forgotten] = &done[..] else {
+                panic!("the worker and the delete are done: {done:?}");
+            };
+            let error = resumed.as_ref().expect_err("the run is gone");
+            assert!(
+                matches!(conveyance(error), Error::UnknownRun { feed: "customers" }),
+                "{error}"
+            );
+            let deleted = *forgotten.as_ref().unwrap();
+            assert_eq!(deleted, 1 + 3 + 1, "the open transaction's rows go too");
+            assert_eq!(runs().await?, []);
+            assert_eq!(staged().await?, []);
+            assert_eq!(quarantine().await?, []);
+            assert_eq!(customers().await?.len(), 2, "the committed batch stays");
             Ok(())
         })
         .await;

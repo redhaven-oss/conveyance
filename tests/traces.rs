@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use common::*;
+use laravel::db::ErrorKind;
 use laravel::str::Uuid;
-use redhaven_conveyance::{resume, start};
+use redhaven_conveyance::{resume, run, start};
 use tracing::field::{Field, Visit};
 use tracing::instrument::WithSubscriber;
 use tracing::span::{Attributes, Id, Record};
@@ -291,10 +292,38 @@ async fn a_run_after_an_attempt_that_never_ended_it_is_a_resume() -> laravel::Re
 }
 
 #[laravel::test(app = common::create)]
+async fn a_cancelled_transaction_is_an_event_and_its_batch_is_one() -> laravel::Result<()> {
+    let feed = Cancels::of(2, ErrorKind::Deadlock, None);
+
+    let (report, seen) = Box::pin(Kept::of(run(&feed))).await;
+
+    assert_eq!(report?.attempts, 1);
+    let cancelled = |applied: &str, retry: &str| fields(&[("applied", applied), ("retry", retry)]);
+    assert_eq!(
+        events(&seen, "conveyance.cancelled"),
+        [
+            cancelled("0", "1"),
+            cancelled("0", "2"),
+            cancelled("4", "1"),
+            cancelled("4", "2"),
+            cancelled("6", "1"),
+            cancelled("6", "2"),
+        ]
+    );
+    assert_eq!(events(&seen, "conveyance.batch").len(), 3);
+    assert_eq!(events(&seen, "conveyance.quarantine").len(), 3);
+    assert_eq!(events(&seen, "conveyance.done").len(), 1);
+    assert_eq!(events(&seen, "conveyance.retry"), NONE);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
 async fn a_resume_of_a_done_run_ends_nothing() -> laravel::Result<()> {
     let feed = ImportCustomers::of(CUSTOMERS);
     let id = start(&feed).await?;
-    resume(&feed, id).await?;
+    // Each `resume` of this file runs in `Kept::of`. `tracing` asks the first thread that emits an
+    // event whether to keep it, so one without a subscriber can turn it off for the other tests.
+    Box::pin(Kept::of(resume(&feed, id))).await.0?;
 
     let (report, seen) = Box::pin(Kept::of(resume(&feed, id))).await;
 

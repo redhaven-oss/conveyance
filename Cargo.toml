@@ -64,6 +64,8 @@ bytes = "1.9"
 calamine = { version = "0.40", features = ["dates"] }
 chrono = { version = "0.4.40", default-features = false }
 csv = "1"
+# The hash of a host's name in a `known_hosts` file. `russh` builds both.
+hmac = "0.13"
 laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
 num-bigint = "0.5"
 # Only the Parquet reader, its codecs, and the text of its values. Without Arrow: a run reads rows,
@@ -92,15 +94,17 @@ russh = { version = "0.66", default-features = false, features = [
     "ring",
 ] }
 russh-sftp = "4"
+sha1 = "0.11"
 # A staged record, a rejected row's errors, and the text that a feed's input decodes from. A
 # record of a REST page keeps the order of its object's fields.
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
 # The spans and events of a run. The application's subscriber, such as Laravel's, sends them on.
 tracing = "0.1"
-# The local copy of a file on a disk of `laravel::storage`, for the run that reads it.
+# The local copy of a file that only the fallback of a read-through disk has, for the run that reads
+# it.
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "rt", "sync"] }
+tokio = { version = "1", features = ["fs", "io-util", "rt", "sync", "time"] }
 
 # An application's own `laravel-rust` selects the database driver. The framework doesn't compile
 # without one, so a build of this crate alone selects one here.
@@ -135,8 +139,8 @@ serde = { version = "1", features = ["derive"] }
 stateright = "0.31"
 syn = { version = "2", features = ["full", "visit"] }
 # `tests/production.rs` starts workers at the same moment with Tokio's barrier. The framework
-# already runs on Tokio.
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+# already runs on Tokio. `tests/run.rs` stops a read that waits for a thread.
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 # Each target: the library and the tests. The rules for the library alone are at the top of
 # `src/lib.rs`. `clippy.toml` holds what a test may do, and the banned functions and types.

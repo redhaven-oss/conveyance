@@ -29,6 +29,8 @@ pub struct ImportCustomers {
 
 impl Feed for ImportCustomers {
     const NAME: &'static str = "customers";
+    // Raise it with a change that must not apply to the rest of a run in progress.
+    const VERSION: Option<u32> = Some(1);
     type Source = Csv;
     type Input = CustomerInput;
 

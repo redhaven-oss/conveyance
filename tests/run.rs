@@ -4,14 +4,15 @@
 mod common;
 
 use common::*;
-use laravel::config::filesystems::LaravelCloudDisk;
-use laravel::db::{self, col, values};
+use laravel::config::filesystems::{LaravelCloudDisk, LocalDisk, ReadThroughDisk};
+use laravel::db::{self, ErrorKind, col, values};
 use laravel::http::StatusCode;
 use laravel::http::client::{self, Request};
+use laravel::time::SignedDuration;
 use laravel::validation::InvalidInput;
 use redhaven_conveyance::{
-    Batch, Csv, Error, Feed, Mapped, Parquet, Record, Records, Source, State, Xlsx, prune, resume,
-    run, start, status,
+    Batch, Csv, Error, Feed, Mapped, OtherVersion, Parquet, Record, Records, Source, State, Xlsx,
+    forget_tenant, prune, resume, run, start, status,
 };
 
 #[laravel::test(app = common::create)]
@@ -400,6 +401,171 @@ async fn a_crashed_run_reads_as_running_with_its_committed_batches() -> laravel:
 }
 
 #[laravel::test(app = common::create)]
+async fn a_transaction_that_the_database_cancels_runs_again_in_the_same_attempt()
+-> laravel::Result<()> {
+    for kind in [ErrorKind::Deadlock, ErrorKind::SerializationFailure] {
+        let tenant_id = format!("{kind:?}");
+        let feed = Cancels::of(4, kind, None);
+
+        let report = Box::pin(within(tenant(&tenant_id), run(&feed))).await?;
+
+        assert_eq!((counts(&report), report.attempts), ((6, 3, 3), 1));
+        let (rows, rejected) = rows_of(&tenant_id).await?;
+        assert_eq!(rows, expected_customers(&tenant_id));
+        assert_eq!(rejected, expected_quarantine(&tenant_id));
+        let call = |first: u64, ids: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(|&id| id.to_owned()).collect();
+            vec![(first, ids); 5]
+        };
+        assert_eq!(
+            *feed.calls.lock().unwrap(),
+            [call(1, &["C-1", "C-2"]), call(5, &["C-1"]), call(0, &[])].concat(),
+            "each write gets the same rows again"
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_transaction_that_the_database_cancels_ten_times_in_a_row_fails_the_attempt()
+-> laravel::Result<()> {
+    let feed = Cancels::of(10, ErrorKind::Deadlock, None);
+    let id = start(&feed).await?;
+
+    let _ = resume(&feed, id).await.expect_err("the tenth cancel stops");
+
+    assert_eq!(feed.calls.lock().unwrap().len(), 10);
+    assert_eq!(customers().await?, vec![]);
+    let failed = status::<Cancels>(id).await?.expect("the run");
+    assert_eq!((failed.state, failed.report.attempts), (State::Failed, 1));
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn an_error_that_cancels_no_transaction_fails_the_attempt_at_once() -> laravel::Result<()> {
+    let feed = Cancels::of(1, ErrorKind::CheckViolation, Some(3819));
+
+    let _ = run(&feed).await.expect_err("the check fails");
+
+    assert_eq!(feed.calls.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_cancel_inside_a_transaction_of_the_caller_goes_to_the_caller() -> laravel::Result<()> {
+    let feed = Cancels::of(1, ErrorKind::Deadlock, None);
+
+    let _ = Box::pin(db::transaction(async |_| run(&feed).await))
+        .await
+        .expect_err("the caller's transaction is cancelled too");
+
+    assert_eq!(feed.calls.lock().unwrap().len(), 1);
+    assert_eq!(runs().await?, vec![]);
+    Ok(())
+}
+
+/// The customers of `CUSTOMERS`, whose feed has the version `V`, or none for 0. With `fails`, its
+/// write fails after the first batch.
+struct Versioned<const V: u32> {
+    fails: bool,
+}
+
+impl<const V: u32> Feed for Versioned<V> {
+    const NAME: &'static str = "customers";
+    const VERSION: Option<u32> = if V == 0 { None } else { Some(V) };
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::text(CUSTOMERS)
+    }
+
+    fn input(&self, record: &Record) -> serde_json::Value {
+        ImportCustomers::of(CUSTOMERS).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        if self.fails && batch.first() > 1 {
+            return Err(Outage.into());
+        }
+        write_customers(rows, batch).await
+    }
+
+    fn batch_size(&self) -> usize {
+        2
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_resume_by_a_feed_of_another_version_applies_nothing_and_says_so() -> laravel::Result<()>
+{
+    let id = start(&Versioned::<1> { fails: true }).await?;
+    let _ = resume(&Versioned::<1> { fails: true }, id)
+        .await
+        .expect_err("the second write fails");
+    let before = (runs().await?, staged().await?, customers().await?);
+
+    let error = resume(&Versioned::<2> { fails: false }, id)
+        .await
+        .expect_err("version 1 started the run");
+
+    let refused: &OtherVersion = error.downcast_ref().expect("a refusal");
+    assert_eq!(
+        (refused.feed, refused.started, refused.version),
+        ("customers", Some(1), 2)
+    );
+    let message = "a run of the feed `customers` started with version 1, and the feed now has \
+                   version 2; start a new run, or resume the run with the code that started it";
+    assert_eq!(error.to_string(), message);
+    assert_eq!((runs().await?, staged().await?, customers().await?), before);
+    let refused = status::<Versioned<2>>(id).await?.expect("the run");
+    assert_eq!((refused.state, refused.report.attempts), (State::Failed, 1));
+    assert_eq!(refused.error.as_deref(), Some(message));
+
+    let report = resume(&Versioned::<1> { fails: false }, id).await?;
+    assert_eq!((counts(&report), report.attempts), ((6, 3, 3), 2));
+    let done = resume(&Versioned::<2> { fails: false }, id).await?;
+    assert_eq!(done, report, "a done run applies nothing more");
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_without_a_version_is_refused_only_by_a_feed_with_one() -> laravel::Result<()> {
+    let feed = Versioned::<0> { fails: false };
+    let old = start(&feed).await?;
+
+    let error = resume(&Versioned::<1> { fails: false }, old)
+        .await
+        .expect_err("no version started the run");
+
+    assert!(
+        error.to_string().contains("started with no version"),
+        "{error}"
+    );
+    assert_eq!(counts(&resume(&feed, old).await?), (6, 3, 3));
+    let new = start(&Versioned::<1> { fails: false }).await?;
+    assert_eq!(counts(&resume(&feed, new).await?), (6, 3, 3));
+    let unknown = resume(&Versioned::<1> { fails: false }, laravel::str::uuid7())
+        .await
+        .unwrap_err();
+    assert!(matches!(conveyance(&unknown), Error::UnknownRun { .. }));
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_feed_without_a_version_never_names_the_column_of_the_version() -> laravel::Result<()> {
+    let attempts = attempts();
+
+    run(&Versioned::<0> { fails: false }).await?;
+
+    let statements = attempts.lock().unwrap().clone();
+    let naming = |text: &str| statements.iter().filter(|sql| sql.contains(text)).count();
+    assert!(naming("conveyance_runs") > 0);
+    assert_eq!(naming("version"), 0, "{statements:?}");
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
 async fn a_status_read_of_another_feed_or_an_unknown_id_is_no_run() -> laravel::Result<()> {
     let id = start(&ImportCustomers::of(CUSTOMERS)).await?;
 
@@ -584,6 +750,143 @@ async fn a_run_stops_when_one_byte_of_its_file_changed_in_place() -> laravel::Re
     Ok(())
 }
 
+/// Writes `text` to the file at `path`, with the time of last change `changed`.
+fn write_at(path: &std::path::Path, text: &str, changed: std::time::SystemTime) {
+    std::fs::write(path, text).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(changed)
+        .unwrap();
+}
+
+/// A time of last change in whole seconds, as a coarse clock of a file system gives it.
+fn whole_seconds(since: std::time::Duration) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(since.as_secs())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_change_of_a_file_during_a_read_of_it_fails_the_read() -> laravel::Result<()> {
+    let at = |seconds| std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+    let path = std::path::PathBuf::from(file("during", CUSTOMERS));
+    write_at(&path, CUSTOMERS, at(1_766_000_000));
+    let source = Csv::file(&path);
+
+    let (read, ()) = tokio::join!(source.read(None, 2), async {
+        write_at(&path, &CUSTOMERS.replace("Ada", "Eva"), at(1_766_000_001));
+    });
+
+    let error = read.expect_err("the file changed after the read checked its time");
+    assert!(
+        matches!(conveyance(&error), Error::SourceChanged { .. }),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_first_read_waits_until_no_change_can_keep_the_time_of_its_file() -> laravel::Result<()> {
+    let changed = whole_seconds(std::time::UNIX_EPOCH.elapsed()?);
+    let path = std::path::PathBuf::from(file("racy", CUSTOMERS));
+    write_at(&path, CUSTOMERS, changed);
+    let source = Csv::file(&path);
+    let soon = std::time::Duration::from_millis(100);
+
+    let (read, ()) = tokio::join!(source.read(None, 1), async {
+        tokio::time::sleep(soon).await;
+        write_at(&path, &CUSTOMERS.replace("Ada", "Eva"), changed);
+    });
+
+    let read = read?;
+    assert_eq!(read.records[0].get("Name"), Some("Eva Lovelace"));
+    let second = source.read(Some(&read.cursor), 1).await?;
+    assert_eq!(second.records[0].get("Customer ID"), Some("C-2"));
+
+    let (read, ()) = tokio::join!(source.read(None, 1), async {
+        tokio::time::sleep(soon).await;
+        write_at(
+            &path,
+            CUSTOMERS,
+            changed - std::time::Duration::from_secs(1),
+        );
+    });
+    let error = read.expect_err("the time of the file changed during the wait");
+    assert!(
+        matches!(conveyance(&error), Error::SourceChanged { .. }),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// Changes one digit of the time that the workbook `book` has for its first file, which no reader
+/// checks.
+fn flip_a_date(book: &mut [u8]) {
+    book[10] ^= 1;
+}
+
+/// Changes one letter of the name of the writer that the footer of the Parquet file `file` holds.
+fn flip_the_creator(file: &mut [u8]) {
+    let name = b"parquet-rs";
+    let at = file
+        .windows(name.len())
+        .rposition(|window| window == name)
+        .unwrap();
+    file[at] = b'P';
+}
+
+/// The first two records of `source`, whose content is `CUSTOMERS`, then the rest, from the
+/// cursor of the first read, and from the one that 0.2.7 wrote. Then the error of `changed`, with
+/// another content of the same length, from the cursor of the first read.
+async fn read_of_a_memory(
+    source: impl Source,
+    changed: impl Source,
+) -> laravel::Result<laravel::Error> {
+    let first = source.read(None, 2).await?;
+    let (old, mark) = first.cursor.rsplit_once('@').unwrap();
+    assert!(mark.starts_with('#'), "{mark}");
+    for cursor in [old, &first.cursor] {
+        let rest = source.read(Some(cursor), 10).await?;
+        assert_eq!(rest.records.len(), 4, "{cursor} {rest:?}");
+        assert_eq!(rest.records[0].get("Customer ID"), Some("C-3"));
+    }
+    changed.read(Some(old), 2).await?;
+
+    Ok(changed
+        .read(Some(&first.cursor), 2)
+        .await
+        .expect_err("the content changed"))
+}
+
+#[laravel::test(app = common::create)]
+async fn a_change_of_a_content_in_memory_that_keeps_its_length_stops_the_read()
+-> laravel::Result<()> {
+    let changed = CUSTOMERS.replace("Ada", "Eva");
+    let mut book = workbook(CUSTOMERS);
+    let mut file = parquet(CUSTOMERS);
+    let sources = [
+        read_of_a_memory(Csv::text(CUSTOMERS), Csv::text(changed)).await?,
+        {
+            let first = Xlsx::bytes(book.clone()).sheet("Customers");
+            flip_a_date(&mut book);
+            read_of_a_memory(first, Xlsx::bytes(book).sheet("Customers")).await?
+        },
+        {
+            let first = Parquet::bytes(file.clone());
+            flip_the_creator(&mut file);
+            read_of_a_memory(first, Parquet::bytes(file)).await?
+        },
+    ];
+
+    for error in sources {
+        assert!(
+            matches!(conveyance(&error), Error::SourceChanged { change } if change.starts_with("the hash of its content")),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
 #[laravel::test(app = common::create)]
 async fn a_missing_file_stops_the_run_and_names_the_file() -> laravel::Result<()> {
     let feed = ImportFile {
@@ -756,6 +1059,76 @@ async fn a_read_of_a_workbook_from_an_earlier_cursor_reads_from_its_row() -> lar
 }
 
 #[laravel::test(app = common::create)]
+async fn a_duration_of_a_workbook_is_a_duration_of_an_input() -> laravel::Result<()> {
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    let format = rust_xlsxwriter::Format::new().set_num_format("[h]:mm:ss.000");
+    let sheet = workbook.add_worksheet();
+    sheet.write(0, 0, "Length")?;
+    sheet.write_with_format(1, 0, 90.0 / 86_400.0, &format)?;
+    sheet.write_with_format(2, 0, 90.125 / 86_400.0, &format)?;
+    let source = Xlsx::bytes(workbook.save_to_buffer()?);
+
+    let read = source.read(None, 2).await?;
+
+    let lengths = read
+        .records
+        .iter()
+        .map(|record| serde_json::from_value(record.text("Length")))
+        .collect::<Result<Vec<SignedDuration>, _>>()?;
+    assert_eq!(
+        lengths,
+        [
+            SignedDuration::from_secs(90),
+            SignedDuration::from_millis(90_125)
+        ]
+    );
+    Ok(())
+}
+
+/// The pool of the runtime has one thread. A resume that held it between its reads would keep it
+/// from each other resume. The sources drop before the runtime, which waits for its threads.
+#[test]
+fn a_resume_holds_no_thread_between_its_reads() -> laravel::Result<()> {
+    async fn read_in_turns<S: Source>(sources: &[S]) -> laravel::Result<()> {
+        let mut cursors = vec![None; sources.len()];
+        for expected in [["C-1", "C-2"], ["C-3", "C-4"], ["C-5", "C-1"]] {
+            for (source, cursor) in sources.iter().zip(&mut cursors) {
+                let read = source.read(cursor.as_deref(), 2).await?;
+                let ids: Vec<_> = read
+                    .records
+                    .iter()
+                    .filter_map(|record| record.get("Customer ID"))
+                    .collect();
+                assert_eq!(ids, expected);
+                *cursor = Some(read.cursor);
+            }
+        }
+        Ok(())
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?;
+    let workbooks: Vec<_> = (0..4)
+        .map(|_| Xlsx::bytes(workbook(CUSTOMERS)).sheet("Customers"))
+        .collect();
+    let files: Vec<_> = (0..4)
+        .map(|_| Parquet::bytes(parquet_in_groups(CUSTOMERS, 6)))
+        .collect();
+    runtime.block_on(async {
+        let app = common::create();
+        let reads = app.scope(async || {
+            read_in_turns(&workbooks).await?;
+            read_in_turns(&files).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), reads)
+            .await
+            .expect("a resume holds the one thread of the pool between its reads")
+    })
+}
+
+#[laravel::test(app = common::create)]
 async fn a_read_of_a_parquet_file_from_an_earlier_cursor_reads_from_its_row() -> laravel::Result<()>
 {
     let source = Parquet::bytes(parquet_in_groups(CUSTOMERS, 6));
@@ -777,6 +1150,48 @@ async fn a_read_of_a_parquet_file_from_an_earlier_cursor_reads_from_its_row() ->
     assert_eq!(ids(&again), ["C-3", "C-4"]);
     assert_eq!(ids(&third), ["C-5", "C-1"]);
     assert!(third.end);
+    Ok(())
+}
+
+#[laravel::input]
+struct InstantInput {
+    at: laravel::time::Timestamp,
+}
+
+#[laravel::input]
+struct ClockInput {
+    at: laravel::time::civil::DateTime,
+}
+
+#[laravel::test(app = common::create)]
+async fn a_timestamp_of_a_parquet_file_decodes_as_an_instant_or_as_a_clock() -> laravel::Result<()>
+{
+    let nanos = arrow_array::TimestampNanosecondArray::from(vec![1_709_211_909_123_456_789]);
+    let columns: [(&str, arrow_array::ArrayRef); 2] = [
+        ("clock", std::sync::Arc::new(nanos.clone())),
+        ("instant", std::sync::Arc::new(nanos.with_timezone("UTC"))),
+    ];
+    let batch = arrow_array::RecordBatch::try_from_iter(columns).unwrap();
+    let mut bytes = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let source = Parquet::bytes(bytes);
+
+    let page = source.read(None, 1).await?;
+
+    let input = |column: &str| serde_json::json!({ "at": page.records[0].text(column) });
+    let instant: InstantInput = serde_json::from_value(input("instant"))?;
+    let clock: ClockInput = serde_json::from_value(input("clock"))?;
+    assert_eq!(instant.at.as_nanosecond(), 1_709_211_909_123_456_789);
+    assert_eq!(clock.at.to_string(), "2024-02-29T13:05:09.123456789");
+    assert!(serde_json::from_value::<ClockInput>(input("instant")).is_err());
+    assert!(serde_json::from_value::<InstantInput>(input("clock")).is_err());
+    let converted = instant
+        .at
+        .to_zoned_datetime(laravel::time::tz::TimeZone::UTC);
+    assert_eq!(converted.datetime(), clock.at);
     Ok(())
 }
 
@@ -925,7 +1340,11 @@ async fn a_run_of_a_parquet_file_resumes_after_each_row_group() -> laravel::Resu
                 .first()
                 .await?
                 .unwrap();
-            checkpoints.insert(cursor);
+            let position = cursor.map(|cursor| {
+                let (position, _hash) = cursor.split_once('@').unwrap();
+                position.to_owned()
+            });
+            checkpoints.insert(position);
         }
 
         let report = within(tenant(&tenant_id), resume(&feed, id)).await?;
@@ -1098,23 +1517,148 @@ async fn a_run_reads_each_kind_of_file_from_a_disk() -> laravel::Result<()> {
 }
 
 #[laravel::test(app = common::create)]
-async fn a_resume_reads_its_copy_of_a_file_on_a_disk() -> laravel::Result<()> {
+async fn a_file_on_a_local_disk_that_changes_during_a_resume_stops_the_run() -> laravel::Result<()>
+{
     let disk = laravel::storage::fake("local")?;
     disk.put("imports/customers.csv", CUSTOMERS).await?;
     let feed = ImportFrom {
         then: Some((
             "imports/customers.csv",
-            b"Customer ID,Email,Name,Seats\n".to_vec(),
+            CUSTOMERS.replace("alan", "eval").into_bytes(),
         )),
         ..ImportFrom::of(Csv::disk("local", "imports/customers.csv"))
     };
 
-    let report = run(&feed).await?;
+    let error = run(&feed)
+        .await
+        .expect_err("the file changed after the first batch");
 
-    assert_eq!(counts(&report), (6, 3, 3));
+    assert!(
+        matches!(conveyance(&error), Error::SourceChanged { change } if change.contains("time of last change")),
+        "{error}"
+    );
     assert_eq!(
-        rows_of("").await?,
-        (expected_customers(""), expected_quarantine(""))
+        customers().await?,
+        vec![
+            customer("", "C-1", "ada@example.com", 12),
+            customer("", "C-2", "grace@example.com", 3)
+        ]
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_source_on_a_local_disk_reads_the_file_in_place() -> laravel::Result<()> {
+    let disk = laravel::storage::fake("local")?;
+    disk.put("imports/customers.csv", CUSTOMERS).await?;
+    let source = Csv::disk("local", "imports/customers.csv");
+
+    let first = source.read(None, 2).await?;
+
+    let path = disk.path("imports/customers.csv")?.unwrap();
+    let shown = format!("{source:?}");
+    assert!(shown.contains(&format!("InPlace({path:?})")), "{shown}");
+    disk.delete("imports/customers.csv").await?;
+    let error = source
+        .read(Some(&first.cursor), 2)
+        .await
+        .expect_err("the file is gone");
+    assert!(
+        matches!(conveyance(&error), Error::Unreadable { record: 0, message } if message.starts_with(r#"the disk "local" can't read "imports/customers.csv": "#)),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[laravel::test(app = common::create)]
+async fn a_link_out_of_a_local_disk_is_not_read() -> laravel::Result<()> {
+    let disk = laravel::storage::fake("local")?;
+    disk.make_directory("imports").await?;
+    std::os::unix::fs::symlink(
+        file("outside", CUSTOMERS),
+        disk.path("imports/customers.csv")?.unwrap(),
+    )?;
+
+    let read = Csv::disk("local", "imports/customers.csv")
+        .read(None, 2)
+        .await;
+
+    assert!(read.is_err(), "{read:?}");
+    Ok(())
+}
+
+/// An application whose disk `through` reads `local`, then `archive`, and promotes to `local`, and
+/// whose disk `unpromoted` does the same without a promotion.
+fn with_read_through_disks() -> laravel::Application {
+    common::configure()
+        .with_config(|config, _| {
+            let disks = &mut config.filesystems;
+            disks.add_disk("archive", LocalDisk::new("archive"));
+            disks.add_disk("through", ReadThroughDisk::new("local", "archive"));
+            disks.add_disk(
+                "unpromoted",
+                ReadThroughDisk::new("local", "archive").without_promotion(),
+            );
+        })
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test(app = with_read_through_disks)]
+async fn a_file_that_a_read_through_disk_promotes_is_read_in_place() -> laravel::Result<()> {
+    let primary = laravel::storage::fake("local")?;
+    let archive = laravel::storage::fake("archive")?;
+    archive.put("customers.csv", CUSTOMERS).await?;
+    let source = Csv::disk("through", "customers.csv");
+
+    let first = source.read(None, 2).await?;
+
+    primary.assert_exists("customers.csv").await;
+    let shown = format!("{source:?}");
+    assert!(shown.contains("InPlace("), "{shown}");
+    let rest = source.clone().read(Some(&first.cursor), 10).await?;
+    assert_eq!(rest.records[0].get("Customer ID"), Some("C-3"));
+    assert!(rest.end);
+    Ok(())
+}
+
+#[laravel::test(app = with_read_through_disks)]
+async fn a_file_that_a_read_through_disk_does_not_promote_is_read_from_a_copy()
+-> laravel::Result<()> {
+    let primary = laravel::storage::fake("local")?;
+    let archive = laravel::storage::fake("archive")?;
+    archive.put("customers.csv", CUSTOMERS).await?;
+    let path = archive.path("customers.csv")?.unwrap();
+    let changed = whole_seconds(std::time::Duration::from_secs(1_766_000_000));
+    write_at(&path, CUSTOMERS, changed);
+    let source = Csv::disk("unpromoted", "customers.csv");
+
+    let first = source.read(None, 2).await?;
+
+    primary.assert_missing("customers.csv").await;
+    let shown = format!("{source:?}");
+    assert!(shown.contains("Copy {"), "{shown}");
+    let (old, mark) = first.cursor.rsplit_once('#').unwrap();
+    assert!(old.ends_with("@1766000000000000000"), "{old}");
+    for cursor in [old, &first.cursor] {
+        let rest = source.clone().read(Some(cursor), 10).await?;
+        assert_eq!(rest.records[0].get("Customer ID"), Some("C-3"));
+        assert!(rest.end);
+    }
+    let text = Csv::text(CUSTOMERS).read(None, 2).await?;
+    assert!(text.cursor.ends_with(mark), "{} {mark}", text.cursor);
+
+    write_at(&path, &CUSTOMERS.replace("Ada", "Eva"), changed);
+    source.read(Some(&first.cursor), 2).await?;
+    let error = source
+        .clone()
+        .read(Some(&first.cursor), 2)
+        .await
+        .expect_err("the content changed, and its time didn't");
+    assert!(
+        matches!(conveyance(&error), Error::SourceChanged { .. }),
+        "{error}"
     );
     Ok(())
 }
@@ -1329,8 +1873,8 @@ async fn a_read_of_a_cloud_disk_whose_response_ends_early_asks_for_the_rest() ->
 }
 
 #[laravel::test(app = with_a_cloud_disk)]
-async fn the_cursor_of_a_file_on_a_cloud_disk_holds_its_time_of_last_change() -> laravel::Result<()>
-{
+async fn the_cursor_of_a_file_on_a_cloud_disk_holds_its_time_and_a_hash_of_its_etag()
+-> laravel::Result<()> {
     let _http = client::fake().with(
         "storage.example.test/*",
         bucket("customers.csv", CUSTOMERS.into(), None, None),
@@ -1340,19 +1884,126 @@ async fn the_cursor_of_a_file_on_a_cloud_disk_holds_its_time_of_last_change() ->
     let records = source.read(None, 2).await?;
 
     assert!(
-        records.cursor.ends_with("@1797829200000000000"),
+        records
+            .cursor
+            .ends_with("@1797829200000000000#c81b8383f1b9e9be"),
         "{}",
         records.cursor
     );
     let shown = format!("{source:?}");
     assert!(
         shown.contains(&format!(
-            "Signed {{ size: {}, mark: \"1797829200000000000\", .. }}",
+            "Signed {{ size: {}, mark: \"1797829200000000000#c81b8383f1b9e9be\", .. }}",
             CUSTOMERS.len()
         )),
         "{shown}"
     );
     assert!(!shown.contains("storage.example.test"), "{shown}");
+    Ok(())
+}
+
+#[laravel::test(app = with_a_cloud_disk)]
+async fn a_file_on_a_cloud_disk_that_changed_within_its_second_stops_the_next_resume()
+-> laravel::Result<()> {
+    let _http = client::fake().with(
+        "storage.example.test/*",
+        bucket(
+            "customers.csv",
+            CUSTOMERS.into(),
+            Some((2, CUSTOMERS.replace("Ada", "Eva").into())),
+            None,
+        ),
+    );
+    let source = Csv::disk("cloud", "imports/customers.csv");
+    let first = source.read(None, 2).await?;
+
+    let error = source
+        .clone()
+        .read(Some(&first.cursor), 2)
+        .await
+        .expect_err("the file has another `ETag`, and the same time");
+
+    assert!(
+        matches!(conveyance(&error), Error::SourceChanged { change } if change.contains("`ETag`")),
+        "{error}"
+    );
+    let (of_0_2_7, _) = first.cursor.rsplit_once('#').unwrap();
+    let read = source.clone().read(Some(of_0_2_7), 2).await?;
+    assert_eq!(read.records[0].get("Customer ID"), Some("C-3"));
+    Ok(())
+}
+
+/// A bucket as [`bucket`]'s, which answers `status` to each GET, after the first `gets`, whose URL
+/// was signed in the same second as the first one's, or to each GET with `forever`.
+fn expiring(
+    gets: usize,
+    status: u16,
+    forever: bool,
+) -> impl Fn(&Request) -> client::FakeResponse + Send + Sync + 'static {
+    let open = bucket("customers.csv", CUSTOMERS.into(), None, None);
+    let got = std::sync::atomic::AtomicUsize::new(0);
+    let first = std::sync::OnceLock::new();
+    move |request| {
+        let expired = first.get_or_init(|| signed_at(request)) == &signed_at(request);
+        let got = got.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if got >= gets && (expired || forever) {
+            return client::response().status(status);
+        }
+        open(request)
+    }
+}
+
+/// The second in which the URL of `request` was signed.
+fn signed_at(request: &Request) -> String {
+    request
+        .url()
+        .split(['?', '&'])
+        .find(|pair| pair.starts_with("X-Amz-Date="))
+        .unwrap()
+        .to_owned()
+}
+
+#[laravel::test(app = with_a_cloud_disk)]
+async fn a_read_with_an_expired_url_signs_another_and_the_next_reads_use_it() -> laravel::Result<()>
+{
+    for status in [400, 401, 403] {
+        let http = client::fake().with("storage.example.test/*", expiring(2, status, false));
+        let source = Csv::disk("cloud", "imports/customers.csv");
+        let first = source.read(None, 2).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+
+        let second = source.read(Some(&first.cursor), 2).await?;
+        let third = source.read(Some(&second.cursor), 2).await?;
+
+        assert_eq!(second.records[0].get("Customer ID"), Some("C-3"));
+        assert_eq!(third.records.len(), 2);
+        assert!(third.end);
+        let sent = http.sent();
+        let [_, _, refused, renewed, next] = &*sent else {
+            panic!("{status}: {} requests", sent.len());
+        };
+        assert_eq!(refused.header("range"), renewed.header("range"));
+        assert_eq!(renewed.header("if-match"), Some("\"v1\""));
+        assert_ne!(signed_at(refused), signed_at(renewed));
+        assert_eq!(signed_at(renewed), signed_at(next));
+    }
+    Ok(())
+}
+
+#[laravel::test(app = with_a_cloud_disk)]
+async fn a_read_that_a_cloud_disk_refuses_twice_stops_the_run() -> laravel::Result<()> {
+    let http = client::fake().with("storage.example.test/*", expiring(1, 403, true));
+
+    let error = run(&ImportFrom::of(Csv::disk("cloud", "imports/customers.csv")))
+        .await
+        .expect_err("the bucket refuses the new URL too");
+
+    assert!(
+        matches!(conveyance(&error), Error::Unreadable { message, .. } if message.contains("the disk answered a read of the bytes from 0 with 403")),
+        "{error}"
+    );
+    assert!(!format!("{error:?}").contains("X-Amz"), "{error:?}");
+    assert_eq!(ranges(&http), ["bytes=0-0", "bytes=0-", "bytes=0-"]);
     Ok(())
 }
 
@@ -2109,5 +2760,41 @@ async fn a_prune_deletes_the_staging_of_each_done_run_of_its_feed_and_tenant_pas
         6,
         "each tenant's quarantine stays"
     );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_forgotten_tenant_s_records_go_500_at_a_time_and_a_later_call_deletes_the_rest()
+-> laravel::Result<()> {
+    let run = laravel::str::uuid7();
+    for numbers in [1..=600, 601..=1_200] {
+        let rows: Vec<_> = numbers
+            .map(|number: i64| {
+                values! {
+                    tenant_id: "acme",
+                    run_id: run,
+                    number: number,
+                    record: serde_json::json!([]),
+                }
+            })
+            .collect();
+        db::table("conveyance_staging").insert(rows).await?;
+    }
+    let mut left = Vec::new();
+
+    for _ in 0..2 {
+        let outages = outage(3, true);
+        let stopped = within(tenant("acme"), forget_tenant())
+            .await
+            .expect_err("the outage stops the call after its first delete of records");
+        outages.end();
+        assert!(stopped.is::<Outage>(), "{stopped}");
+        left.push(staged().await?.len());
+    }
+    let deleted = within(tenant("acme"), forget_tenant()).await?;
+
+    assert_eq!(left, [700, 200]);
+    assert_eq!(deleted, 200);
+    assert_eq!(staged().await?, []);
     Ok(())
 }

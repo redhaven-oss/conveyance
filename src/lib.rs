@@ -86,7 +86,8 @@
 //! - `laravel::db::using_connection` to another database inside a tenant is your own choice.
 //!   Conveyance uses that connection, and writes the tenant's ID there too. The tenancy package
 //!   deletes a tenant's rows on the application's connection, or with the tenant's database. So the
-//!   rows on the other database stay. Delete them yourself.
+//!   rows on the other database stay. Before you delete the tenant, call [`forget_tenant`] in the
+//!   tenant, on that connection.
 
 #![warn(
     missing_docs,
@@ -119,12 +120,12 @@ mod source;
 mod tenant;
 mod xlsx;
 
-pub use self::error::Error;
+pub use self::error::{Error, NoTenant, OtherVersion};
 pub use self::feed::{Batch, Feed, Run};
 pub use self::input::Input;
 pub use self::record::Record;
 pub use self::route::{StatusRoute, show_status};
-pub use self::run::{Report, State, Status, prune, resume, run, start, status};
+pub use self::run::{Report, State, Status, forget_tenant, prune, resume, run, start, status};
 pub use self::source::{
     Csv, Mapped, Parquet, Records, Rest, Sftp, SftpServer, Source, Table, Xlsx,
 };

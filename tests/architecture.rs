@@ -20,7 +20,7 @@ const PARSERS: [&str; 5] = ["csv", "xlsx", "parquet", "sftp", "rest"];
 
 /// The framework's surfaces and the parsers, with the only modules that use each one,
 /// and what the others do instead. A path is on the longest surface that it starts with.
-const SURFACES: [(&str, &[&str], &str); 19] = [
+const SURFACES: [(&str, &[&str], &str); 18] = [
     (
         "crate::csv",
         &["source"],
@@ -95,14 +95,8 @@ const SURFACES: [(&str, &[&str], &str); 19] = [
         "laravel::storage",
         &["source"],
         "Only `src/source.rs` reaches the application's storage: it signs a URL of the file of a \
-         source on a disk, or copies it. Add what you need to its `Stored`, and give the other \
+         source on a disk, or reads it in place, or copies it. Add what you need to its `Stored`, and give the other \
          modules its `Records`.",
-    ),
-    (
-        "laravel::config::filesystems::LocalDisk",
-        &["source"],
-        "Only `src/source.rs` builds a local disk: the temporary disk of a file's copy, which reads \
-         no config. Add what you need to its `Stored`.",
     ),
     (
         "laravel::config",
