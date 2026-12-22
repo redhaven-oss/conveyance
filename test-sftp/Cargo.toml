@@ -18,6 +18,7 @@ russh = { version = "0.66", default-features = false, features = [
     "kex-ecdh",
     "key-ecdsa",
     "key-encryption",
+    "key-rsa",
     "ring",
 ] }
 russh-sftp = "4"

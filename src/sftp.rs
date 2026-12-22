@@ -269,7 +269,7 @@ async fn log_in(
                 .await
         }
         Credential::Certificate(key, certificate) => {
-            let hash = rsa_hash(ssh).await?.or(Some(HashAlg::Sha256));
+            let hash = sha_2(ssh).await?;
             let key = PrivateKeyWithHashAlg::new(key, hash);
             ssh.authenticate_openssh_cert(user, key, *certificate).await
         }
@@ -287,6 +287,10 @@ async fn rsa_hash(ssh: &client::Handle<Checker>) -> Result<Option<HashAlg>, Erro
         .await
         .map_err(|error| unreachable(&error))?;
     Ok(best.unwrap_or(Some(HashAlg::Sha256)))
+}
+
+async fn sha_2(ssh: &client::Handle<Checker>) -> Result<Option<HashAlg>, Error> {
+    Ok(rsa_hash(ssh).await?.or(Some(HashAlg::Sha256)))
 }
 
 async fn give(ssh: &mut client::Handle<Checker>, user: &str, password: &str) -> Result<(), Error> {
@@ -357,7 +361,7 @@ async fn offer(
         .map_err(|error| Error::Agent {
             message: error.to_string(),
         })?;
-    let hash = rsa_hash(ssh).await?.or(Some(HashAlg::Sha256));
+    let hash = sha_2(ssh).await?;
     let mut refused = match keys.len() {
         0 => Error::Agent {
             message: "it has no key".to_owned(),
@@ -483,7 +487,7 @@ mod tests {
 
     #[cfg(unix)]
     use redhaven_conveyance_test_sftp::{AgentKey, SshAgent};
-    use redhaven_conveyance_test_sftp::{PASSPHRASE, PASSWORD, SftpServer, USER};
+    use redhaven_conveyance_test_sftp::{PASSPHRASE, PASSWORD, RSA_KEY, SftpServer, USER};
 
     use super::*;
 
@@ -975,6 +979,29 @@ mod tests {
             .unwrap();
 
         assert_eq!(served.logins().last().unwrap(), "certificate");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_rsa_key_signs_with_sha_1_only_outside_an_agent_and_on_an_old_server() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = SshAgent::serve(root.path(), vec![agent_key(RSA_KEY)]);
+        let key = Login::Key {
+            key: RSA_KEY.to_owned(),
+            passphrase: None,
+            certificate: None,
+        };
+        let new = SftpServer::serve(root.path()).await;
+        let old = SftpServer::serve_with_sha_1(root.path()).await;
+
+        for served in [&new, &old] {
+            for login in [Login::Agent(agent.socket.clone()), key.clone()] {
+                connect(&server(served, login)).await.unwrap_err();
+            }
+        }
+
+        assert_eq!(new.logins(), ["key rsa-sha2-512", "key rsa-sha2-512"]);
+        assert_eq!(old.logins(), ["key rsa-sha2-256", "key ssh-rsa"]);
     }
 
     #[cfg(unix)]

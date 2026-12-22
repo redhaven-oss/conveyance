@@ -29,7 +29,7 @@ use russh::keys::{Algorithm, Certificate, EcdsaCurve, PrivateKey, PublicKey};
 use russh::server::{
     Auth, ChannelOpenHandle, Msg, PublicKeyOffer, Response, Session, VerifiedPublicKey,
 };
-use russh::{Channel, ChannelId, MethodKind, MethodSet};
+use russh::{Channel, ChannelId, MethodKind, MethodSet, Preferred};
 use russh_sftp::protocol::{
     Attrs, Data, FileAttributes, Handle, OpenFlags, SftpHandle, SftpString, Status, StatusCode,
 };
@@ -47,6 +47,10 @@ pub const PASSWORD: &str = "correct horse battery staple";
 
 /// The passphrase of the server's [`encrypted_key`](SftpServer::encrypted_key).
 pub const PASSPHRASE: &str = "tr0ub4dor&3";
+
+/// An RSA private key that no server lets in, in the OpenSSH format. It is a constant, since a new
+/// one takes seconds to make.
+pub const RSA_KEY: &str = include_str!("rsa.key");
 
 /// A running server. Dropping it stops it from taking new connections.
 pub struct SftpServer {
@@ -84,6 +88,23 @@ impl SftpServer {
     ///
     /// When the server can't make its keys, or can't listen on a port of 127.0.0.1.
     pub async fn serve(root: impl Into<PathBuf>) -> Self {
+        Self::start(root.into(), Preferred::DEFAULT).await
+    }
+
+    /// As [`serve`](Self::serve), for an old server that takes an RSA signature only with SHA-1.
+    ///
+    /// # Panics
+    ///
+    /// As [`serve`](Self::serve).
+    pub async fn serve_with_sha_1(root: impl Into<PathBuf>) -> Self {
+        let preferred = Preferred {
+            key: vec![Algorithm::Ed25519, Algorithm::Rsa { hash: None }].into(),
+            ..Preferred::DEFAULT
+        };
+        Self::start(root.into(), preferred).await
+    }
+
+    async fn start(root: PathBuf, preferred: Preferred) -> Self {
         let host = random_key();
         let second_host = PrivateKey::random(
             &mut rand::rng(),
@@ -97,6 +118,7 @@ impl SftpServer {
         let authority = random_key();
         let config = Arc::new(russh::server::Config {
             keys: vec![host.clone(), second_host.clone()],
+            preferred,
             auth_rejection_time: Duration::ZERO,
             auth_rejection_time_initial: Some(Duration::ZERO),
             ..russh::server::Config::default()
@@ -113,7 +135,7 @@ impl SftpServer {
         let refusing = Arc::new(AtomicBool::new(false));
         let sent = Arc::new(AtomicU64::new(0));
         let shared = Arc::new(Shared {
-            root: root.into(),
+            root,
             user: user.public_key().clone(),
             authority: authority.public_key().clone(),
             asking: Arc::clone(&asking),
@@ -219,7 +241,7 @@ impl SftpServer {
     }
 
     /// What each login sent, in order: `password`, `keyboard-interactive`, `answer` and the
-    /// answer, `key` and the public key that it offered, or `certificate`.
+    /// answer, `key` and the algorithm of its signature, or `certificate`.
     #[must_use]
     pub fn logins(&self) -> Vec<String> {
         self.logins.lock().map_or_default(|logins| logins.clone())
@@ -406,8 +428,7 @@ impl russh::server::Handler for Ssh {
         _user: &str,
         offer: PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
-        self.shared
-            .login(format!("key {}", public(offer.public_key)));
+        self.shared.login(format!("key {}", offer.algorithm));
         Ok(Auth::Accept)
     }
 
