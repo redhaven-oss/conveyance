@@ -10,8 +10,8 @@ use laravel::http::StatusCode;
 use laravel::http::client::{self, Request};
 use laravel::validation::InvalidInput;
 use redhaven_conveyance::{
-    Batch, Csv, Error, Feed, Mapped, Parquet, Record, Records, Source, State, Xlsx, prune, resume,
-    run, start, status,
+    Batch, Csv, Error, Feed, Mapped, Parquet, Record, Records, Source, State, Xlsx, forget_tenant,
+    prune, resume, run, start, status,
 };
 
 #[laravel::test(app = common::create)]
@@ -2109,5 +2109,41 @@ async fn a_prune_deletes_the_staging_of_each_done_run_of_its_feed_and_tenant_pas
         6,
         "each tenant's quarantine stays"
     );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_forgotten_tenant_s_records_go_500_at_a_time_and_a_later_call_deletes_the_rest()
+-> laravel::Result<()> {
+    let run = laravel::str::uuid7();
+    for numbers in [1..=600, 601..=1_200] {
+        let rows: Vec<_> = numbers
+            .map(|number: i64| {
+                values! {
+                    tenant_id: "acme",
+                    run_id: run,
+                    number: number,
+                    record: serde_json::json!([]),
+                }
+            })
+            .collect();
+        db::table("conveyance_staging").insert(rows).await?;
+    }
+    let mut left = Vec::new();
+
+    for _ in 0..2 {
+        let outages = outage(3, true);
+        let stopped = within(tenant("acme"), forget_tenant())
+            .await
+            .expect_err("the outage stops the call after its first delete of records");
+        outages.end();
+        assert!(stopped.is::<Outage>(), "{stopped}");
+        left.push(staged().await?.len());
+    }
+    let deleted = within(tenant("acme"), forget_tenant()).await?;
+
+    assert_eq!(left, [700, 200]);
+    assert_eq!(deleted, 200);
+    assert_eq!(staged().await?, []);
     Ok(())
 }

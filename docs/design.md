@@ -19,6 +19,7 @@ Conveyance 0.2 does:
 - Resume a run after any stop, from its last committed batch. Each record is applied once.
 - End a run with the feed's `finish`, which can delete the rows that no batch of the run wrote.
 - Prune the staging of old done runs, with `prune`.
+- Delete a tenant's runs on a connection that its tenancy package doesn't know, with `forget_tenant`.
 - Keep each tenant's runs apart, through `redhaven-tenant-contract`.
 
 Conveyance 0.2 doesn't:
@@ -65,6 +66,7 @@ Conveyance 0.2 doesn't:
 | The spans and events of `tracing` | Each `resume` is a span, `conveyance.run`, with the feed, the run, the tenant, and at its end the attempt, the counts, and the status. Its events are `conveyance.batch`, `conveyance.quarantine`, `conveyance.done`, `conveyance.retry`, and `conveyance.resume`. None holds a value of a record. `claim` reads the run's status before it claims the run, so an event tells a retry from a resume after a crash. |
 | `struct StatusRoute`, `show_status` | `StatusRoute::<F>::at(prefix, middleware)` is a service provider that registers `GET {prefix}/runs/{run}` in the `api` group, behind the application's middleware. It is off until the application adds it. `show_status::<F>` is its controller: the JSON of `status`, or a 404. The JSON of a `Status` leaves its error out. |
 | `prune`, `Feed::KEEPS_STAGING` | `prune` deletes the staged records of the feed's done runs in the work's tenant, past an age, a batch at a time. A feed whose `KEEPS_STAGING` is `false` has the resume that ends a run delete its staging. |
+| `forget_tenant`, `struct NoTenant` | `forget_tenant` deletes each run, staged record, and quarantined record of the work's tenant on the work's connection, for a tenant whose runs are on a connection that its tenancy package doesn't know. It deletes the runs first: that waits for a step in progress, and stops the next one. Then it deletes the records, a batch at a time. Work in no tenant is `NoTenant`, before any SQL. |
 | `Feed::key` | The key of a valid input. Of the rows of a batch with one key, `write` gets only the last. |
 | `create_tables!` | Writes the migration of the three tables. |
 | `resume_job!` | Writes the application's queued job that resumes a run of one feed. |
@@ -95,7 +97,7 @@ Conveyance holds tenant data. It never depends on a tenancy package. It depends 
 
 Conveyance uses three items of `redhaven-tenant-contract`:
 
-1. `current()` before any SQL. `start`, `resume`, and `prune` read it first, in `src/tenant.rs`, and find the run's tenant from it and from the feed's `CENTRAL`. The crate docs give the whole rule. Work outside a tenant is `Error::Outside`, so a queued job that lost its tenant fails before it writes.
+1. `current()` before any SQL. `start`, `resume`, and `prune` read it first, in `src/tenant.rs`, and find the run's tenant from it and from the feed's `CENTRAL`. The crate docs give the whole rule. `forget_tenant` reads it first too, and takes a tenant alone. Work outside a tenant is `Error::Outside`, so a queued job that lost its tenant fails before it writes.
 2. `tenancy()`, to know whether the program has a tenancy package. Without one, the tenants' work is the work of no tenant.
 3. `tenant_table!`, for each of the three tables, with the column `tenant_id`. So the tenancy package deletes a tenant's runs, staging, and quarantine with the tenant.
 

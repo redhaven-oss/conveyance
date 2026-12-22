@@ -338,6 +338,18 @@ Conveyance reads where the work is with `redhaven_tenant_contract::current()`, b
 
 Conveyance names its three tables with `tenant_table!`, so the tenancy package deletes a tenant's runs, staging, and quarantine with the tenant. Conveyance never enters a scope itself.
 
+A tenancy package doesn't know of the runs on another connection, from `laravel::db::using_connection`. `forget_tenant()` deletes every row that Conveyance holds of the work's tenant on the work's connection: its runs, its staged records, and its quarantine, of each feed. Call it on each such connection, in the tenant, before you delete the tenant:
+
+```rust
+redhaven_tenantry::run(tenant, || {
+    db::using_connection("warehouse", redhaven_conveyance::forget_tenant())
+})
+.await?;
+redhaven_tenantry::tenants::delete(tenant).await?;
+```
+
+The rows are gone for good. The rows of the other tenants, the rows of no tenant, and the rows that `write` wrote stay. A run in progress ends with `Error::UnknownRun`, so stop the tenant's imports first. In central or outside a tenant, it fails with `NoTenant`, before any SQL.
+
 The rows that `write` writes are the application's. A model's `upsert` runs no hooks, so with one database for all tenants, `write` sets the tenant column itself, from `Batch::tenant`.
 
 Conveyance needs Tenantry 0.12.1 or later. With the provider of an earlier Tenantry, each `start` and `resume` fails with `Error::OldTenantry`, before any SQL.
@@ -397,7 +409,7 @@ A test without the tenancy package passes work that fails in production, such as
 - A run applies one batch in one transaction, with the feed's `write`. A large `batch_size` holds the transaction longer, and the locks of its rows.
 - `resume` of a run whose feed changed its `Input` or its `write` applies the rest of the source with the new code. The earlier batches keep what the old code wrote.
 - A source reads each page apart. A source whose order changes between reads, such as a query without `order_by`, gives some records twice and others never.
-- `laravel::db::using_connection` to another database inside a tenant writes the runs there. The tenancy package deletes a tenant's rows on the application's connection, or with the tenant's database. So the rows on the other database stay. Delete them yourself.
+- `laravel::db::using_connection` to another database inside a tenant writes the runs there. The tenancy package deletes a tenant's rows on the application's connection, or with the tenant's database. So the rows on the other database stay until the application calls `forget_tenant` there, in the tenant. Conveyance can't find the connections by itself, and a tenant that is already deleted is no tenant to call it in: delete the rows of its `tenant_id` yourself.
 
 ### Framework limits
 

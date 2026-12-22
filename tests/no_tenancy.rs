@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use laravel::testing::prelude::*;
-use redhaven_conveyance::{Error, run, start};
+use redhaven_conveyance::{Error, NoTenant, forget_tenant, run, start};
 use redhaven_tenant_contract::Current;
 
 #[test]
@@ -24,6 +24,24 @@ fn the_program_has_no_tenancy_package_and_still_names_conveyance_s_tables() {
             ("conveyance_staging", "tenant_id"),
         ]
     );
+}
+
+#[laravel::test(app = common::create)]
+async fn work_outside_a_tenant_never_forgets_the_runs_of_no_tenant() -> laravel::Result<()> {
+    for scope in [tenant("acme"), Current::Outside] {
+        within(scope, run(&ImportCustomers::of(CUSTOMERS))).await?;
+    }
+
+    for scope in [Current::Outside, Current::Central] {
+        let error = within(scope, forget_tenant()).await.unwrap_err();
+        assert!(error.is::<NoTenant>(), "{error}");
+    }
+    assert_eq!((runs().await?.len(), staged().await?.len()), (2, 12));
+
+    assert_eq!(within(tenant("acme"), forget_tenant()).await?, 1 + 6 + 3);
+    let tenants: Vec<_> = runs().await?.into_iter().map(|row| row.0).collect();
+    assert_eq!(tenants, [""]);
+    Ok(())
 }
 
 #[laravel::test(app = common::create)]

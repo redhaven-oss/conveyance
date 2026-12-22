@@ -6,9 +6,11 @@ mod common;
 use std::sync::Mutex;
 
 use common::*;
+use laravel::config::database::ConnectionConfig;
+use laravel::db;
 use laravel::queue::Next;
 use laravel::testing::prelude::*;
-use redhaven_conveyance::{Report, resume, start};
+use redhaven_conveyance::{Report, forget_tenant, resume, start};
 use redhaven_tenantry::{TenantId, central, in_tenant, run, tenants};
 
 async fn create_acme_and_globex() -> laravel::Result<()> {
@@ -273,6 +275,53 @@ async fn the_delete_of_a_tenant_deletes_its_runs_and_keeps_the_others() {
                 }
                 let customers = central(customers).await?;
                 assert!(customers.iter().all(|(tenant, _)| tenant != "acme"));
+                Ok(())
+            })
+            .await;
+    }
+}
+
+#[laravel::test]
+async fn a_tenant_forgotten_on_another_connection_leaves_no_run_there_after_its_delete() {
+    for mode in MODES {
+        let deployment = Deployment::new("forgets", mode);
+        let app = deployment.app(|app| {
+            app.with_config(|config, _| {
+                let mut warehouse = ConnectionConfig::new("sqlite::memory:");
+                warehouse.max_connections = 1;
+                config.database.add_connection("warehouse", warehouse);
+            })
+        });
+        deployment
+            .run(app, async || {
+                Box::pin(db::using_connection("warehouse", db::migrate())).await?;
+                create_acme_and_globex().await?;
+                for tenant in ["acme", "globex"] {
+                    run(tenant_id(tenant), || {
+                        db::using_connection(
+                            "warehouse",
+                            redhaven_conveyance::run(&ImportCustomers),
+                        )
+                    })
+                    .await?;
+                }
+
+                let deleted = run(tenant_id("acme"), || {
+                    db::using_connection("warehouse", forget_tenant())
+                })
+                .await?;
+                tenants::delete(tenant_id("acme")).await?;
+
+                assert_eq!(deleted, 1 + 3 + 1);
+                for table in [
+                    "conveyance_runs",
+                    "conveyance_staging",
+                    "conveyance_quarantine",
+                ] {
+                    let mut left = db::using_connection("warehouse", tenants_of(table)).await?;
+                    left.dedup();
+                    assert_eq!(left, ["globex"], "{table}");
+                }
                 Ok(())
             })
             .await;

@@ -18,6 +18,7 @@ use crate::tenant::{COLUMN, QUARANTINE, RUNS, STAGING, Tenant};
 
 const LONGEST_NAME: usize = 128;
 const LONGEST_ERROR: usize = 2_000;
+const LARGEST_DELETE: i64 = 500;
 
 /// Defines a migration's `migrate` function that creates Conveyance's three tables.
 ///
@@ -29,8 +30,8 @@ const LONGEST_ERROR: usize = 2_000;
 /// redhaven_conveyance::create_tables!();
 /// ```
 ///
-/// `conveyance_runs` holds one row for each run, and Conveyance never deletes one. It is the
-/// audit trail of the feed:
+/// `conveyance_runs` holds one row for each run, and only [`forget_tenant`](crate::forget_tenant)
+/// deletes one. It is the audit trail of the feed:
 ///
 /// | Column | Holds |
 /// | --- | --- |
@@ -422,6 +423,86 @@ async fn unstage(tenant: &Tenant, id: Uuid, fetched: u64, size: usize) -> larave
             )
             .delete()
             .await?;
+    }
+    Ok(deleted)
+}
+
+/// Deletes every row that Conveyance holds of the work's tenant on the work's connection, and
+/// returns how many it deleted.
+///
+/// The rows are gone for good: each run of each feed, with its counts and its checkpoint, each
+/// staged record, and each record in the quarantine. The rows of every other tenant stay, and so
+/// do the rows of no tenant. The rows that a feed's [`write`](Feed::write) wrote stay too. They
+/// are the application's.
+///
+/// A tenancy package deletes a tenant's rows of the three tables on the application's connection,
+/// or with the tenant's database. It knows of no other connection. So an application whose runs
+/// are on another one, in `laravel::db::using_connection`, calls this there, in the tenant, before
+/// it deletes the tenant:
+///
+/// ```no_run
+/// # mod redhaven_tenantry {
+/// #     pub async fn run<T, W>(_: &str, work: impl FnOnce() -> W) -> laravel::Result<T>
+/// #     where
+/// #         W: Future<Output = laravel::Result<T>>,
+/// #     {
+/// #         work().await
+/// #     }
+/// #     pub mod tenants {
+/// #         pub async fn delete(_: &str) -> laravel::Result<()> { Ok(()) }
+/// #     }
+/// # }
+/// use laravel::db;
+/// use redhaven_conveyance::forget_tenant;
+///
+/// # async fn delete(tenant: &str) -> laravel::Result<()> {
+/// redhaven_tenantry::run(tenant, || {
+///     db::using_connection("warehouse", forget_tenant())
+/// })
+/// .await?;
+/// redhaven_tenantry::tenants::delete(tenant).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Stop the tenant's imports first. A run in progress ends with [`Error::UnknownRun`] at its next
+/// step, and leaves no row of Conveyance's behind. The batches that it committed stay in the
+/// application's tables. A run that starts after the call has new rows.
+///
+/// The runs go first, in one statement. Then each delete takes at most 500 records, so a tenant
+/// with many records goes in many short statements. A call that stops keeps what it deleted, and
+/// the next call deletes the rest.
+///
+/// # Errors
+///
+/// [`NoTenant`](crate::NoTenant) in central, outside a tenant, or in a tenant with an empty ID,
+/// before any SQL, with a tenancy package or without one. Else the database's error.
+pub async fn forget_tenant() -> laravel::Result<u64> {
+    let tenant = Tenant::only()?;
+    let of_the_tenant = || col(COLUMN).eq(tenant.as_str());
+    let mut deleted = db::table(RUNS).filter(of_the_tenant()).delete().await?;
+    for table in [STAGING, QUARANTINE] {
+        loop {
+            let next: Option<(Uuid, i64)> = db::table(table)
+                .select(["run_id", "number"])
+                .filter(of_the_tenant())
+                .order_by("run_id")
+                .order_by("number")
+                .lock_for_update()
+                .first()
+                .await?;
+            let Some((run, first)) = next else {
+                break;
+            };
+            deleted += db::table(table)
+                .filter(
+                    of_the_tenant()
+                        & col("run_id").eq(run)
+                        & col("number").lt(first + LARGEST_DELETE),
+                )
+                .delete()
+                .await?;
+        }
     }
     Ok(deleted)
 }
