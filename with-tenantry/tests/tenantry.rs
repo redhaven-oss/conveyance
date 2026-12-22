@@ -6,10 +6,13 @@ mod common;
 use std::sync::Mutex;
 
 use common::*;
+use laravel::config::database::ConnectionConfig;
+use laravel::db::{self, Values, values};
 use laravel::queue::Next;
 use laravel::testing::prelude::*;
-use redhaven_conveyance::{Report, resume, start};
+use redhaven_conveyance::{Batch, Feed, Record, Report, Table, forget_tenant, resume, start};
 use redhaven_tenantry::{TenantId, central, in_tenant, run, tenants};
+use serde_json::{Value, json};
 
 async fn create_acme_and_globex() -> laravel::Result<()> {
     for tenant in ["acme", "globex"] {
@@ -67,6 +70,82 @@ async fn each_tenant_runs_a_feed_in_its_own_rows_and_central_runs_a_central_one(
             })
             .await;
     }
+}
+
+/// The customers of a table.
+struct ImportFrom(Table);
+
+impl Feed for ImportFrom {
+    const NAME: &'static str = "customers_of_a_table";
+    type Source = Table;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Table {
+        self.0.clone()
+    }
+
+    fn input(&self, record: &Record) -> Value {
+        json!({
+            "external_id": record.text("customer_id"),
+            "email": record.text("email"),
+            "seats": record.number("seats"),
+        })
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        ImportCustomers.write(rows, batch).await
+    }
+}
+
+/// Inserts `rows` customers of `owner` in `legacy_customers` on the default connection.
+async fn insert_legacy_customers(owner: &str, rows: i64) -> laravel::Result<()> {
+    let rows: Vec<Values> = (1..=rows)
+        .map(|id| {
+            values! {
+                id: id,
+                customer_id: format!("{owner}-{id}"),
+                email: format!("{owner}@example.com"),
+                seats: id,
+            }
+        })
+        .collect();
+    db::table("legacy_customers").insert(rows).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_table_of_no_connection_reads_the_database_of_the_tenant() {
+    let deployment = Deployment::new("tables", Mode::DatabaseForEachTenant);
+    deployment
+        .run(deployment.app(|app| app), async || {
+            create_acme_and_globex().await?;
+            central(|| insert_legacy_customers("central", 3)).await?;
+            for (tenant, rows) in [("acme", 1), ("globex", 2)] {
+                run(tenant_id(tenant), || insert_legacy_customers(tenant, rows)).await?;
+            }
+
+            let of_the_tenant = ImportFrom(Table::new("legacy_customers"));
+            for (tenant, rows) in [("acme", 1_u64), ("globex", 2)] {
+                let report = run(tenant_id(tenant), || {
+                    redhaven_conveyance::run(&of_the_tenant)
+                })
+                .await?;
+                let expected: Vec<_> = (1..=rows)
+                    .map(|id| (tenant.to_owned(), format!("{tenant}-{id}")))
+                    .collect();
+
+                assert_eq!(counts(&report), (rows, rows, 0), "{tenant}");
+                assert_eq!(run(tenant_id(tenant), customers).await?, expected);
+            }
+            let of_the_application = ImportFrom(Table::on("app", "legacy_customers"));
+            let report = run(tenant_id("acme"), || {
+                redhaven_conveyance::run(&of_the_application)
+            })
+            .await?;
+            assert_eq!(counts(&report), (3, 3, 0));
+            Ok(())
+        })
+        .await;
 }
 
 /// The outcome of a run: its counts, or the Conveyance error.
@@ -273,6 +352,53 @@ async fn the_delete_of_a_tenant_deletes_its_runs_and_keeps_the_others() {
                 }
                 let customers = central(customers).await?;
                 assert!(customers.iter().all(|(tenant, _)| tenant != "acme"));
+                Ok(())
+            })
+            .await;
+    }
+}
+
+#[laravel::test]
+async fn a_tenant_forgotten_on_another_connection_leaves_no_run_there_after_its_delete() {
+    for mode in MODES {
+        let deployment = Deployment::new("forgets", mode);
+        let app = deployment.app(|app| {
+            app.with_config(|config, _| {
+                let mut warehouse = ConnectionConfig::new("sqlite::memory:");
+                warehouse.max_connections = 1;
+                config.database.add_connection("warehouse", warehouse);
+            })
+        });
+        deployment
+            .run(app, async || {
+                Box::pin(db::using_connection("warehouse", db::migrate())).await?;
+                create_acme_and_globex().await?;
+                for tenant in ["acme", "globex"] {
+                    run(tenant_id(tenant), || {
+                        db::using_connection(
+                            "warehouse",
+                            redhaven_conveyance::run(&ImportCustomers),
+                        )
+                    })
+                    .await?;
+                }
+
+                let deleted = run(tenant_id("acme"), || {
+                    db::using_connection("warehouse", forget_tenant())
+                })
+                .await?;
+                tenants::delete(tenant_id("acme")).await?;
+
+                assert_eq!(deleted, 1 + 3 + 1);
+                for table in [
+                    "conveyance_runs",
+                    "conveyance_staging",
+                    "conveyance_quarantine",
+                ] {
+                    let mut left = db::using_connection("warehouse", tenants_of(table)).await?;
+                    left.dedup();
+                    assert_eq!(left, ["globex"], "{table}");
+                }
                 Ok(())
             })
             .await;

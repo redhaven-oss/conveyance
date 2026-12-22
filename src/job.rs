@@ -77,12 +77,42 @@
 /// # }
 /// ```
 ///
-/// Each part of the long form is optional, after the struct. `job(..)` takes the options of the
-/// framework's `#[job(..)]`. `middleware` names the job, and gives what the job's `middleware`
-/// returns: an `impl IntoMiddleware`. The macro writes the method itself, because the framework's
-/// `#[job]` can't read a `middleware` method that another crate's macro passes on to it. For the
-/// same reason, the macro takes no `failed`, `unique_id`, or `debounce_id`. A job that needs one
-/// is written by hand, with `#[job]`, and its `handle` calls [`resume`](crate::resume).
+/// Each part of the long form is optional, after the struct, in this order:
+///
+/// - `job(..)` takes the options of the framework's `#[job(..)]`.
+/// - `middleware = |job| ..;` gives what the job's `middleware` returns: an `impl IntoMiddleware`.
+/// - `unique_id = |job| ..;` gives the ID that tells the job's unique dispatches apart, of any type
+///   that is `ToString`. It needs `unique` or `unique_for` in `job(..)`.
+/// - `debounce_id = |job| ..;` does the same for a debounced job. It needs `debounce_for`.
+/// - `failed = |job, error| ..;` runs once the job failed for good, with its last
+///   `&laravel::Error`. It can `.await`, and gives a `laravel::Result<()>`. A worker calls it
+///   outside the job's middleware, so outside each tenant.
+///
+/// ```no_run
+/// # use redhaven_conveyance::{Batch, Csv, Feed};
+/// # #[laravel::input]
+/// # pub struct CustomerInput { email: String }
+/// # #[derive(Clone, serde::Serialize, serde::Deserialize)]
+/// # pub struct ImportCustomers { path: String }
+/// # impl Feed for ImportCustomers {
+/// #     const NAME: &'static str = "customers";
+/// #     type Source = Csv;
+/// #     type Input = CustomerInput;
+/// #     fn source(&self) -> Csv { Csv::file(&self.path) }
+/// #     async fn write(&self, _: Vec<CustomerInput>, _: &Batch) -> laravel::Result<()> { Ok(()) }
+/// # }
+/// # async fn tell_the_team(_: laravel::str::Uuid, _: String) -> laravel::Result<()> { Ok(()) }
+/// redhaven_conveyance::resume_job! {
+///     pub struct ResumeImport(ImportCustomers);
+///     job(tries = 3, unique_for = 1.hours());
+///     unique_id = |job| job.run;
+///     failed = |job, error| tell_the_team(job.run, error.to_string()).await;
+/// }
+/// ```
+///
+/// The macro writes each method itself, because the framework's `#[job]` can't read a method that
+/// another crate's macro passes on to it. A job that needs the framework's `Attempt` is written by
+/// hand, with `#[job]`, and its `handle` calls [`resume`](crate::resume).
 ///
 /// Conveyance never enters a tenant. The tenancy package's middleware puts the job in its
 /// tenant, and [`resume`](crate::resume) reads it there.
@@ -106,6 +136,9 @@ macro_rules! resume_job {
         $(;)?
         $(job($($option:tt)*);)?
         $(middleware = |$this:ident| $middleware:expr;)?
+        $(unique_id = |$unique:ident| $unique_id:expr;)?
+        $(debounce_id = |$debounced:ident| $debounce_id:expr;)?
+        $(failed = |$job_that_failed:ident, $error:ident| $failed:expr;)?
     ) => {
         $(#[$attribute])*
         #[derive(::laravel::queue::Queueable)]
@@ -129,10 +162,31 @@ macro_rules! resume_job {
                 }
             )?
 
+            $(
+                fn unique_id(&self) -> impl ::std::string::ToString {
+                    let $unique: &Self = self;
+                    $unique_id
+                }
+            )?
+
+            $(
+                fn debounce_id(&self) -> impl ::std::string::ToString {
+                    let $debounced: &Self = self;
+                    $debounce_id
+                }
+            )?
+
             async fn handle(self) -> ::laravel::Result<()> {
                 $crate::resume(&self.feed, self.run).await?;
                 ::core::result::Result::Ok(())
             }
+
+            $(
+                async fn failed(self, $error: &::laravel::Error) -> ::laravel::Result<()> {
+                    let $job_that_failed: Self = self;
+                    $failed
+                }
+            )?
         }
     };
 }

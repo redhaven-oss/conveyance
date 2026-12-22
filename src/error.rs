@@ -1,5 +1,36 @@
 use laravel::errors::Status;
 
+/// Why [`forget_tenant`](crate::forget_tenant) deleted nothing: the work is in no tenant.
+///
+/// `downcast_ref::<redhaven_conveyance::NoTenant>()` reads it back from the [`laravel::Error`].
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the work is in no tenant, so there is no tenant whose runs `forget_tenant` can delete; call \
+     it in the tenant with the tenancy package, before the tenancy package deletes the tenant"
+)]
+#[non_exhaustive]
+pub struct NoTenant;
+
+/// A [`resume`](crate::resume) refused a run, since a feed of another
+/// [`VERSION`](crate::Feed::VERSION) started it.
+///
+/// It reaches the caller in a [`laravel::Error`], as each [`Error`] does.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "a run of the feed `{feed}` started with {}, and the feed now has version {version}; start a \
+     new run, or resume the run with the code that started it",
+    started.map_or_else(|| "no version".to_owned(), |started| format!("version {started}"))
+)]
+#[non_exhaustive]
+pub struct OtherVersion {
+    /// The feed's stored name.
+    pub feed: &'static str,
+    /// The version of the feed that started the run, or `None` for a feed without one.
+    pub started: Option<u32>,
+    /// The feed's version now.
+    pub version: u32,
+}
+
 /// Why Conveyance stopped some work.
 ///
 /// Each error reaches the caller in a [`laravel::Error`], so `?` returns it from a handler or a

@@ -42,6 +42,8 @@ The tests run on SQLite. `CONVEYANCE_TEST_DATABASE` names another database, as f
 | The tenant column, from `Batch::tenant` | `src/feeds.rs`, `write` |
 | The batch size | `src/feeds.rs`, `batch_size` |
 | The three tables, from `create_tables!` | `database/migrations/2026_12_19_000000_create_conveyance_tables.rs` |
+| The version of the feed, which refuses a run that other code started | `src/feeds.rs`, `VERSION` |
+| The column of the version, from `add_version!` | `database/migrations/2026_12_22_000000_add_version_to_conveyance_runs.rs` |
 | `start`, then the queued job of `resume_job!`, which calls `resume` | `src/http/mod.rs`, `start`, and `src/jobs/mod.rs`, `ResumeImport` |
 | `run` in a command, and its `Report` | `src/console/mod.rs` |
 | The status of a run, at the route of `StatusRoute` | `src/app.rs`, `with_providers` |

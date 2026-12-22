@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use laravel::db::{self, Values, col, values};
+use laravel::db::{self, DatabaseError, ErrorKind, Values, col, values};
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
 use serde::Serialize;
@@ -9,7 +9,7 @@ use serde_json::Value;
 use tracing::Span;
 use tracing::field::Empty;
 
-use crate::error::Error;
+use crate::error::{Error, OtherVersion};
 use crate::feed::{Batch, Feed, Run};
 use crate::input::{self, Checked, InvalidInput};
 use crate::record::Record;
@@ -18,6 +18,9 @@ use crate::tenant::{COLUMN, QUARANTINE, RUNS, STAGING, Tenant};
 
 const LONGEST_NAME: usize = 128;
 const LONGEST_ERROR: usize = 2_000;
+const LARGEST_DELETE: i64 = 500;
+const RETRIES: u32 = 9;
+const RECORD_CHANGED: u16 = 1020;
 
 /// Defines a migration's `migrate` function that creates Conveyance's three tables.
 ///
@@ -29,8 +32,8 @@ const LONGEST_ERROR: usize = 2_000;
 /// redhaven_conveyance::create_tables!();
 /// ```
 ///
-/// `conveyance_runs` holds one row for each run, and Conveyance never deletes one. It is the
-/// audit trail of the feed:
+/// `conveyance_runs` holds one row for each run, and only [`forget_tenant`](crate::forget_tenant)
+/// deletes one. It is the audit trail of the feed:
 ///
 /// | Column | Holds |
 /// | --- | --- |
@@ -56,7 +59,9 @@ const LONGEST_ERROR: usize = 2_000;
 /// [crate docs](crate#tenants) say where the migration goes with a tenancy package.
 ///
 /// The tables this macro creates never change. A later release that changes them adds a macro of
-/// its own, for a new migration file, and leaves this one as it is.
+/// its own, for a new migration file, and leaves this one as it is. A feed with a
+/// [`VERSION`](crate::Feed::VERSION) needs the migration of
+/// [`add_version!`](crate::add_version) too.
 #[macro_export]
 macro_rules! create_tables {
     () => {
@@ -121,6 +126,36 @@ macro_rules! create_tables {
                     table.timestamp("quarantined_at");
 
                     table.unique(["tenant_id", "run_id", "number"]);
+                })
+                .await
+        }
+    };
+}
+
+/// Defines a migration's `migrate` function that adds the column `version` to `conveyance_runs`,
+/// for a feed that declares a [`VERSION`](crate::Feed::VERSION).
+///
+/// Put the macro alone in a migration file of the application, after the one of
+/// [`create_tables!`](crate::create_tables), and in the same folder:
+///
+/// ```no_run
+/// // database/migrations/2026_12_22_000000_add_version_to_conveyance_runs.rs
+/// redhaven_conveyance::add_version!();
+/// ```
+///
+/// The column holds the version of the feed that started the run. It is `NULL` for a run of a feed
+/// without one, and for each run that started before the migration.
+///
+/// An application whose feeds declare no version needs no such column, and Conveyance never names
+/// it there. With a version and without the column, `start` and `resume` fail with the database's
+/// error, which names the column.
+#[macro_export]
+macro_rules! add_version {
+    () => {
+        pub async fn migrate(tx: &mut ::laravel::db::Transaction<'_>) -> ::laravel::Result<()> {
+            tx.schema()
+                .alter("conveyance_runs", |table| {
+                    table.big_integer("version").nullable();
                 })
                 .await
         }
@@ -270,24 +305,26 @@ pub async fn start<F: Feed>(_: &F) -> laravel::Result<Uuid> {
     let tenant = check::<F>()?;
     let id = laravel::str::uuid7();
     let now = laravel::now().timestamp();
-    db::table(RUNS)
-        .insert(values! {
-            id: id,
-            tenant_id: tenant.as_str(),
-            feed: F::NAME,
-            status: "pending",
-            cursor: None::<String>,
-            exhausted: false,
-            fetched: 0_i64,
-            applied: 0_i64,
-            written: 0_i64,
-            rejected: 0_i64,
-            attempts: 0_i64,
-            error: None::<String>,
-            started_at: now,
-            updated_at: now,
-        })
-        .await?;
+    let mut row = values! {
+        id: id,
+        tenant_id: tenant.as_str(),
+        feed: F::NAME,
+        status: "pending",
+        cursor: None::<String>,
+        exhausted: false,
+        fetched: 0_i64,
+        applied: 0_i64,
+        written: 0_i64,
+        rejected: 0_i64,
+        attempts: 0_i64,
+        error: None::<String>,
+        started_at: now,
+        updated_at: now,
+    };
+    if let Some(version) = F::VERSION {
+        row = row.set("version", i64::from(version));
+    }
+    db::table(RUNS).insert(row).await?;
     Ok(id)
 }
 
@@ -302,11 +339,17 @@ pub async fn start<F: Feed>(_: &F) -> laravel::Result<Uuid> {
 /// same time: a step that finds the checkpoint moved commits nothing, and the worker reads the
 /// checkpoint again.
 ///
+/// The database can cancel a step's transaction, as when two runs that write the same rows
+/// deadlock. The transaction then changed nothing, and the call reads the checkpoint again and
+/// does the step again, up to 9 times in a row. It is the same attempt of the run. A step inside a
+/// transaction of the caller isn't done again, since the database cancelled that transaction too.
+///
 /// # Errors
 ///
 /// [`Error::UnknownRun`], [`Error::InvalidName`], an error of the tenant, such as
-/// [`Error::Outside`], the error of the source or of the feed's write, or the database's error.
-/// The run keeps its checkpoint, and its `error` and `status` say what failed.
+/// [`Error::Outside`], [`OtherVersion`] when a feed of another [`VERSION`](Feed::VERSION) started
+/// the run, the error of the source or of the feed's write, or the database's error. The run keeps
+/// its checkpoint, and its `error` and `status` say what failed.
 ///
 /// # Tracing
 ///
@@ -322,6 +365,9 @@ pub async fn start<F: Feed>(_: &F) -> laravel::Result<Uuid> {
 /// - `conveyance.resume`, `attempt`, `applied`: the call claimed a run that an earlier attempt
 ///   claimed and never ended, as when its worker crashed. A second worker of the same run sees
 ///   the same.
+/// - `conveyance.cancelled`, `applied`, `retry`: the database cancelled a step's transaction, and
+///   the call does the step again. `applied` is the run's checkpoint, and `retry` counts from 1. A
+///   batch emits its other events once, after its commit.
 /// - `conveyance.quarantine`, at the `debug` level, `number`, `fields`: a record went to the
 ///   quarantine. `number` is its number in the source, and `fields` the names of the fields with
 ///   errors, after a comma.
@@ -349,9 +395,15 @@ pub async fn resume<F: Feed>(feed: &F, id: Uuid) -> laravel::Result<Report> {
     if let Some(tenant) = tenant.id() {
         span.record("tenant", tenant);
     }
-    let progress = claim::<F>(&tenant, id).await?;
-    span.record("attempt", progress.attempts);
-    match advance(feed, &tenant, id, progress).await {
+    let ended = match allow_version::<F>(&tenant, id).await {
+        Ok(()) => {
+            let progress = claim::<F>(&tenant, id).await?;
+            span.record("attempt", progress.attempts);
+            advance(feed, &tenant, id, progress).await
+        }
+        Err(error) => Err(error),
+    };
+    match ended {
         Ok(report) => {
             if !F::KEEPS_STAGING {
                 unstage(&tenant, id, report.read, feed.batch_size()).await?;
@@ -422,6 +474,86 @@ async fn unstage(tenant: &Tenant, id: Uuid, fetched: u64, size: usize) -> larave
             )
             .delete()
             .await?;
+    }
+    Ok(deleted)
+}
+
+/// Deletes every row that Conveyance holds of the work's tenant on the work's connection, and
+/// returns how many it deleted.
+///
+/// The rows are gone for good: each run of each feed, with its counts and its checkpoint, each
+/// staged record, and each record in the quarantine. The rows of every other tenant stay, and so
+/// do the rows of no tenant. The rows that a feed's [`write`](Feed::write) wrote stay too. They
+/// are the application's.
+///
+/// A tenancy package deletes a tenant's rows of the three tables on the application's connection,
+/// or with the tenant's database. It knows of no other connection. So an application whose runs
+/// are on another one, in `laravel::db::using_connection`, calls this there, in the tenant, before
+/// it deletes the tenant:
+///
+/// ```no_run
+/// # mod redhaven_tenantry {
+/// #     pub async fn run<T, W>(_: &str, work: impl FnOnce() -> W) -> laravel::Result<T>
+/// #     where
+/// #         W: Future<Output = laravel::Result<T>>,
+/// #     {
+/// #         work().await
+/// #     }
+/// #     pub mod tenants {
+/// #         pub async fn delete(_: &str) -> laravel::Result<()> { Ok(()) }
+/// #     }
+/// # }
+/// use laravel::db;
+/// use redhaven_conveyance::forget_tenant;
+///
+/// # async fn delete(tenant: &str) -> laravel::Result<()> {
+/// redhaven_tenantry::run(tenant, || {
+///     db::using_connection("warehouse", forget_tenant())
+/// })
+/// .await?;
+/// redhaven_tenantry::tenants::delete(tenant).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Stop the tenant's imports first. A run in progress ends with [`Error::UnknownRun`] at its next
+/// step, and leaves no row of Conveyance's behind. The batches that it committed stay in the
+/// application's tables. A run that starts after the call has new rows.
+///
+/// The runs go first, in one statement. Then each delete takes at most 500 records, so a tenant
+/// with many records goes in many short statements. A call that stops keeps what it deleted, and
+/// the next call deletes the rest.
+///
+/// # Errors
+///
+/// [`NoTenant`](crate::NoTenant) in central, outside a tenant, or in a tenant with an empty ID,
+/// before any SQL, with a tenancy package or without one. Else the database's error.
+pub async fn forget_tenant() -> laravel::Result<u64> {
+    let tenant = Tenant::only()?;
+    let of_the_tenant = || col(COLUMN).eq(tenant.as_str());
+    let mut deleted = db::table(RUNS).filter(of_the_tenant()).delete().await?;
+    for table in [STAGING, QUARANTINE] {
+        loop {
+            let next: Option<(Uuid, i64)> = db::table(table)
+                .select(["run_id", "number"])
+                .filter(of_the_tenant())
+                .order_by("run_id")
+                .order_by("number")
+                .lock_for_update()
+                .first()
+                .await?;
+            let Some((run, first)) = next else {
+                break;
+            };
+            deleted += db::table(table)
+                .filter(
+                    of_the_tenant()
+                        & col("run_id").eq(run)
+                        & col("number").lt(first + LARGEST_DELETE),
+                )
+                .delete()
+                .await?;
+        }
     }
     Ok(deleted)
 }
@@ -526,6 +658,29 @@ fn of_the_run<F: Feed>(tenant: &Tenant, id: Uuid) -> db::Condition {
     col("id").eq(id) & col(COLUMN).eq(tenant.as_str()) & col("feed").eq(F::NAME)
 }
 
+async fn allow_version<F: Feed>(tenant: &Tenant, id: Uuid) -> laravel::Result<()> {
+    let Some(version) = F::VERSION else {
+        return Ok(());
+    };
+    let row: Option<(String, Option<i64>)> = db::table(RUNS)
+        .select(["status", "version"])
+        .filter(of_the_run::<F>(tenant, id))
+        .use_write_connection()
+        .first()
+        .await?;
+    match row {
+        Some((status, started)) if status != "done" && started != Some(i64::from(version)) => {
+            Err(OtherVersion {
+                feed: F::NAME,
+                started: started.and_then(|started| u32::try_from(started).ok()),
+                version,
+            }
+            .into())
+        }
+        _ => Ok(()),
+    }
+}
+
 async fn claim<F: Feed>(tenant: &Tenant, id: Uuid) -> laravel::Result<Progress> {
     let before: Option<(String,)> = db::table(RUNS)
         .select(["status"])
@@ -602,18 +757,47 @@ async fn advance<F: Feed>(
     mut progress: Progress,
 ) -> laravel::Result<Report> {
     let source = feed.source();
+    let mut retries = 0;
     loop {
         let moved = match progress.next() {
-            Next::Apply => apply(feed, tenant, id, &progress).await?,
-            Next::Fetch => fetch(feed, &source, tenant, id, &progress).await?,
-            Next::Finish => finish(feed, tenant, id, &progress).await?,
+            Next::Apply => apply(feed, tenant, id, &progress).await,
+            Next::Fetch => fetch(feed, &source, tenant, id, &progress).await,
+            Next::Finish => finish(feed, tenant, id, &progress).await,
             Next::Done => return Ok(progress.report(id)),
+        };
+        let moved = match moved {
+            Err(error) if retries < RETRIES && cancelled(&error) && !db::in_transaction()? => {
+                retries += 1;
+                tracing::info!(
+                    name: "conveyance.cancelled",
+                    applied = progress.applied,
+                    retry = retries,
+                    "the database cancelled a transaction of a run, which goes on"
+                );
+                None
+            }
+            moved => {
+                retries = 0;
+                moved?
+            }
         };
         progress = match moved {
             Some(moved) => moved,
             None => reread::<F>(tenant, id).await?,
         };
     }
+}
+
+fn cancelled(error: &laravel::Error) -> bool {
+    error
+        .downcast_ref::<DatabaseError>()
+        .and_then(DatabaseError::as_server_error)
+        .is_some_and(|error| {
+            matches!(
+                error.kind,
+                ErrorKind::Deadlock | ErrorKind::SerializationFailure
+            ) || error.mysql_errno == Some(RECORD_CHANGED)
+        })
 }
 
 async fn fetch<F: Feed>(

@@ -1,27 +1,32 @@
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::vec;
 
-use laravel::config::filesystems::LocalDisk;
 use laravel::db::{self, Decode, FromRow, Row, col};
 use laravel::http::client::reqwest::Url;
-use laravel::http::client::{self, Error as ClientError, PendingRequest};
+use laravel::http::client::{self, Error as ClientError, PendingRequest, StreamedResponse};
 use laravel::numeric::Decimal;
-use laravel::storage::{Disk, NotFound};
+use laravel::storage::{Disk, NotFound, ReadFile};
 use laravel::str::Uuid;
 use laravel::stream::{BoxStream, StreamExt};
 use laravel::time::Timestamp;
 use laravel::time::civil::{Date, DateTime, Time};
+use tokio::io::AsyncWriteExt as _;
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::csv::{Error as CsvError, Headers, Page};
 use crate::error::Error;
 use crate::parquet::{Error as ParquetError, Page as Groups, Position};
 use crate::record::Record;
 use crate::rest::{Error as RestError, Page as RestPage};
-use crate::sftp::{Connection, Error as SftpError, File as RemoteFile, Login, Server as SftpLogin};
+use crate::sftp::{
+    Connection, Error as SftpError, File as RemoteFile, HostKey, Login, Server as SftpLogin,
+};
 use crate::xlsx::{Error as XlsxError, Page as Sheet};
 
 /// Where the records of a feed come from.
@@ -34,11 +39,67 @@ use crate::xlsx::{Error as XlsxError, Page as Sheet};
 ///
 /// A source gives the same records from a cursor until a run stages them. A record that changes
 /// before that is lost, or read twice. [`Csv`], [`Xlsx`], and [`Parquet`] fail a read with
-/// [`Error::SourceChanged`] when the length of their file changed, or its time of last change.
+/// [`Error::SourceChanged`] when the length of their file changed, or its time of last change, or
+/// the hash of a text or bytes in memory.
 ///
 /// A resume takes the feed's source once, and reads it for each batch.
 ///
 /// [`map`](Source::map) changes each record of a source before the run stages it.
+///
+/// # A source of your own
+///
+/// Give the records one order, the same at each read. A source whose order changes between reads
+/// gives some records twice and others never. A run can't see it: a record read twice looks like
+/// two records, and a record never read leaves no trace.
+///
+/// Order a query by a unique column, and read the rows after the last key, as [`Table`] does. A
+/// query without `order_by` has no order. An offset skips a row when a row before it goes away.
+///
+/// Test the source: read it one record at a time and all at once, and compare. Take a new source
+/// for each read, as a resume after a crash does.
+///
+/// ```
+/// use redhaven_conveyance::{Record, Records, Source};
+///
+/// struct Names(&'static [&'static str]);
+///
+/// impl Source for Names {
+///     async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
+///         let from: usize = cursor.unwrap_or("0").parse()?;
+///         let names = self.0.iter().skip(from).take(limit);
+///         let records: Vec<_> = names.map(|name| Record::new([("Name", *name)])).collect();
+///         let next = from + records.len();
+///         Ok(Records::new(records, next.to_string(), next == self.0.len()))
+///     }
+/// }
+///
+/// async fn all<S: Source>(source: impl Fn() -> S, limit: usize) -> laravel::Result<Vec<Record>> {
+///     let mut records = Vec::new();
+///     let mut cursor = None;
+///     for _ in 0..100 {
+///         let read = source().read(cursor.as_deref(), limit).await?;
+///         records.extend(read.records);
+///         if read.end {
+///             return Ok(records);
+///         }
+///         cursor = Some(read.cursor);
+///     }
+///     panic!("the source has no end after 100 reads: its cursor never comes to its last record")
+/// }
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> laravel::Result<()> {
+/// let source = || Names(&["Ada", "Grace", "Edsger"]);
+/// assert_eq!(all(source, 1).await?, all(source, 100).await?);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The test finds a cursor that skips or repeats a record, or that never comes to the end. Allow
+/// more reads than the source has records, so that a broken source fails and doesn't hang.
+///
+/// The test doesn't prove the order. A database can give a query without `order_by` one order in
+/// the test, and another in production.
 pub trait Source: Send + Sync {
     /// Reads at most `limit` records after `cursor`.
     ///
@@ -126,8 +187,11 @@ impl Records {
 ///
 /// Each record names its values by the header row. Its cursor is the byte position after the
 /// last record read, and the length of the text. The cursor of a file also holds its time of last
-/// change. A file whose length or time differs from the cursor's fails the read with
-/// [`Error::SourceChanged`].
+/// change, and the cursor of a text in memory a hash of the text. A source that differs from its
+/// cursor fails the read with [`Error::SourceChanged`].
+///
+/// The first read of a file that changed in the last day waits, until a later change of the file
+/// gets another time: 20 milliseconds, or 1.1 seconds for a time in whole seconds.
 ///
 /// ```
 /// use redhaven_conveyance::Csv;
@@ -151,7 +215,8 @@ impl Clone for Csv {
 }
 
 impl Csv {
-    /// The CSV file at `path`. Each read opens the file again, and checks its time of last change.
+    /// The CSV file at `path`. Each read opens the file again, and checks its time of last change
+    /// before and after.
     pub fn file(path: impl Into<PathBuf>) -> Self {
         Self::at(Place::File(path.into()))
     }
@@ -161,9 +226,13 @@ impl Csv {
     /// A resume of a file on an S3 or Laravel Cloud disk signs a URL of the file once, for a day,
     /// and each read asks for the bytes from the checkpoint, and for those that the file's parser
     /// needs. A read after the file changed during the resume fails with [`Error::Unreadable`]. A
-    /// resume of a file on a local disk copies it to a temporary file once, and reads the copy. A
-    /// clone of the source has neither yet. The cursor holds the file's time of last change, as
-    /// the disk reports it.
+    /// read whose URL is refused, as after it expired, signs a new one once. A clone of the source
+    /// has no URL yet. The cursor holds the file's time of last change, as the disk reports it, and
+    /// a hash of its `ETag`.
+    ///
+    /// A file on a local disk is read in place. A read after the file changed fails with
+    /// [`Error::SourceChanged`]. A file that only the fallback of a read-through disk has is copied
+    /// to a temporary file once, when the disk's primary is local and doesn't get the file.
     pub fn disk(disk: impl Into<Arc<str>>, path: impl Into<Arc<str>>) -> Self {
         Self::at(Place::Disk(Stored::on(disk.into(), path.into())))
     }
@@ -177,9 +246,10 @@ impl Csv {
         Self::at(Place::Sftp(Remote::on(server.clone(), path.into())))
     }
 
-    /// A CSV text in memory.
+    /// A CSV text in memory. The source hashes the text once, here.
     pub fn text(text: impl Into<Arc<str>>) -> Self {
-        Self::at(Place::Memory(text.into()))
+        let text = text.into();
+        Self::at(Place::Memory(hashed("", text.as_bytes()), text))
     }
 
     fn at(text: Place<Arc<str>>) -> Self {
@@ -234,7 +304,7 @@ impl Source for Csv {
             *headers = Some(Arc::new(page.headers.clone()));
         }
 
-        Ok(marked(records(page), mark))
+        self.text.marked(records(page), &mark).await
     }
 }
 
@@ -303,9 +373,10 @@ fn refused(error: CsvError) -> Error {
 ///
 /// Each record names its values by the header row: the first row of the sheet with a value. A row
 /// without a value is no record. Each value is the text of its cell: a number as its shortest
-/// decimal, a date as ISO 8601, a formula as the value that the file stores for it. Its cursor is
-/// the row after the last record read, the length of the file, and its time of last change. A
-/// file whose length or time differs from the cursor's fails the read with
+/// decimal, a date or a duration as ISO 8601, a formula as the value that the file stores for
+/// it. Its cursor is the row after the last record read, the length of the file, and its time of
+/// last change, or a hash of a workbook in memory. A source that differs from its cursor fails the
+/// read with
 /// [`Error::SourceChanged`].
 ///
 /// ```
@@ -349,9 +420,13 @@ impl Xlsx {
     /// A resume of a file on an S3 or Laravel Cloud disk signs a URL of the file once, for a day,
     /// and each read asks for the bytes from the checkpoint, and for those that the file's parser
     /// needs. A read after the file changed during the resume fails with [`Error::Unreadable`]. A
-    /// resume of a file on a local disk copies it to a temporary file once, and reads the copy. A
-    /// clone of the source has neither yet. The cursor holds the file's time of last change, as
-    /// the disk reports it.
+    /// read whose URL is refused, as after it expired, signs a new one once. A clone of the source
+    /// has no URL yet. The cursor holds the file's time of last change, as the disk reports it, and
+    /// a hash of its `ETag`.
+    ///
+    /// A file on a local disk is read in place. A read after the file changed fails with
+    /// [`Error::SourceChanged`]. A file that only the fallback of a read-through disk has is copied
+    /// to a temporary file once, when the disk's primary is local and doesn't get the file.
     pub fn disk(disk: impl Into<Arc<str>>, path: impl Into<Arc<str>>) -> Self {
         Self {
             workbook: Place::Disk(Stored::on(disk.into(), path.into())),
@@ -372,10 +447,11 @@ impl Xlsx {
         }
     }
 
-    /// The first sheet of an XLSX workbook in memory.
+    /// The first sheet of an XLSX workbook in memory. The source hashes the bytes once, here.
     pub fn bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
+        let bytes = bytes.into();
         Self {
-            workbook: Place::Memory(bytes.into()),
+            workbook: Place::Memory(hashed("", &bytes), bytes),
             sheet: None,
             parked: Parked::default(),
         }
@@ -398,17 +474,10 @@ impl Source for Xlsx {
         let (workbook, cursor, mark) = self.workbook.local(cursor).await?;
         let from = cursor.map(row).transpose()?;
         let next = from.map_or(0, |(row, _)| row);
-        let (page, requests) = self
+        let (page, reader) = self
             .parked
-            .ask(
-                next,
-                limit,
-                || self.serve(workbook, next),
-                || XlsxError::Unreadable {
-                    message: STOPPED.to_owned(),
-                },
-            )
-            .await;
+            .ask(next, limit, || self.reader(workbook, next))
+            .await?;
         let page = page.map_err(unreadable)?;
         if let Some((_, length)) = from
             && length != page.length
@@ -422,53 +491,62 @@ impl Source for Xlsx {
             .into());
         }
         if !page.end {
-            self.parked.park(page.next, requests);
+            self.parked.park(page.next, reader);
         }
 
-        Ok(marked(sheet_records(page), mark))
+        self.workbook.marked(sheet_records(page), &mark).await
     }
 }
 
 impl Xlsx {
-    fn serve(
-        &self,
-        workbook: Local<Arc<[u8]>>,
-        from: u32,
-    ) -> mpsc::Sender<Asked<Sheet, XlsxError>> {
-        let (requests, served) = mpsc::channel();
+    fn reader(&self, workbook: Local<Arc<[u8]>>, from: u32) -> Reader<Sheet, XlsxError> {
         let sheet = self.sheet.clone();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the reader needs no tenant: the run read it before, and the thread gets only \
-                      the workbook, the sheet and the row"
-        )]
-        let _reader = laravel::task::spawn_blocking(move || {
+        Reader::new(|requests| async move {
             let sheet = sheet.as_deref();
             match workbook {
                 Local::Memory(bytes) => {
-                    crate::xlsx::serve(Ok(Cursor::new(bytes)), sheet, from, &served);
+                    crate::xlsx::serve(Ok(Cursor::new(bytes)), sheet, from, requests).await;
                 }
                 Local::File(path) => {
                     let file = std::fs::File::open(&path).map_err(|error| XlsxError::Unreadable {
                         message: format!("{}: {error}", path.display()),
                     });
-                    crate::xlsx::serve(file, sheet, from, &served);
+                    crate::xlsx::serve(file, sheet, from, requests).await;
                 }
-                Local::Remote(file) => crate::xlsx::serve(Ok(buffered(file)), sheet, from, &served),
+                Local::Remote(file) => {
+                    crate::xlsx::serve(Ok(buffered(file)), sheet, from, requests).await;
+                }
             }
-        });
-        requests
+        })
     }
 }
 
-const STOPPED: &str = "the reader of the file stopped";
-
 type Asked<P, E> = (usize, oneshot::Sender<Result<P, E>>);
 
-type Reader<K, P, E> = Option<(K, mpsc::Sender<Asked<P, E>>)>;
+struct Reader<P, E> {
+    requests: mpsc::UnboundedSender<Asked<P, E>>,
+    pages: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
 
-#[derive(Debug)]
-struct Parked<K, P, E>(Mutex<Reader<K, P, E>>);
+impl<P, E> Reader<P, E> {
+    fn new<F: Future<Output = ()> + Send + 'static>(
+        serve: impl FnOnce(mpsc::UnboundedReceiver<Asked<P, E>>) -> F,
+    ) -> Self {
+        let (requests, served) = mpsc::unbounded_channel();
+        Self {
+            requests,
+            pages: Box::pin(serve(served)),
+        }
+    }
+}
+
+struct Parked<K, P, E>(Mutex<Option<(K, Reader<P, E>)>>);
+
+impl<K, P, E> std::fmt::Debug for Parked<K, P, E> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Parked").finish_non_exhaustive()
+    }
+}
 
 impl<K, P, E> Default for Parked<K, P, E> {
     fn default() -> Self {
@@ -476,34 +554,47 @@ impl<K, P, E> Default for Parked<K, P, E> {
     }
 }
 
-impl<K: std::marker::Copy + PartialEq, P, E> Parked<K, P, E> {
+impl<K, P, E> Parked<K, P, E>
+where
+    K: std::marker::Copy + PartialEq,
+    P: Send + 'static,
+    E: Send + 'static,
+{
     async fn ask(
         &self,
         from: K,
         limit: usize,
-        start: impl FnOnce() -> mpsc::Sender<Asked<P, E>>,
-        stopped: impl Fn() -> E,
-    ) -> (Result<P, E>, mpsc::Sender<Asked<P, E>>) {
-        let requests = self.take(from).unwrap_or_else(start);
-        let (reply, page) = oneshot::channel();
-        let page = match requests.send((limit, reply)) {
-            Ok(()) => page.await.unwrap_or_else(|_| Err(stopped())),
-            Err(_) => Err(stopped()),
-        };
-        (page, requests)
+        start: impl FnOnce() -> Reader<P, E>,
+    ) -> laravel::Result<(Result<P, E>, Reader<P, E>)> {
+        let mut reader = self.take(from).unwrap_or_else(start);
+        let (reply, mut page) = oneshot::channel();
+        reader.requests.send((limit, reply)).ok();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the reader needs no tenant: the run read it before, and the thread gets only \
+                      the reader of the file"
+        )]
+        let read = laravel::task::spawn_blocking(move || {
+            let mut thread = Context::from_waker(Waker::noop());
+            let _waits = reader.pages.as_mut().poll(&mut thread);
+            reader
+        });
+        let reader = read.await?;
+
+        Ok((page.try_recv()?, reader))
     }
 
-    fn take(&self, from: K) -> Option<mpsc::Sender<Asked<P, E>>> {
+    fn take(&self, from: K) -> Option<Reader<P, E>> {
         let mut parked = self.0.lock().ok()?;
         match parked.take() {
-            Some((next, requests)) if next == from => Some(requests),
+            Some((next, reader)) if next == from => Some(reader),
             _ => None,
         }
     }
 
-    fn park(&self, next: K, requests: mpsc::Sender<Asked<P, E>>) {
+    fn park(&self, next: K, reader: Reader<P, E>) {
         if let Ok(mut parked) = self.0.lock() {
-            *parked = Some((next, requests));
+            *parked = Some((next, reader));
         }
     }
 }
@@ -560,9 +651,13 @@ fn unreadable(error: XlsxError) -> Error {
 /// Each record names its values by the file's columns. Each value is the text of its column's
 /// value: a number as its decimal, a decimal with its scale, a date, a time, and a timestamp as
 /// ISO 8601, bytes as base64, a list, a map, or a struct as its JSON text, and a null as an empty
-/// value. Its cursor is the row group and the row after the last record read, and the length of
-/// the file, and its time of last change. A read decodes only the row groups of its records. A file
-/// whose length or time differs from the cursor's fails the read with [`Error::SourceChanged`].
+/// value. The text of a timestamp that is adjusted to UTC ends in `Z`. The text of any other
+/// timestamp has no zone.
+///
+/// Its cursor is the row group and the row after the last record read, the length of the file, and
+/// its time of last change, or a hash of a file in memory. A read decodes only the row groups of
+/// its records. A source that differs from its cursor fails the read with
+/// [`Error::SourceChanged`].
 ///
 /// ```
 /// use redhaven_conveyance::Parquet;
@@ -600,9 +695,13 @@ impl Parquet {
     /// A resume of a file on an S3 or Laravel Cloud disk signs a URL of the file once, for a day,
     /// and each read asks for the bytes from the checkpoint, and for those that the file's parser
     /// needs. A read after the file changed during the resume fails with [`Error::Unreadable`]. A
-    /// resume of a file on a local disk copies it to a temporary file once, and reads the copy. A
-    /// clone of the source has neither yet. The cursor holds the file's time of last change, as
-    /// the disk reports it.
+    /// read whose URL is refused, as after it expired, signs a new one once. A clone of the source
+    /// has no URL yet. The cursor holds the file's time of last change, as the disk reports it, and
+    /// a hash of its `ETag`.
+    ///
+    /// A file on a local disk is read in place. A read after the file changed fails with
+    /// [`Error::SourceChanged`]. A file that only the fallback of a read-through disk has is copied
+    /// to a temporary file once, when the disk's primary is local and doesn't get the file.
     pub fn disk(disk: impl Into<Arc<str>>, path: impl Into<Arc<str>>) -> Self {
         Self {
             file: Place::Disk(Stored::on(disk.into(), path.into())),
@@ -621,10 +720,11 @@ impl Parquet {
         }
     }
 
-    /// A Parquet file in memory.
+    /// A Parquet file in memory. The source hashes the bytes once, here.
     pub fn bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
+        let bytes = bytes.into();
         Self {
-            file: Place::Memory(bytes.into()),
+            file: Place::Memory(hashed("", &bytes), bytes),
             parked: Parked::default(),
         }
     }
@@ -635,17 +735,10 @@ impl Source for Parquet {
         let (file, cursor, mark) = self.file.local(cursor).await?;
         let from = cursor.map(group).transpose()?;
         let position = from.map_or_else(Position::default, |(position, _)| position);
-        let (page, requests) = self
+        let (page, reader) = self
             .parked
-            .ask(
-                position,
-                limit,
-                || serve_parquet(file, position),
-                || ParquetError::Unreadable {
-                    message: STOPPED.to_owned(),
-                },
-            )
-            .await;
+            .ask(position, limit, || parquet_reader(file, position))
+            .await?;
         let page = page.map_err(not_parquet)?;
         if let Some((_, length)) = from
             && length != page.length
@@ -660,34 +753,28 @@ impl Source for Parquet {
         }
 
         if !page.end {
-            self.parked.park(page.next, requests);
+            self.parked.park(page.next, reader);
         }
 
-        Ok(marked(group_records(page), mark))
+        self.file.marked(group_records(page), &mark).await
     }
 }
 
-fn serve_parquet(
-    file: Local<Arc<[u8]>>,
-    from: Position,
-) -> mpsc::Sender<Asked<Groups, ParquetError>> {
-    let (requests, served) = mpsc::channel();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the reader needs no tenant: the run read it before, and the thread gets only \
-                  the file and the position"
-    )]
-    let _reader = laravel::task::spawn_blocking(move || match file {
-        Local::Memory(bytes) => crate::parquet::serve_bytes(bytes, from, &served),
-        Local::File(path) => {
-            let file = std::fs::File::open(&path).map_err(|error| ParquetError::Unreadable {
-                message: format!("{}: {error}", path.display()),
-            });
-            crate::parquet::serve_file(file, from, &served);
+fn parquet_reader(file: Local<Arc<[u8]>>, from: Position) -> Reader<Groups, ParquetError> {
+    Reader::new(|requests| async move {
+        match file {
+            Local::Memory(bytes) => crate::parquet::serve_bytes(bytes, from, requests).await,
+            Local::File(path) => {
+                let file = std::fs::File::open(&path).map_err(|error| ParquetError::Unreadable {
+                    message: format!("{}: {error}", path.display()),
+                });
+                crate::parquet::serve_file(file, from, requests).await;
+            }
+            Local::Remote(file) => {
+                crate::parquet::serve_seekable(buffered(file), from, requests).await;
+            }
         }
-        Local::Remote(file) => crate::parquet::serve_seekable(buffered(file), from, &served),
-    });
-    requests
+    })
 }
 
 fn group(cursor: &str) -> Result<(Position, u64), Error> {
@@ -743,10 +830,12 @@ fn not_parquet(error: ParquetError) -> Error {
 /// their path, such as `address.city`. Its cursor is the page, and the number of its records
 /// read. A failed request fails the read, so a resume sends the request for the same page again.
 ///
-/// A resume fetches each page once: the reads of one page share it. A read from another page
-/// fetches that page. A page that loses a record read before fails the read with
-/// [`Error::SourceChanged`]. A record that moves to another page is lost, or read twice. The
-/// checkpoint holds the next page's URL or cursor, as the API sent it.
+/// A resume fetches each page once: the reads of one page share it, and it holds only the page's
+/// records that no read returned yet. A read from another page, or from a record read before,
+/// fetches the page. A page that loses a record read before fails the read with
+/// [`Error::SourceChanged`]. A record that moves to another page is lost, or read twice.
+/// [`total`](Rest::total) stops the run at a page whose API counts more or fewer records than
+/// before. The checkpoint holds the next page's URL or cursor, as the API sent it.
 ///
 /// ```
 /// use laravel::http::client;
@@ -765,7 +854,8 @@ pub struct Rest {
     request: PendingRequest,
     records: Arc<str>,
     pages: Pages,
-    fetched: Mutex<Option<Arc<Fetched>>>,
+    total: Option<Arc<str>>,
+    fetched: Mutex<Option<Fetched>>,
 }
 
 impl Clone for Rest {
@@ -774,6 +864,7 @@ impl Clone for Rest {
             request: self.request.clone(),
             records: Arc::clone(&self.records),
             pages: self.pages.clone(),
+            total: self.total.clone(),
             fetched: Mutex::default(),
         }
     }
@@ -782,8 +873,10 @@ impl Clone for Rest {
 #[derive(Debug)]
 struct Fetched {
     page: String,
-    records: Vec<Vec<(String, String)>>,
+    read: usize,
+    records: vec::IntoIter<Vec<(String, String)>>,
     next: Option<String>,
+    total: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -795,13 +888,18 @@ enum Pages {
 
 impl Rest {
     /// The API that `request` reads. Its body is the array of records, and its `Link` header
-    /// names the next page by `rel="next"`. A next URL keeps the request's options, and its
-    /// query parameters too, but those that the next URL already has.
+    /// names the next page by `rel="next"`. A next URL keeps the request's options, and the
+    /// parameters of its `query` that the next URL lacks.
+    ///
+    /// Give a parameter that a next URL changes, such as an offset, in the request's URL, not in
+    /// its `query`. A next URL with another value of a parameter of the `query` fails the read
+    /// with [`Error::Unreadable`], which names the parameter.
     pub fn new(request: PendingRequest) -> Self {
         Self {
             request,
             records: Arc::from(""),
             pages: Pages::Link,
+            total: None,
             fetched: Mutex::default(),
         }
     }
@@ -835,50 +933,68 @@ impl Rest {
         };
         self
     }
+
+    /// The API's total count of records is the whole number at the JSON pointer `pointer` of the
+    /// body of each page, such as `/meta/total`. The cursor holds it, and a page with another
+    /// total fails the read with [`Error::SourceChanged`].
+    ///
+    /// So a record that the API adds or removes during a run stops the run, before it loses
+    /// records or reads them twice. A change that keeps the total passes, such as one record
+    /// added and one removed, or a new order. A page without the total fails the read with
+    /// [`Error::Unreadable`].
+    #[must_use]
+    pub fn total(mut self, pointer: impl Into<Arc<str>>) -> Self {
+        self.total = Some(pointer.into());
+        self
+    }
 }
 
 impl Source for Rest {
     async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
-        let (read, page) = cursor.map_or(Ok((0, "")), on_page)?;
+        let (read, total, page) = cursor.map_or(Ok((0, None, "")), on_page)?;
         let kept = self
             .fetched
             .lock()
             .ok()
-            .and_then(|fetched| fetched.clone())
-            .filter(|fetched| fetched.page == page);
-        let fetched = if let Some(fetched) = kept {
-            fetched
-        } else {
-            let fetched = Arc::new(self.fetch(cursor, page).await?);
-            if let Ok(mut slot) = self.fetched.lock() {
-                *slot = Some(Arc::clone(&fetched));
-            }
-            fetched
+            .and_then(|mut slot| slot.take())
+            .filter(|fetched| fetched.page == page && fetched.read <= read);
+        let mut fetched = match kept {
+            Some(fetched) => fetched,
+            None => self.fetch(cursor, page).await?,
         };
-        let Fetched { records, next, .. } = &*fetched;
-        if read > records.len() {
+        if let (Some(before), Some(now)) = (total, fetched.total)
+            && before != now
+        {
             return Err(Error::SourceChanged {
-                change: format!(
-                    "its page had {read} records or more, and has {} records",
-                    records.len()
-                ),
+                change: format!("its API counted {before} records, and counts {now} now"),
             }
             .into());
         }
-        let length = records.len();
-        let records: Vec<Record> = records
-            .iter()
-            .skip(read)
+        let length = fetched.read + fetched.records.len();
+        if read > length {
+            return Err(Error::SourceChanged {
+                change: format!("its page had {read} records or more, and has {length} records"),
+            }
+            .into());
+        }
+        let records: Vec<Record> = fetched
+            .records
+            .by_ref()
+            .skip(read - fetched.read)
             .take(limit)
-            .cloned()
             .map(Record::new)
             .collect();
-        let read = read + records.len();
-
-        Ok(match next {
-            Some(next) if read == length => Records::new(records, format!("0 {next}"), false),
-            _ => Records::new(records, format!("{read} {page}"), read == length),
-        })
+        fetched.read = read + records.len();
+        let total = fetched.total.map_or_default(|total| format!("/{total}"));
+        let ended = fetched.read == length;
+        let read = match &fetched.next {
+            Some(next) if ended => Records::new(records, format!("0{total} {next}"), false),
+            _ => Records::new(records, format!("{}{total} {page}", fetched.read), ended),
+        };
+        if let Ok(mut slot) = self.fetched.lock() {
+            *slot = Some(fetched);
+        }
+        Ok(read)
     }
 }
 
@@ -888,7 +1004,7 @@ impl Rest {
             (_, "") => self.request.clone(),
             (Pages::Link, url) => self.request.request(
                 self.request.method().clone(),
-                unrepeated(&self.request, url),
+                unrepeated(&self.request, url)?,
             ),
             (Pages::Number { query } | Pages::Cursor { query, .. }, page) => {
                 self.request.clone().query([(&**query, page)])
@@ -900,9 +1016,17 @@ impl Rest {
             Pages::Cursor { next, .. } => Some(&**next),
             Pages::Link | Pages::Number { .. } => None,
         };
-        let RestPage { records, next } =
-            crate::rest::page(response.bytes(), &self.records, next_at)
-                .map_err(|error| not_records(&error, url))?;
+        let RestPage {
+            records,
+            next,
+            total,
+        } = crate::rest::page(
+            response.bytes(),
+            &self.records,
+            next_at,
+            self.total.as_deref(),
+        )
+        .map_err(|error| not_records(&error, url))?;
         let next = match &self.pages {
             Pages::Link => response
                 .header("link")
@@ -915,45 +1039,70 @@ impl Rest {
         };
         Ok(Fetched {
             page: page.to_owned(),
-            records,
+            read: 0,
+            records: records.into_iter(),
             next,
+            total,
         })
     }
 }
 
-fn unrepeated(request: &PendingRequest, next: &str) -> String {
+fn unrepeated(request: &PendingRequest, next: &str) -> Result<String, Error> {
     let own = request
         .request(request.method().clone(), "http://localhost/")
         .url()
         .ok();
     let (Some(own), Ok(mut next)) = (own, Url::parse(next)) else {
-        return next.to_owned();
+        return Ok(next.to_owned());
     };
-    let mut own: Vec<&str> = own.query().unwrap_or_default().split('&').collect();
+    let mut own: Vec<_> = own.query_pairs().collect();
     let kept: Vec<&str> = next
         .query()
         .unwrap_or_default()
         .split('&')
-        .filter(|pair| {
+        .filter(|text| !text.is_empty())
+        .zip(next.query_pairs())
+        .filter(|(_, pair)| {
             own.iter()
                 .position(|own| own == pair)
                 .map(|at| own.swap_remove(at))
                 .is_none()
         })
+        .map(|(text, _)| text)
         .collect();
+    if let Some((name, _)) = next
+        .query_pairs()
+        .find(|(name, _)| own.iter().any(|(own, _)| own == name))
+    {
+        return Err(Error::Unreadable {
+            record: 0,
+            message: format!(
+                "the `Link` header names a next page of {} with other values of the query \
+                 parameter `{name}` than the request's `query`; give `{name}` in the URL of the \
+                 request, not in its `query`",
+                without_query(next.as_str())
+            ),
+        });
+    }
     let kept = kept.join("&");
     next.set_query(
         Some(&kept)
             .filter(|kept| !kept.is_empty())
             .map(String::as_str),
     );
-    next.into()
+    Ok(next.into())
 }
 
-fn on_page(cursor: &str) -> Result<(usize, &str), Error> {
+fn on_page(cursor: &str) -> Result<(usize, Option<u64>, &str), Error> {
     cursor
         .split_once(' ')
-        .and_then(|(read, page)| Some((read.parse().ok()?, page)))
+        .and_then(|(read, page)| {
+            let (read, total) = match read.split_once('/') {
+                Some((read, total)) => (read, Some(total.parse().ok()?)),
+                None => (read, None),
+            };
+            Some((read.parse().ok()?, total, page))
+        })
         .ok_or_else(|| Error::InvalidCursor {
             cursor: cursor.to_owned(),
         })
@@ -995,6 +1144,9 @@ fn not_records(error: &RestError, url: &str) -> Error {
         RestError::NotAnObject { record } => {
             format!("the record {record} of the response of {url} isn't a JSON object")
         }
+        RestError::NoTotal { at } => {
+            format!("the response of {url} has no whole number at \"{at}\", its total of records")
+        }
     };
     Error::Unreadable { record: 0, message }
 }
@@ -1003,7 +1155,9 @@ fn without_query(url: &str) -> &str {
     url.split_once('?').map_or(url, |(url, _)| url)
 }
 
-/// A table of a database connection of the application, read in the order of its key.
+/// A table of a database of the application, read in the order of its key.
+///
+/// [`Table::new`] reads the default connection of the work, and [`Table::on`] a named one.
 ///
 /// Each record is a row, and names its values by the row's columns. Each value is the text of its
 /// column's value: a number as its decimal, a boolean as `true` or `false`, a date, a time, and a
@@ -1013,29 +1167,52 @@ fn without_query(url: &str) -> &str {
 ///
 /// The key is a column of unique, non-null integers or texts, such as the table's primary key. A
 /// row whose key is before the cursor waits for the next run: a row that changes, or a new row
-/// with a key before the cursor.
+/// with a key before the cursor. [`changed_at`](Table::changed_at) reads such a row in the same
+/// run.
 ///
 /// ```
 /// use redhaven_conveyance::Table;
 ///
-/// let table = Table::on("legacy", "customers");
+/// let table = Table::new("legacy_customers");
+/// let legacy = Table::on("legacy", "customers");
 /// let by_code = Table::on("legacy", "customers").by("code");
+/// let live = Table::on("legacy", "customers").changed_at("updated_at");
 /// ```
 #[derive(Clone, Debug)]
 pub struct Table {
-    connection: Arc<str>,
+    connection: Option<Arc<str>>,
     name: Arc<str>,
     key: Arc<str>,
+    changed_at: Option<Arc<str>>,
 }
 
 impl Table {
-    /// The table `table` of the connection `connection` of the application's database config,
-    /// read in the order of its column `id`.
-    pub fn on(connection: impl Into<Arc<str>>, table: impl Into<Arc<str>>) -> Self {
+    /// The table `table` of the default connection of the work, read in the order of its column
+    /// `id`.
+    ///
+    /// Each read finds the connection again, as `laravel::db::table` does. Inside
+    /// `laravel::db::using_connection`, it is the connection that the call names. So a tenancy
+    /// package that gives each tenant a database, and makes it the default connection of the
+    /// tenant's work, has each tenant read its own table.
+    pub fn new(table: impl Into<Arc<str>>) -> Self {
         Self {
-            connection: connection.into(),
+            connection: None,
             name: table.into(),
             key: Arc::from("id"),
+            changed_at: None,
+        }
+    }
+
+    /// The table `table` of the connection `connection` of the application's database config,
+    /// read in the order of its column `id`.
+    ///
+    /// It reads that connection whatever the default connection of the work is.
+    pub fn on(connection: impl Into<Arc<str>>, table: impl Into<Arc<str>>) -> Self {
+        Self {
+            connection: Some(connection.into()),
+            name: table.into(),
+            key: Arc::from("id"),
+            changed_at: None,
         }
     }
 
@@ -1045,73 +1222,296 @@ impl Table {
         self.key = key.into();
         self
     }
+
+    /// The column `column` holds the time of each row's last change, such as `updated_at`. A run
+    /// then reads the rows that changed while it read the table once more, before it ends.
+    ///
+    /// The run notes the latest time of the table at its start. It reads each row in the order of
+    /// the key. Then it notes the latest time again, and reads the rows whose time is after the
+    /// first and not after the second, in the order of the time, then of the key. So a row that
+    /// changed behind the cursor, and a new row with a key before the cursor, are in the run.
+    ///
+    /// - A run can read a row twice. The later record has the later values, so the feed's
+    ///   [`write`](crate::Feed::write) must replace the row that it wrote before, as an upsert
+    ///   does. The counts of the run's [`Report`](crate::Report) count both records.
+    /// - The second pass ends at the second time, so a table that always changes doesn't hold a
+    ///   run. A row that changes in the second pass waits for the next run.
+    /// - A change moves the row's time after each time that the table had. A row that changes
+    ///   without that waits for the next run: a change in the same tick of the column as the
+    ///   latest time, or a transaction that commits after the run read past its time.
+    /// - A row whose time is null is read once, in the order of the key.
+    ///
+    /// The column holds timestamps, or integers or texts that grow with each change, such as a
+    /// version. A SQLite time is a text, so give each the same format. An index of the column
+    /// and the key serves the second pass.
+    ///
+    /// ```
+    /// use redhaven_conveyance::Table;
+    ///
+    /// let live = Table::on("legacy", "customers").changed_at("updated_at");
+    /// ```
+    #[must_use]
+    pub fn changed_at(mut self, column: impl Into<Arc<str>>) -> Self {
+        self.changed_at = Some(column.into());
+        self
+    }
 }
 
 impl Source for Table {
     async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
-        let after = cursor.map(key_of).transpose()?;
-        let rows = db::table(&*self.name)
-            .connection(&*self.connection)
-            .order_by(&*self.key)
-            .limit(u64::try_from(limit).unwrap_or(u64::MAX));
-        let rows = match after {
-            Some(Key::Number(after)) => rows.filter(col(&*self.key).gt(after)),
-            Some(Key::Text(after)) => rows.filter(col(&*self.key).gt(after)),
-            None => rows,
+        let Some(time) = self.changed_at.as_deref() else {
+            let after = cursor.map(key_of).transpose()?;
+            let (rows, last) = self.after(after, limit).await?;
+            let end = rows.len() < limit;
+            let cursor = last.map_or_default(|key| key.to_string());
+            return Ok(records_of(rows, cursor, end));
         };
-        let rows: Vec<Fields> = rows.get().await?;
-        let end = rows.len() < limit;
-        let last = rows.last().map(|row| self.key_in(row)).transpose()?;
-        let cursor = match last {
-            Some(Key::Number(key)) => format!("n{key}"),
-            Some(Key::Text(key)) => format!("t{key}"),
-            None => cursor.unwrap_or_default().to_owned(),
+        let (rows, pass, end) = match self.pass(time, cursor).await? {
+            Pass::Keys { mark, after } => {
+                let (rows, after) = self.after(after, limit).await?;
+                if rows.len() == limit {
+                    (rows, Pass::Keys { mark, after }, false)
+                } else {
+                    match self.latest(time).await? {
+                        Some(until) if mark.as_ref() != Some(&until) => {
+                            let changes = Pass::Changes {
+                                until,
+                                time: mark,
+                                after: None,
+                            };
+                            (rows, changes, false)
+                        }
+                        _ => (rows, Pass::Keys { mark, after }, true),
+                    }
+                }
+            }
+            Pass::Changes {
+                until,
+                time: at,
+                after,
+            } => {
+                let rows = self.changes(time, &until, at.as_ref(), after.as_ref(), limit);
+                let rows = rows.await?;
+                let end = rows.len() < limit;
+                let (at, after) = match rows.last() {
+                    Some(row) => (Some(self.time_in(row, time)?), Some(self.key_in(row)?)),
+                    None => (at, after),
+                };
+                let changes = Pass::Changes {
+                    until,
+                    time: at,
+                    after,
+                };
+                (rows, changes, end)
+            }
         };
-        let records = rows
-            .into_iter()
-            .map(|row| Record::new(row.0.into_iter().map(|(name, value)| (name, value.text))))
-            .collect();
-
-        Ok(Records::new(records, cursor, end))
+        Ok(records_of(rows, pass.cursor(), end))
     }
 }
 
 impl Table {
-    fn key_in(&self, row: &Fields) -> Result<Key, Error> {
-        let value = row
-            .0
-            .iter()
-            .find(|(name, _)| **name == *self.key)
-            .map(|(_, value)| value);
-        match value {
-            Some(Value {
-                kind: Kind::Number,
-                text,
-            }) => text.parse().map(Key::Number).map_err(|_| self.no_key()),
-            Some(Value {
-                kind: Kind::Text,
-                text,
-            }) => Ok(Key::Text(text.clone())),
-            Some(_) | None => Err(self.no_key()),
+    fn rows(&self) -> db::Builder {
+        db::table(&*self.name).when_some(self.connection.as_deref(), |rows, connection| {
+            rows.connection(connection)
+        })
+    }
+
+    async fn after(
+        &self,
+        after: Option<Key>,
+        limit: usize,
+    ) -> laravel::Result<(Vec<Fields>, Option<Key>)> {
+        let rows: Vec<Fields> = self
+            .rows()
+            .when_some(after.as_ref(), |rows, after| {
+                rows.filter(col(&*self.key).gt(after.value()))
+            })
+            .order_by(&*self.key)
+            .limit(rows_of(limit))
+            .get()
+            .await?;
+        let last = rows.last().map(|row| self.key_in(row)).transpose()?;
+
+        Ok((rows, last.or(after)))
+    }
+
+    async fn latest(&self, time: &str) -> laravel::Result<Option<Key>> {
+        let latest: Option<Fields> = self
+            .rows()
+            .select([col(time).max().alias(time)])
+            .first()
+            .await?;
+        match latest.and_then(|row| row.0.into_iter().next()) {
+            Some((_, value)) if !matches!(value.kind, Kind::Null) => {
+                Ok(Some(value.time().ok_or_else(|| self.no_time(time))?))
+            }
+            _ => Ok(None),
         }
     }
 
-    fn no_key(&self) -> Error {
+    async fn changes(
+        &self,
+        time: &str,
+        until: &Key,
+        at: Option<&Key>,
+        after: Option<&Key>,
+        limit: usize,
+    ) -> laravel::Result<Vec<Fields>> {
+        let mut rows: Vec<Fields> = Vec::new();
+        if let (Some(at), Some(after)) = (at, after) {
+            rows = self
+                .rows()
+                .filter(col(time).eq(at.value()) & col(&*self.key).gt(after.value()))
+                .order_by(&*self.key)
+                .limit(rows_of(limit))
+                .get()
+                .await?;
+        }
+        if rows.len() < limit {
+            let later: Vec<Fields> = self
+                .rows()
+                .filter(col(time).le(until.value()))
+                .when_some(at, |rows, at| rows.filter(col(time).gt(at.value())))
+                .order_by(time)
+                .order_by(&*self.key)
+                .limit(rows_of(limit - rows.len()))
+                .get()
+                .await?;
+            rows.extend(later);
+        }
+        Ok(rows)
+    }
+
+    async fn pass(&self, time: &str, cursor: Option<&str>) -> laravel::Result<Pass> {
+        let Some(cursor) = cursor.filter(|cursor| cursor.starts_with('[')) else {
+            let after = cursor.map(key_of).transpose()?;
+            let mark = self.latest(time).await?;
+            return Ok(Pass::Keys { mark, after });
+        };
+        Ok(Pass::of(cursor).ok_or_else(|| Error::InvalidCursor {
+            cursor: cursor.to_owned(),
+        })?)
+    }
+
+    fn key_in(&self, row: &Fields) -> Result<Key, Error> {
+        row.named(&self.key)
+            .and_then(Value::key)
+            .ok_or_else(|| Error::Unreadable {
+                record: 0,
+                message: format!(
+                    "the key \"{}\" of {} is a column of neither integers nor texts, or a row's \
+                     key is null; give the source a key of unique, non-null integers or texts \
+                     with `by`",
+                    self.key,
+                    self.shown()
+                ),
+            })
+    }
+
+    fn time_in(&self, row: &Fields, time: &str) -> Result<Key, Error> {
+        row.named(time)
+            .and_then(Value::time)
+            .ok_or_else(|| self.no_time(time))
+    }
+
+    fn no_time(&self, time: &str) -> Error {
         Error::Unreadable {
             record: 0,
             message: format!(
-                "the key \"{}\" of the table \"{}\" of the connection \"{}\" is a column of \
-                 neither integers nor texts, or a row's key is null; give the source a key of \
-                 unique, non-null integers or texts with `by`",
-                self.key, self.name, self.connection
+                "the column \"{time}\" of {} holds a value that is no timestamp, integer, or \
+                 text; name a column that holds the time of each row's last change with \
+                 `changed_at`",
+                self.shown()
             ),
+        }
+    }
+
+    fn shown(&self) -> String {
+        match &self.connection {
+            Some(connection) => {
+                format!(
+                    "the table \"{}\" of the connection \"{connection}\"",
+                    self.name
+                )
+            }
+            None => format!("the table \"{}\" of the default connection", self.name),
         }
     }
 }
 
+fn rows_of(limit: usize) -> u64 {
+    u64::try_from(limit).unwrap_or(u64::MAX)
+}
+
+fn records_of(rows: Vec<Fields>, cursor: String, end: bool) -> Records {
+    let records = rows
+        .into_iter()
+        .map(|row| Record::new(row.0.into_iter().map(|(name, value)| (name, value.text))))
+        .collect();
+    Records::new(records, cursor, end)
+}
+
+enum Pass {
+    Keys {
+        mark: Option<Key>,
+        after: Option<Key>,
+    },
+    Changes {
+        until: Key,
+        time: Option<Key>,
+        after: Option<Key>,
+    },
+}
+
+impl Pass {
+    fn cursor(&self) -> String {
+        let shown = |key: &Option<Key>| key.as_ref().map(Key::to_string);
+        match self {
+            Self::Keys { mark, after } => serde_json::json!([shown(mark), shown(after)]),
+            Self::Changes { until, time, after } => {
+                serde_json::json!([until.to_string(), shown(time), shown(after)])
+            }
+        }
+        .to_string()
+    }
+
+    fn of(cursor: &str) -> Option<Self> {
+        let parts: Vec<Option<String>> = serde_json::from_str(cursor).ok()?;
+        let keys: Result<Vec<Option<Key>>, Error> = parts
+            .iter()
+            .map(|part| part.as_deref().map(key_of).transpose())
+            .collect();
+        let mut keys = keys.ok()?.into_iter();
+        match (keys.next()?, keys.next()?, keys.next(), keys.next()) {
+            (mark, after, None, None) => Some(Self::Keys { mark, after }),
+            (Some(until), time, Some(after), None) => Some(Self::Changes { until, time, after }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(PartialEq)]
 enum Key {
     Number(i64),
     Text(String),
+}
+
+impl Key {
+    fn value(&self) -> db::Value<'_> {
+        match self {
+            Self::Number(key) => key.into(),
+            Self::Text(key) => key.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Number(key) => write!(formatter, "n{key}"),
+            Self::Text(key) => write!(formatter, "t{key}"),
+        }
+    }
 }
 
 fn key_of(cursor: &str) -> Result<Key, Error> {
@@ -1129,14 +1529,41 @@ fn key_of(cursor: &str) -> Result<Key, Error> {
 
 struct Fields(Vec<(String, Value)>);
 
+impl Fields {
+    fn named(&self, column: &str) -> Option<&Value> {
+        let mut fields = self.0.iter();
+        fields
+            .find(|(name, _)| name == column)
+            .map(|(_, value)| value)
+    }
+}
+
 struct Value {
     kind: Kind,
     text: String,
 }
 
+impl Value {
+    fn key(&self) -> Option<Key> {
+        match self.kind {
+            Kind::Number => self.text.parse().ok().map(Key::Number),
+            Kind::Text => Some(Key::Text(self.text.clone())),
+            Kind::Time | Kind::Other | Kind::Null => None,
+        }
+    }
+
+    fn time(&self) -> Option<Key> {
+        match self.kind {
+            Kind::Time => Some(Key::Text(self.text.trim_end_matches('Z').to_owned())),
+            _ => self.key(),
+        }
+    }
+}
+
 enum Kind {
     Text,
     Number,
+    Time,
     Other,
     Null,
 }
@@ -1154,23 +1581,16 @@ impl FromRow for Fields {
 
 fn value(row: &Row, at: usize, name: &str) -> laravel::Result<Value> {
     let Ok(text) = row.try_get::<Option<String>>(at) else {
-        let number = row.try_get::<i64>(at).ok().map(|number| number.to_string());
-        if let Some(text) = number {
-            return Ok(Value {
-                kind: Kind::Number,
-                text,
-            });
-        }
-        let text = None
-            .or_else(|| shown::<f64>(row, at))
-            .or_else(|| shown::<bool>(row, at))
-            .or_else(|| shown::<Decimal>(row, at))
-            .or_else(|| shown::<Timestamp>(row, at))
-            .or_else(|| shown::<DateTime>(row, at))
-            .or_else(|| shown::<Date>(row, at))
-            .or_else(|| shown::<Time>(row, at))
-            .or_else(|| shown::<Uuid>(row, at))
-            .or_else(|| shown::<serde_json::Value>(row, at))
+        let value = shown::<i64>(row, at, Kind::Number)
+            .or_else(|| shown::<f64>(row, at, Kind::Other))
+            .or_else(|| shown::<bool>(row, at, Kind::Other))
+            .or_else(|| shown::<Decimal>(row, at, Kind::Other))
+            .or_else(|| shown::<Timestamp>(row, at, Kind::Time))
+            .or_else(|| shown::<DateTime>(row, at, Kind::Other))
+            .or_else(|| shown::<Date>(row, at, Kind::Other))
+            .or_else(|| shown::<Time>(row, at, Kind::Other))
+            .or_else(|| shown::<Uuid>(row, at, Kind::Other))
+            .or_else(|| shown::<serde_json::Value>(row, at, Kind::Other))
             .ok_or_else(|| Error::Unreadable {
                 record: 0,
                 message: format!(
@@ -1178,10 +1598,7 @@ fn value(row: &Row, at: usize, name: &str) -> laravel::Result<Value> {
                      as bytes; select the table's columns in a view, and cast this one to text"
                 ),
             })?;
-        return Ok(Value {
-            kind: Kind::Other,
-            text,
-        });
+        return Ok(value);
     };
     Ok(match text {
         Some(text) => Value {
@@ -1195,14 +1612,18 @@ fn value(row: &Row, at: usize, name: &str) -> laravel::Result<Value> {
     })
 }
 
-fn shown<T: Decode + std::fmt::Display>(row: &Row, at: usize) -> Option<String> {
-    row.try_get::<T>(at).ok().map(|value| value.to_string())
+fn shown<T: Decode + std::fmt::Display>(row: &Row, at: usize, kind: Kind) -> Option<Value> {
+    let value = row.try_get::<T>(at).ok()?;
+    Some(Value {
+        kind,
+        text: value.to_string(),
+    })
 }
 
 #[derive(Clone, Debug)]
 enum Place<M> {
     File(PathBuf),
-    Memory(M),
+    Memory(Arc<str>, M),
     Disk(Stored),
     Sftp(Remote),
 }
@@ -1221,26 +1642,46 @@ impl<M: Clone> Place<M> {
     async fn local<'a>(
         &self,
         cursor: Option<&'a str>,
-    ) -> laravel::Result<(Local<M>, Option<&'a str>, Option<Arc<str>>)> {
+    ) -> laravel::Result<(Local<M>, Option<&'a str>, Arc<str>)> {
+        let (file, mark) = self.open().await?;
+        let Some(cursor) = cursor else {
+            let Some(tick) = unsettled(&mark) else {
+                return Ok((file, None, mark));
+            };
+            tokio::time::sleep(tick).await;
+            let (file, now) = self.open().await?;
+            same(&mark, &now)?;
+            return Ok((file, None, now));
+        };
+        let cursor = unmarked(cursor, &mark)?;
+        Ok((file, Some(cursor), mark))
+    }
+
+    async fn open(&self) -> laravel::Result<(Local<M>, Arc<str>)> {
         match self {
             Self::File(path) => {
                 let changed = std::fs::metadata(path).and_then(|file| file.modified());
-                let mark = mark(changed.ok());
-                let cursor = cursor.map(|cursor| unmarked(cursor, &mark)).transpose()?;
-                Ok((Local::File(path.clone()), cursor, Some(mark)))
+                Ok((Local::File(path.clone()), mark(changed.ok())))
             }
-            Self::Memory(memory) => Ok((Local::Memory(memory.clone()), cursor, None)),
-            Self::Disk(stored) => {
-                let (file, mark) = stored.open().await?;
-                let cursor = cursor.map(|cursor| unmarked(cursor, &mark)).transpose()?;
-                Ok((file, cursor, Some(mark)))
-            }
+            Self::Memory(mark, memory) => Ok((Local::Memory(memory.clone()), Arc::clone(mark))),
+            Self::Disk(stored) => stored.open().await,
             Self::Sftp(remote) => {
                 let (file, mark) = remote.open().await?;
-                let cursor = cursor.map(|cursor| unmarked(cursor, &mark)).transpose()?;
-                Ok((Local::Remote(Box::new(file)), cursor, Some(mark)))
+                Ok((Local::Remote(Box::new(file)), mark))
             }
         }
+    }
+
+    async fn marked(&self, read: Records, mark: &str) -> laravel::Result<Records> {
+        if !matches!(self, Self::Sftp(_)) {
+            let (_, now) = self.open().await?;
+            same(mark, &now)?;
+        }
+        Ok(Records {
+            records: read.records,
+            cursor: format!("{}@{mark}", read.cursor),
+            end: read.end,
+        })
     }
 }
 
@@ -1253,19 +1694,21 @@ struct Stored {
 
 #[derive(Debug)]
 enum Kept {
+    InPlace(PathBuf),
     Copy(Copy),
-    Signed(Signed),
+    Signed(Arc<Signed>),
 }
 
 #[derive(Debug)]
 struct Copy {
-    path: PathBuf,
+    path: tempfile::TempPath,
     mark: Arc<str>,
-    _directory: tempfile::TempDir,
 }
 
 struct Signed {
-    url: String,
+    disk: Disk,
+    path: Arc<str>,
+    url: Mutex<String>,
     size: u64,
     etag: Option<String>,
     mark: Arc<str>,
@@ -1282,6 +1725,8 @@ impl std::fmt::Debug for Signed {
 }
 
 const SIGNED_FOR: Duration = Duration::from_hours(24);
+
+const REFUSED: [u16; 3] = [400, 401, 403];
 
 impl Clone for Stored {
     fn clone(&self) -> Self {
@@ -1304,10 +1749,19 @@ impl Stored {
             kept
         } else {
             let disk = laravel::storage::disk(&self.disk)?;
-            let kept = Arc::new(if disk.path(&self.path)?.is_some() {
-                Kept::Copy(self.copy(&disk).await?)
+            let kept = Arc::new(if let Some(path) = disk.path(&self.path)? {
+                let file = disk.read_stream(&self.path).await;
+                let file = file.map_err(|error| match error.downcast_ref::<NotFound>() {
+                    Some(_) => self.missing(),
+                    None => error,
+                })?;
+                if path.is_file() {
+                    Kept::InPlace(path)
+                } else {
+                    Kept::Copy(copy(file).await?)
+                }
             } else {
-                Kept::Signed(self.sign(&disk).await?)
+                Kept::Signed(Arc::new(self.sign(disk).await?))
             });
             if let Ok(mut slot) = self.kept.lock() {
                 *slot = Some(Arc::clone(&kept));
@@ -1315,7 +1769,20 @@ impl Stored {
             kept
         };
         Ok(match &*kept {
-            Kept::Copy(copy) => (Local::File(copy.path.clone()), Arc::clone(&copy.mark)),
+            Kept::InPlace(path) => match std::fs::metadata(path) {
+                Ok(file) => (Local::File(path.clone()), mark(file.modified().ok())),
+                Err(error) => {
+                    return Err(Error::Unreadable {
+                        record: 0,
+                        message: format!(
+                            "the disk \"{}\" can't read \"{}\": {error}",
+                            self.disk, self.path
+                        ),
+                    }
+                    .into());
+                }
+            },
+            Kept::Copy(copy) => (Local::File(copy.path.to_path_buf()), Arc::clone(&copy.mark)),
             Kept::Signed(signed) => (
                 Local::Remote(Box::new(Ranged::of(signed))),
                 Arc::clone(&signed.mark),
@@ -1323,26 +1790,7 @@ impl Stored {
         })
     }
 
-    async fn copy(&self, disk: &Disk) -> laravel::Result<Copy> {
-        let file = disk.read_stream(&self.path).await.map_err(|error| {
-            match error.downcast_ref::<NotFound>() {
-                Some(_) => self.missing(),
-                None => error,
-            }
-        })?;
-        let mark = mark(file.metadata.last_modified);
-        let directory = tempfile::tempdir()?;
-        laravel::storage::build(LocalDisk::new(directory.path()))?
-            .write_stream("copy", file.stream)
-            .await?;
-        Ok(Copy {
-            path: directory.path().join("copy"),
-            mark,
-            _directory: directory,
-        })
-    }
-
-    async fn sign(&self, disk: &Disk) -> laravel::Result<Signed> {
+    async fn sign(&self, disk: Disk) -> laravel::Result<Signed> {
         let url = disk.temporary_url(&self.path, SIGNED_FOR).await?;
         let probe = client::get(&url)
             .header("range", "bytes=0-0")
@@ -1371,11 +1819,18 @@ impl Stored {
             .and_then(|date| chrono::DateTime::parse_from_rfc2822(date).ok())
             .and_then(|date| u64::try_from(date.timestamp()).ok())
             .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds));
+        let etag = probe.header("etag").map(str::to_owned);
+        let changed = mark(changed);
         Ok(Signed {
-            url,
+            disk,
+            path: Arc::clone(&self.path),
+            url: Mutex::new(url),
             size,
-            etag: probe.header("etag").map(str::to_owned),
-            mark: mark(changed),
+            mark: match &etag {
+                Some(etag) => hashed(&changed, etag.as_bytes()),
+                None => changed,
+            },
+            etag,
         })
     }
 
@@ -1388,10 +1843,32 @@ impl Stored {
     }
 }
 
+async fn copy(mut file: ReadFile) -> laravel::Result<Copy> {
+    let (copy, path) = tempfile::NamedTempFile::new()?.into_parts();
+    let mut copy = tokio::fs::File::from_std(copy);
+    let mut content = HASH_OF_NOTHING;
+    while let Some(chunk) = file.stream.next().await {
+        let chunk = chunk?;
+        content = hash(content, &chunk);
+        copy.write_all(&chunk).await?;
+    }
+    copy.flush().await?;
+    Ok(Copy {
+        path,
+        mark: format!("{}#{content:016x}", mark(file.metadata.last_modified)).into(),
+    })
+}
+
+impl Signed {
+    async fn renew(&self) -> laravel::Result<()> {
+        let url = self.disk.temporary_url(&self.path, SIGNED_FOR).await?;
+        *self.url.lock().unwrap_or_else(PoisonError::into_inner) = url;
+        Ok(())
+    }
+}
+
 struct Ranged {
-    url: String,
-    size: u64,
-    etag: Option<String>,
+    signed: Arc<Signed>,
     position: u64,
     body: Option<Body>,
     runtime: Handle,
@@ -1403,28 +1880,37 @@ struct Body {
 }
 
 impl Ranged {
-    fn of(signed: &Signed) -> Self {
+    fn of(signed: &Arc<Signed>) -> Self {
         Self {
-            url: signed.url.clone(),
-            size: signed.size,
-            etag: signed.etag.clone(),
+            signed: Arc::clone(signed),
             position: 0,
             body: None,
             runtime: Handle::current(),
         }
     }
 
-    fn body(&self) -> io::Result<Body> {
-        let mut request = client::get(&self.url)
+    fn ask(&self) -> io::Result<StreamedResponse> {
+        let url = self.signed.url.lock();
+        let url = url.unwrap_or_else(PoisonError::into_inner).clone();
+        let mut request = client::get(&url)
             .header("range", format!("bytes={}-", self.position))
             .redact_url();
-        if let Some(etag) = &self.etag {
+        if let Some(etag) = &self.signed.etag {
             request = request.header("if-match", etag);
         }
-        let response = self
-            .runtime
+        self.runtime
             .block_on(request.stream())
-            .map_err(io::Error::other)?;
+            .map_err(io::Error::other)
+    }
+
+    fn body(&self) -> io::Result<Body> {
+        let mut response = self.ask()?;
+        if REFUSED.contains(&response.status().as_u16()) {
+            self.runtime
+                .block_on(self.signed.renew())
+                .map_err(io::Error::other)?;
+            response = self.ask()?;
+        }
         match response.status().as_u16() {
             206 => Ok(Body {
                 chunks: response.chunks().boxed(),
@@ -1444,7 +1930,7 @@ impl Ranged {
 
 impl Read for Ranged {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if buffer.is_empty() || self.position >= self.size {
+        if buffer.is_empty() || self.position >= self.signed.size {
             return Ok(0);
         }
         let mut retried = false;
@@ -1488,7 +1974,7 @@ impl Seek for Ranged {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         let position = match to {
             SeekFrom::Start(position) => Some(position),
-            SeekFrom::End(offset) => self.size.checked_add_signed(offset),
+            SeekFrom::End(offset) => self.signed.size.checked_add_signed(offset),
             SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
         }
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a seek before the file"))?;
@@ -1507,20 +1993,64 @@ fn mark(changed: Option<SystemTime>) -> Arc<str> {
         .into()
 }
 
+const HASH_OF_NOTHING: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn hash(before: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(before, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+fn hashed(changed: &str, content: &[u8]) -> Arc<str> {
+    format!("{changed}#{:016x}", hash(HASH_OF_NOTHING, content)).into()
+}
+
+const SETTLED_AFTER: Duration = Duration::from_hours(24);
+
+const TICK: Duration = Duration::from_millis(20);
+
+const TICK_IN_SECONDS: Duration = Duration::from_millis(1_100);
+
+fn unsettled(mark: &str) -> Option<Duration> {
+    let changed = Duration::from_nanos(mark.parse().ok()?);
+    let settled = SystemTime::now()
+        .duration_since(UNIX_EPOCH + changed + SETTLED_AFTER)
+        .is_ok();
+    let tick = match changed.subsec_nanos() {
+        0 => TICK_IN_SECONDS,
+        _ => TICK,
+    };
+    (!settled).then_some(tick)
+}
+
 fn unmarked<'a>(cursor: &'a str, now: &str) -> Result<&'a str, Error> {
-    let (cursor, mark) = cursor
-        .rsplit_once('@')
-        .ok_or_else(|| Error::InvalidCursor {
+    let in_memory = now.starts_with('#');
+    match cursor.rsplit_once('@') {
+        Some((cursor, mark)) if mark.starts_with('#') == in_memory => {
+            same(mark, now).map(|()| cursor)
+        }
+        None if in_memory => Ok(cursor),
+        _ => Err(Error::InvalidCursor {
             cursor: cursor.to_owned(),
-        })?;
-    if mark != now {
-        return Err(Error::SourceChanged {
-            change: format!(
-                "its time of last change was {mark}, and is {now}, in nanoseconds since 1970"
-            ),
-        });
+        }),
     }
-    Ok(cursor)
+}
+
+fn same(mark: &str, now: &str) -> Result<(), Error> {
+    let (changed, content) = mark.split_once('#').unwrap_or((mark, ""));
+    let (changed_now, content_now) = now.split_once('#').unwrap_or((now, ""));
+    let change = if changed != changed_now {
+        format!(
+            "its time of last change was {changed}, and is {changed_now}, in nanoseconds since 1970"
+        )
+    } else if !content.is_empty() && content != content_now {
+        format!(
+            "the hash of its content, or of its `ETag`, was {content}, and is \"{content_now}\""
+        )
+    } else {
+        return Ok(());
+    };
+    Err(Error::SourceChanged { change })
 }
 
 /// An SFTP server, with its host key and the login of its user. A source reads its file from it,
@@ -1555,18 +2085,34 @@ impl Sftp {
         SftpServer {
             host: host.into(),
             port: 22,
-            host_key: host_key.into(),
+            host_key: HostKey::Key(host_key.into()),
+        }
+    }
+
+    /// The SFTP server at `host`, on the port 22, with its host keys from the file `known_hosts`,
+    /// such as `/home/app/.ssh/known_hosts`. Each connection reads the file.
+    ///
+    /// A line of the file names the host in any form that OpenSSH writes: as it is, hashed, or
+    /// with `*`, `?`, and `!`. It names a host on another port than 22 as `[host]:port`. The
+    /// server may have any of its keys in the file. A key on a `@revoked` line stops the run. A
+    /// `@cert-authority` line gives no host key, since Conveyance checks no host certificate. A
+    /// host without a key in the file stops the run before the connection, and nothing adds it.
+    pub fn known_server(host: impl Into<String>, known_hosts: impl Into<PathBuf>) -> SftpServer {
+        SftpServer {
+            host: host.into(),
+            port: 22,
+            host_key: HostKey::KnownHosts(known_hosts.into()),
         }
     }
 }
 
-/// An SFTP server and its host key, before the login of its user. [`Sftp::server`] makes one, and
-/// its login makes the [`Sftp`] that a source reads from.
+/// An SFTP server and its host key, before the login of its user. [`Sftp::server`] or
+/// [`Sftp::known_server`] makes one, and its login makes the [`Sftp`] that a source reads from.
 #[derive(Clone, Debug)]
 pub struct SftpServer {
     host: String,
     port: u16,
-    host_key: String,
+    host_key: HostKey,
 }
 
 impl SftpServer {
@@ -1581,6 +2127,10 @@ impl SftpServer {
     }
 
     /// The login of `user` with `password`.
+    ///
+    /// A server that takes no password by itself can ask for it, by a keyboard-interactive login.
+    /// Then the password answers its one hidden prompt. A server that asks for more, such as a
+    /// one-time code, stops the run. The password never answers a prompt that shows its answer.
     pub fn password(self, user: impl Into<String>, password: impl Into<String>) -> Sftp {
         self.login(user.into(), Login::Password(password.into()))
     }
@@ -1592,6 +2142,7 @@ impl SftpServer {
             Login::Key {
                 key: key.into(),
                 passphrase: None,
+                certificate: None,
             },
         )
     }
@@ -1609,8 +2160,40 @@ impl SftpServer {
             Login::Key {
                 key: key.into(),
                 passphrase: Some(passphrase.into()),
+                certificate: None,
             },
         )
+    }
+
+    /// The login of `user` with `certificate`, the user certificate of the private key `key`, both
+    /// in the OpenSSH format. The certificate is the text of a file such as `id_ed25519-cert.pub`.
+    /// The `passphrase` is that of an encrypted key.
+    pub fn certificate(
+        self,
+        user: impl Into<String>,
+        key: impl Into<String>,
+        passphrase: Option<String>,
+        certificate: impl Into<String>,
+    ) -> Sftp {
+        self.login(
+            user.into(),
+            Login::Key {
+                key: key.into(),
+                passphrase,
+                certificate: Some(certificate.into()),
+            },
+        )
+    }
+
+    /// The login of `user` with a key of the SSH agent at `socket`, the path in the environment
+    /// variable `SSH_AUTH_SOCK`.
+    ///
+    /// The server gets the agent's keys and certificates in the agent's order, and at most six of
+    /// them, since a server ends a connection after a few refusals. The agent keeps its keys, and
+    /// signs each login. The agent is reached by a Unix socket, so on Windows the login stops the
+    /// run.
+    pub fn agent(self, user: impl Into<String>, socket: impl Into<PathBuf>) -> Sftp {
+        self.login(user.into(), Login::Agent(socket.into()))
     }
 
     fn login(self, user: String, login: Login) -> Sftp {
@@ -1689,6 +2272,13 @@ impl Remote {
             ..
         } = &*self.server.login;
         let server = format!("the SFTP server \"{host}:{port}\"");
+        let host_key = match host_key {
+            HostKey::Key(key) => format!("\"{key}\""),
+            HostKey::KnownHosts(file) => format!(
+                "an unrevoked key in the known_hosts file \"{}\"",
+                file.display()
+            ),
+        };
         let message = match error {
             SftpError::InvalidHostKey { message } => {
                 format!("the host key of {server} isn't an OpenSSH public key: {message}")
@@ -1697,12 +2287,29 @@ impl Remote {
                 "the private key of the user \"{user}\" of {server} isn't an OpenSSH private \
                  key, or its passphrase is wrong: {message}"
             ),
+            SftpError::InvalidCertificate { message } => format!(
+                "the certificate of the user \"{user}\" of {server} isn't an OpenSSH certificate: \
+                 {message}"
+            ),
+            SftpError::InvalidKnownHosts { message } => format!(
+                "the source expects {host_key} for {server}, and can't read the file: {message}"
+            ),
+            SftpError::UnknownHost { name } => format!(
+                "the source expects {host_key} for {server}, and the file has none for \"{name}\", \
+                 where a @cert-authority line gives none"
+            ),
+            SftpError::Agent { message } => {
+                format!("the SSH agent gave the user \"{user}\" no login to {server}: {message}")
+            }
             SftpError::Unreachable { message } => format!("{server} can't be reached: {message}"),
             SftpError::OtherHostKey { presented } => format!(
-                "{server} presented the host key \"{presented}\", and the source expects \
-                 \"{host_key}\""
+                "{server} presented the host key \"{presented}\", and the source expects {host_key}"
             ),
             SftpError::Refused => format!("{server} refused the login of the user \"{user}\""),
+            SftpError::AskedForMore => format!(
+                "{server} asked the user \"{user}\" for more than one password, such as a one-time \
+                 code"
+            ),
             SftpError::NoFile => format!("{server} has no file \"{}\"", self.path),
             SftpError::Failed { message } => {
                 format!("{server} failed the open of \"{}\": {message}", self.path)
@@ -1718,58 +2325,114 @@ fn buffered(file: Box<dyn Seekable>) -> BufReader<Box<dyn Seekable>> {
     BufReader::with_capacity(BYTES_PER_REMOTE_READ, file)
 }
 
-fn marked(records: Records, mark: Option<Arc<str>>) -> Records {
-    match mark {
-        Some(mark) => Records {
-            records: records.records,
-            cursor: format!("{}@{mark}", records.cursor),
-            end: records.end,
-        },
-        None => records,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn the_cursor_of_a_copy_ends_with_its_mark() {
-        let read = marked(
-            Records::new(vec![Record::new([("a", "1")])], "12/40".into(), true),
-            Some("1734630000123456789".into()),
-        );
-
-        assert_eq!(read.cursor, "12/40@1734630000123456789");
-        assert_eq!(read.records, [Record::new([("a", "1")])]);
-        assert!(read.end);
-        assert_eq!(
-            unmarked(&read.cursor, "1734630000123456789").ok(),
-            Some("12/40")
-        );
-        assert_eq!(unmarked("12/40@-", "-").ok(), Some("12/40"));
+    fn a_cursor_with_the_mark_of_its_source_is_the_cursor_before_the_mark() {
+        for (cursor, now) in [
+            ("12/40@1734630000123456789", "1734630000123456789"),
+            ("12/40@-", "-"),
+            ("12/40@5#af63dc4c8601ec8c", "5#af63dc4c8601ec8c"),
+            ("12/40@#af63dc4c8601ec8c", "#af63dc4c8601ec8c"),
+        ] {
+            assert_eq!(unmarked(cursor, now).ok(), Some("12/40"), "{cursor}");
+        }
         assert_eq!(unmarked("a@b@5", "5").ok(), Some("a@b"));
     }
 
     #[test]
-    fn a_cursor_without_a_mark_is_kept_as_it_is() {
-        let read = marked(Records::new(Vec::new(), "12/40".into(), false), None);
-
-        assert_eq!(read.cursor, "12/40");
-        assert!(!read.end);
+    fn a_cursor_of_0_2_7_is_checked_by_the_time_or_nothing_beside_the_length() {
+        assert_eq!(
+            unmarked("12/40@5", "5#af63dc4c8601ec8c").ok(),
+            Some("12/40")
+        );
+        assert_eq!(unmarked("12/40", "#af63dc4c8601ec8c").ok(), Some("12/40"));
+        assert!(
+            matches!(
+                unmarked("12/40@5", "6#af63dc4c8601ec8c"),
+                Err(Error::SourceChanged { .. })
+            ),
+            "a file on S3 with another time"
+        );
     }
 
     #[test]
-    fn a_copy_of_another_mark_is_a_change_of_the_source() {
-        let error = unmarked("12/40@5", "6").unwrap_err();
+    fn a_mark_that_another_kind_of_source_wrote_is_an_invalid_cursor() {
+        for (cursor, now) in [
+            ("12/40", "6"),
+            ("12/40@5", "#af63dc4c8601ec8c"),
+            ("12/40@#af63dc4c8601ec8c", "5"),
+        ] {
+            assert!(
+                matches!(unmarked(cursor, now), Err(Error::InvalidCursor { cursor: named }) if named == cursor),
+                "{cursor}"
+            );
+        }
+    }
 
-        assert!(
-            matches!(&error, Error::SourceChanged { change } if change == "its time of last change was 5, and is 6, in nanoseconds since 1970"),
-            "{error:?}"
+    #[test]
+    fn another_time_or_another_hash_is_a_change_of_the_source() {
+        for (mark, now, expected) in [
+            (
+                "5",
+                "6",
+                "its time of last change was 5, and is 6, in nanoseconds since 1970",
+            ),
+            (
+                "5#a",
+                "6#a",
+                "its time of last change was 5, and is 6, in nanoseconds since 1970",
+            ),
+            (
+                "5#a",
+                "5#b",
+                "the hash of its content, or of its `ETag`, was a, and is \"b\"",
+            ),
+            (
+                "5#a",
+                "5",
+                "the hash of its content, or of its `ETag`, was a, and is \"\"",
+            ),
+        ] {
+            let error = same(mark, now).unwrap_err();
+            assert!(
+                matches!(&error, Error::SourceChanged { change } if change == expected),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_hash_of_a_content_is_its_64_bit_fnv_1a_hash() {
+        assert_eq!(&*hashed("", b""), "#cbf29ce484222325");
+        assert_eq!(&*hashed("5", b"a"), "5#af63dc4c8601ec8c");
+        assert_eq!(
+            hash(hash(HASH_OF_NOTHING, b"foo"), b"bar"),
+            0x8594_4171_f739_67e8
         );
-        assert!(
-            matches!(unmarked("12/40", "6"), Err(Error::InvalidCursor { cursor }) if cursor == "12/40"),
-        );
+    }
+
+    #[test]
+    fn a_file_that_changed_in_the_last_day_settles_after_a_tick_of_its_clock() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let hour = Duration::from_hours(1);
+        let ago = |hours: u32| now.checked_sub(hours * hour).unwrap();
+        let at = |since: Duration, nanos: u32| format!("{}{nanos:09}", since.as_secs());
+
+        for since in [now, ago(23), now + hour] {
+            assert_eq!(unsettled(&at(since, 0)), Some(TICK_IN_SECONDS));
+            assert_eq!(unsettled(&at(since, 1)), Some(TICK));
+        }
+        assert_eq!(unsettled(&at(ago(25), 1)), None);
+        for other in [
+            "-",
+            "#af63dc4c8601ec8c",
+            "1734630000123456789#af63dc4c8601ec8c",
+        ] {
+            assert_eq!(unsettled(other), None, "{other}");
+        }
     }
 
     #[test]
@@ -1787,6 +2450,14 @@ mod tests {
                 "{other}"
             );
         }
+    }
+
+    #[test]
+    fn the_debug_text_of_a_parked_reader_names_it_and_leaves_its_file_out() {
+        let parked = Parked::<u32, Sheet, XlsxError>::default();
+        parked.park(2, Reader::new(|_| std::future::ready(())));
+
+        assert_eq!(format!("{parked:?}"), "Parked { .. }");
     }
 
     #[test]
