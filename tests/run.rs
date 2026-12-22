@@ -851,6 +851,48 @@ async fn a_read_of_a_parquet_file_from_an_earlier_cursor_reads_from_its_row() ->
     Ok(())
 }
 
+#[laravel::input]
+struct InstantInput {
+    at: laravel::time::Timestamp,
+}
+
+#[laravel::input]
+struct ClockInput {
+    at: laravel::time::civil::DateTime,
+}
+
+#[laravel::test(app = common::create)]
+async fn a_timestamp_of_a_parquet_file_decodes_as_an_instant_or_as_a_clock() -> laravel::Result<()>
+{
+    let nanos = arrow_array::TimestampNanosecondArray::from(vec![1_709_211_909_123_456_789]);
+    let columns: [(&str, arrow_array::ArrayRef); 2] = [
+        ("clock", std::sync::Arc::new(nanos.clone())),
+        ("instant", std::sync::Arc::new(nanos.with_timezone("UTC"))),
+    ];
+    let batch = arrow_array::RecordBatch::try_from_iter(columns).unwrap();
+    let mut bytes = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let source = Parquet::bytes(bytes);
+
+    let page = source.read(None, 1).await?;
+
+    let input = |column: &str| serde_json::json!({ "at": page.records[0].text(column) });
+    let instant: InstantInput = serde_json::from_value(input("instant"))?;
+    let clock: ClockInput = serde_json::from_value(input("clock"))?;
+    assert_eq!(instant.at.as_nanosecond(), 1_709_211_909_123_456_789);
+    assert_eq!(clock.at.to_string(), "2024-02-29T13:05:09.123456789");
+    assert!(serde_json::from_value::<ClockInput>(input("instant")).is_err());
+    assert!(serde_json::from_value::<InstantInput>(input("clock")).is_err());
+    let converted = instant
+        .at
+        .to_zoned_datetime(laravel::time::tz::TimeZone::UTC);
+    assert_eq!(converted.datetime(), clock.at);
+    Ok(())
+}
+
 #[laravel::test(app = common::create)]
 async fn a_workbook_without_the_sheet_stops_the_run_and_names_its_sheets() -> laravel::Result<()> {
     let feed = ImportWorkbook {

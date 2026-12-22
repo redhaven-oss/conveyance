@@ -632,7 +632,10 @@ fn unreadable(error: XlsxError) -> Error {
 /// Each record names its values by the file's columns. Each value is the text of its column's
 /// value: a number as its decimal, a decimal with its scale, a date, a time, and a timestamp as
 /// ISO 8601, bytes as base64, a list, a map, or a struct as its JSON text, and a null as an empty
-/// value. Its cursor is the row group and the row after the last record read, and the length of
+/// value. The text of a timestamp that is adjusted to UTC ends in `Z`. The text of any other
+/// timestamp has no zone.
+///
+/// Its cursor is the row group and the row after the last record read, and the length of
 /// the file, and its time of last change. A read decodes only the row groups of its records. A file
 /// whose length or time differs from the cursor's fails the read with [`Error::SourceChanged`].
 ///

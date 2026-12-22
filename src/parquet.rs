@@ -7,15 +7,15 @@ use base64::prelude::BASE64_STANDARD;
 use bytes::Bytes;
 use chrono::{DateTime, NaiveTime};
 use num_bigint::{BigInt, Sign};
-use parquet::basic::LogicalType;
+use parquet::basic::{ConvertedType, LogicalType};
 use parquet::data_type::Decimal;
 use parquet::file::reader::{
     ChunkReader, FileReader, Length, RowGroupReader, SerializedFileReader,
 };
 use parquet::record::reader::RowIter;
 use parquet::record::{Field, Row};
-use parquet::schema::types::Type;
-use serde_json::{Map, Number, Value};
+use parquet::schema::types::{Type, TypePtr};
+use serde_json::{Number, Value};
 use tokio::sync::mpsc::UnboundedReceiver as Receiver;
 use tokio::sync::oneshot;
 
@@ -175,7 +175,7 @@ struct Pages<'a> {
     groups: &'a [Box<dyn RowGroupReader + 'a>],
     rows_of: Vec<usize>,
     headers: Vec<String>,
-    units: Vec<Nanos>,
+    columns: Vec<TypePtr>,
     at: Position,
     rows: Option<RowIter<'a>>,
     length: u64,
@@ -214,7 +214,7 @@ impl<'a> Pages<'a> {
                 .iter()
                 .map(|column| column.name().to_owned())
                 .collect(),
-            units: columns.iter().map(|column| Nanos::of(column)).collect(),
+            columns: columns.to_vec(),
             at: from,
             rows: None,
             length,
@@ -241,7 +241,7 @@ impl<'a> Pages<'a> {
                 break;
             };
             for row in rows.take(wanted) {
-                records.push(values(&row.map_err(unreadable)?, &self.units));
+                records.push(values(&row.map_err(unreadable)?, &self.columns));
                 self.at.row = self.at.row.saturating_add(1);
             }
             if self.at.row < self.rows_of.get(self.at.group).copied().unwrap_or(0) {
@@ -295,44 +295,48 @@ fn read_bytes(bytes: Arc<[u8]>, from: Position, limit: usize) -> Result<Page, Er
     once(Ok(in_memory(bytes)), from, limit)
 }
 
-#[derive(Clone, Copy)]
-enum Nanos {
-    No,
-    Timestamp,
-    Time,
-}
-
-impl Nanos {
-    fn of(column: &Type) -> Self {
-        match column.get_basic_info().logical_type_ref() {
-            Some(LogicalType::Timestamp(_)) => Self::Timestamp,
-            Some(LogicalType::Time(_)) => Self::Time,
-            _ => Self::No,
-        }
-    }
-}
-
-fn values(row: &Row, units: &[Nanos]) -> Vec<String> {
+fn values(row: &Row, columns: &[TypePtr]) -> Vec<String> {
     row.get_column_iter()
-        .zip(units.iter().chain(std::iter::repeat(&Nanos::No)))
-        .map(|((_, field), unit)| match (unit, field) {
-            (Nanos::Timestamp, Field::Long(nanos)) => {
-                timestamp(Some(DateTime::from_timestamp_nanos(*nanos)), *nanos)
-            }
-            (Nanos::Time, Field::Long(nanos)) => time(*nanos, 1_000_000_000),
-            _ => text(field),
-        })
+        .zip(columns)
+        .map(|((_, field), column)| text(field, column))
         .collect()
 }
 
-fn text(field: &Field) -> String {
+fn descend(mut column: &Type, reached: impl Fn(&Type) -> bool) -> &Type {
+    while !reached(column)
+        && let Some(inner) = children(column).first()
+    {
+        column = inner;
+    }
+    column
+}
+
+fn children(column: &Type) -> &[TypePtr] {
+    if column.is_group() {
+        column.get_fields()
+    } else {
+        &[]
+    }
+}
+
+fn text(field: &Field, column: &Type) -> String {
     match field {
         Field::Null => String::new(),
         Field::Bool(flag) => flag.to_string(),
         Field::Byte(number) => number.to_string(),
         Field::Short(number) => number.to_string(),
         Field::Int(number) => number.to_string(),
-        Field::Long(number) => number.to_string(),
+        Field::Long(number) => {
+            let column = descend(column, Type::is_primitive);
+            match column.get_basic_info().logical_type_ref() {
+                Some(LogicalType::Timestamp(_)) => {
+                    let time = DateTime::from_timestamp_nanos(*number);
+                    timestamp(Some(time), *number, column)
+                }
+                Some(LogicalType::Time(_)) => time(*number, 1_000_000_000),
+                _ => number.to_string(),
+            }
+        }
         Field::UByte(number) => number.to_string(),
         Field::UShort(number) => number.to_string(),
         Field::UInt(number) => number.to_string(),
@@ -347,13 +351,19 @@ fn text(field: &Field) -> String {
             .map_or_else(|| days.to_string(), |day| day.date_naive().to_string()),
         Field::TimeMillis(millis) => time(i64::from(*millis), 1_000),
         Field::TimeMicros(micros) => time(*micros, 1_000_000),
-        Field::TimestampMillis(millis) => {
-            timestamp(DateTime::from_timestamp_millis(*millis), *millis)
+        Field::TimestampMillis(millis) => timestamp(
+            DateTime::from_timestamp_millis(*millis),
+            *millis,
+            descend(column, Type::is_primitive),
+        ),
+        Field::TimestampMicros(micros) => timestamp(
+            DateTime::from_timestamp_micros(*micros),
+            *micros,
+            descend(column, Type::is_primitive),
+        ),
+        Field::Group(_) | Field::ListInternal(_) | Field::MapInternal(_) => {
+            json(field, column).to_string()
         }
-        Field::TimestampMicros(micros) => {
-            timestamp(DateTime::from_timestamp_micros(*micros), *micros)
-        }
-        Field::Group(_) | Field::ListInternal(_) | Field::MapInternal(_) => json(field).to_string(),
     }
 }
 
@@ -385,14 +395,26 @@ fn time(count: i64, per_second: i64) -> String {
         .map_or_else(|| count.to_string(), |time| time.to_string())
 }
 
-fn timestamp(time: Option<DateTime<chrono::Utc>>, count: i64) -> String {
+fn timestamp(time: Option<DateTime<chrono::Utc>>, count: i64, column: &Type) -> String {
+    let zone = if is_an_instant(column) { "Z" } else { "" };
     time.map_or_else(
         || count.to_string(),
-        |time| time.naive_utc().to_string().replacen(' ', "T", 1),
+        |time| time.naive_utc().to_string().replacen(' ', "T", 1) + zone,
     )
 }
 
-fn json(field: &Field) -> Value {
+fn is_an_instant(column: &Type) -> bool {
+    let info = column.get_basic_info();
+    match info.logical_type_ref() {
+        Some(LogicalType::Timestamp(kind)) => kind.is_adjusted_to_u_t_c,
+        _ => matches!(
+            info.converted_type(),
+            ConvertedType::TIMESTAMP_MILLIS | ConvertedType::TIMESTAMP_MICROS
+        ),
+    }
+}
+
+fn json(field: &Field, column: &Type) -> Value {
     match field {
         Field::Null => Value::Null,
         Field::Bool(flag) => Value::Bool(*flag),
@@ -407,7 +429,7 @@ fn json(field: &Field) -> Value {
         | Field::Float16(_)
         | Field::Float(_)
         | Field::Double(_) => {
-            let text = text(field);
+            let text = text(field, column);
             match text.parse::<i64>() {
                 Ok(number) => Value::from(number),
                 Err(_) => match text.parse::<u64>() {
@@ -420,18 +442,38 @@ fn json(field: &Field) -> Value {
                 },
             }
         }
-        Field::Group(row) => Value::Object(
-            row.get_column_iter()
-                .map(|(name, field)| (name.clone(), json(field)))
-                .collect::<Map<_, _>>(),
-        ),
-        Field::ListInternal(list) => Value::Array(list.elements().iter().map(json).collect()),
-        Field::MapInternal(map) => Value::Object(
-            map.entries()
+        Field::Group(row) => {
+            let names = || row.get_column_iter().map(|(name, _)| name.as_str());
+            let group = descend(column, |column| {
+                children(column)
+                    .iter()
+                    .map(|child| child.name())
+                    .eq(names())
+            });
+            Value::Object(
+                row.get_column_iter()
+                    .zip(children(group))
+                    .map(|((name, field), column)| (name.clone(), json(field, column)))
+                    .collect(),
+            )
+        }
+        Field::ListInternal(list) => Value::Array(
+            list.elements()
                 .iter()
-                .map(|(key, value)| (text(key), json(value)))
+                .map(|element| json(element, column))
                 .collect(),
         ),
+        Field::MapInternal(map) => {
+            let entry = descend(column, |column| children(column).len() == 2);
+            let [of_key, of_value] =
+                [0, 1].map(|at| children(entry).get(at).map_or(entry, AsRef::as_ref));
+            Value::Object(
+                map.entries()
+                    .iter()
+                    .map(|(key, value)| (text(key, of_key), json(value, of_value)))
+                    .collect(),
+            )
+        }
         Field::Decimal(_)
         | Field::Str(_)
         | Field::Bytes(_)
@@ -439,7 +481,7 @@ fn json(field: &Field) -> Value {
         | Field::TimeMillis(_)
         | Field::TimeMicros(_)
         | Field::TimestampMillis(_)
-        | Field::TimestampMicros(_) => Value::String(text(field)),
+        | Field::TimestampMicros(_) => Value::String(text(field, column)),
     }
 }
 
@@ -453,7 +495,10 @@ fn unreadable(error: impl std::fmt::Display) -> Error {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::builder::{Int64Builder, ListBuilder, MapBuilder, StringBuilder};
+    use arrow_array::builder::{
+        Int64Builder, ListBuilder, MapBuilder, StringBuilder, StructBuilder,
+        Time64NanosecondBuilder, TimestampNanosecondBuilder,
+    };
     use arrow_array::{
         ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
         Float64Array, Int8Array, Int64Array, RecordBatch, StringArray, StructArray,
@@ -461,9 +506,13 @@ mod tests {
         TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
         UInt64Array,
     };
-    use arrow_schema::{DataType, Field as Column};
+    use arrow_schema::{DataType, Field as Column, TimeUnit};
     use parquet::arrow::ArrowWriter;
+    use parquet::basic::Type as Physical;
+    use parquet::data_type::{Int64Type, Int96, Int96Type};
     use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
 
     use super::*;
 
@@ -824,6 +873,13 @@ mod tests {
                 ])),
             ),
             (
+                "at_nanos_in_a_zone",
+                Arc::new(
+                    TimestampNanosecondArray::from(vec![Some(1_709_211_909_123_456_789), None])
+                        .with_timezone("+02:00"),
+                ),
+            ),
+            (
                 "time_nanos",
                 Arc::new(Time64NanosecondArray::from(vec![
                     Some(47_109_000_000_001),
@@ -846,14 +902,194 @@ mod tests {
                     "2024-02-29",
                     "13:05:09.123",
                     "13:05:09",
-                    "2024-02-29T13:05:09.123",
+                    "2024-02-29T13:05:09.123Z",
                     "2024-02-29T13:05:09",
                     "2024-02-29T13:05:09.123456789",
+                    "2024-02-29T13:05:09.123456789Z",
                     "13:05:09.000000001",
                     "47109000000001",
                 ],
-                vec![""; 8],
+                vec![""; 9],
             ]
+        );
+    }
+
+    fn legacy(
+        message: &str,
+        write: impl Fn(&mut SerializedFileWriter<&mut Vec<u8>>),
+    ) -> Vec<String> {
+        let schema = Arc::new(parse_message_type(message).unwrap());
+        let mut bytes = Vec::new();
+        let mut writer = SerializedFileWriter::new(&mut bytes, schema, Arc::default()).unwrap();
+        write(&mut writer);
+        writer.close().unwrap();
+        page(&bytes.into(), at(0, 0), 1).records.remove(0)
+    }
+
+    #[test]
+    fn a_timestamp_of_a_legacy_type_is_an_instant_and_one_of_int96_is_a_clock() {
+        let values = legacy(
+            "message legacy {
+                required int64 millis (TIMESTAMP_MILLIS);
+                required int64 micros (TIMESTAMP_MICROS);
+                required int96 days_and_nanos;
+            }",
+            |file| {
+                let mut group = file.next_row_group().unwrap();
+                for value in [1_709_211_909_123, 1_709_211_909_123_456] {
+                    let mut column = group.next_column().unwrap().unwrap();
+                    let values = column.typed::<Int64Type>();
+                    values.write_batch(&[value], None, None).unwrap();
+                    column.close().unwrap();
+                }
+                let mut column = group.next_column().unwrap().unwrap();
+                let values = column.typed::<Int96Type>();
+                let nanos: u64 = 47_109_123_456_789;
+                let [low, high] = [nanos & u64::from(u32::MAX), nanos >> 32]
+                    .map(|half| u32::try_from(half).unwrap());
+                values
+                    .write_batch(&[Int96::from(vec![low, high, 2_460_370])], None, None)
+                    .unwrap();
+                column.close().unwrap();
+                group.close().unwrap();
+            },
+        );
+
+        assert_eq!(
+            values,
+            [
+                "2024-02-29T13:05:09.123Z",
+                "2024-02-29T13:05:09.123456Z",
+                "2024-02-29T13:05:09.123",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_time_in_a_list_of_a_legacy_shape_is_its_text() {
+        let values = legacy(
+            "message legacy {
+                repeated int64 bare (TIMESTAMP(NANOS,true));
+                optional group visits (LIST) {
+                    repeated group array {
+                        required int64 at (TIMESTAMP(NANOS,false));
+                        required int64 lasts (TIME(NANOS,true));
+                    }
+                }
+            }",
+            |file| {
+                let mut group = file.next_row_group().unwrap();
+                for (value, level) in [
+                    (1_709_211_909_123_456_789, 1),
+                    (1_709_211_909_123_456_789, 2),
+                    (47_109_000_000_001, 2),
+                ] {
+                    let mut column = group.next_column().unwrap().unwrap();
+                    column
+                        .typed::<Int64Type>()
+                        .write_batch(&[value, value], Some(&[level, level]), Some(&[0, 1]))
+                        .unwrap();
+                    column.close().unwrap();
+                }
+                group.close().unwrap();
+            },
+        );
+
+        let bare = r#""2024-02-29T13:05:09.123456789Z""#;
+        let visit = r#"{"at":"2024-02-29T13:05:09.123456789","lasts":"13:05:09.000000001"}"#;
+        assert_eq!(values[0], format!("[{bare},{bare}]"));
+        assert_eq!(values[1], format!("[[{visit},{visit}]]"));
+    }
+
+    #[test]
+    fn a_time_in_a_list_a_map_or_a_struct_is_the_text_of_a_column() {
+        const AT: i64 = 1_709_211_909_123_456_789;
+        const TIME: i64 = 47_109_000_000_001;
+        let instants = || TimestampNanosecondBuilder::new().with_timezone("UTC");
+        let instant = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
+        let mut list = ListBuilder::new(instants());
+        list.values().append_value(AT);
+        list.values().append_null();
+        list.append(true);
+        let mut map = MapBuilder::new(None, instants(), Time64NanosecondBuilder::new());
+        map.keys().append_value(AT);
+        map.values().append_value(TIME);
+        map.append(true).unwrap();
+        let mut lists = MapBuilder::new(
+            None,
+            StringBuilder::new(),
+            ListBuilder::new(TimestampNanosecondBuilder::new()),
+        );
+        lists.keys().append_value("visits");
+        lists.values().values().append_value(AT);
+        lists.values().append(true);
+        lists.append(true).unwrap();
+        let struct_of = |name: &str, kind: DataType, values: ArrayRef| {
+            (Arc::new(Column::new(name, kind, true)), values)
+        };
+        let zoned = || -> ArrayRef {
+            Arc::new(TimestampNanosecondArray::from(vec![AT]).with_timezone("UTC"))
+        };
+        let shape = StructArray::from(vec![
+            struct_of("zoned", instant.clone(), zoned()),
+            struct_of(
+                "millis",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                Arc::new(TimestampMillisecondArray::from(vec![1_709_211_909_123])),
+            ),
+            struct_of(
+                "inner",
+                DataType::Struct(vec![Column::new("inner", instant.clone(), true)].into()),
+                Arc::new(StructArray::from(vec![struct_of(
+                    "inner",
+                    instant.clone(),
+                    zoned(),
+                )])),
+            ),
+            struct_of(
+                "count",
+                DataType::Int64,
+                Arc::new(Int64Array::from(vec![TIME])),
+            ),
+        ]);
+        let mut structs = ListBuilder::new(StructBuilder::from_fields(
+            vec![Column::new("element", instant, true)],
+            1,
+        ));
+        structs
+            .values()
+            .field_builder::<TimestampNanosecondBuilder>(0)
+            .unwrap()
+            .append_value(AT);
+        structs.values().append(true);
+        structs.append(true);
+        let bytes = file(
+            vec![
+                ("list", Arc::new(list.finish()) as ArrayRef),
+                ("map", Arc::new(map.finish())),
+                ("lists", Arc::new(lists.finish())),
+                ("struct", Arc::new(shape)),
+                ("structs", Arc::new(structs.finish())),
+            ],
+            10,
+        );
+
+        let page = page(&bytes, at(0, 0), 10);
+
+        assert_eq!(
+            page.records,
+            [[
+                r#"["2024-02-29T13:05:09.123456789Z",null]"#,
+                r#"{"2024-02-29T13:05:09.123456789Z":"13:05:09.000000001"}"#,
+                r#"{"visits":["2024-02-29T13:05:09.123456789"]}"#,
+                concat!(
+                    r#"{"zoned":"2024-02-29T13:05:09.123456789Z","#,
+                    r#""millis":"2024-02-29T13:05:09.123","#,
+                    r#""inner":{"inner":"2024-02-29T13:05:09.123456789Z"},"#,
+                    r#""count":47109000000001}"#,
+                ),
+                r#"[{"element":"2024-02-29T13:05:09.123456789Z"}]"#,
+            ]]
         );
     }
 
@@ -902,10 +1138,20 @@ mod tests {
         );
     }
 
+    fn number() -> Type {
+        Type::primitive_type_builder("number", Physical::INT64)
+            .build()
+            .unwrap()
+    }
+
     #[test]
     fn a_decimal_keeps_its_scale() {
-        let decimal =
-            |value: i32, scale: i32| text(&Field::Decimal(Decimal::from_i32(value, 9, scale)));
+        let decimal = |value: i32, scale: i32| {
+            text(
+                &Field::Decimal(Decimal::from_i32(value, 9, scale)),
+                &number(),
+            )
+        };
 
         assert_eq!(decimal(5, 3), "0.005");
         assert_eq!(decimal(-5, 3), "-0.005");
@@ -918,33 +1164,48 @@ mod tests {
 
     #[test]
     fn a_value_out_of_the_range_of_its_type_is_its_number() {
-        assert_eq!(text(&Field::Date(i32::MAX)), i32::MAX.to_string());
-        assert_eq!(text(&Field::TimeMillis(-1)), "-1");
-        assert_eq!(text(&Field::TimeMillis(86_400_000)), "86400000");
-        assert_eq!(text(&Field::TimeMicros(86_399_999_999)), "23:59:59.999999");
         assert_eq!(
-            text(&Field::TimestampMillis(i64::MAX)),
+            text(&Field::Date(i32::MAX), &number()),
+            i32::MAX.to_string()
+        );
+        assert_eq!(text(&Field::TimeMillis(-1), &number()), "-1");
+        assert_eq!(text(&Field::TimeMillis(86_400_000), &number()), "86400000");
+        assert_eq!(
+            text(&Field::TimeMicros(86_399_999_999), &number()),
+            "23:59:59.999999"
+        );
+        assert_eq!(
+            text(&Field::TimestampMillis(i64::MAX), &number()),
             i64::MAX.to_string()
         );
         assert_eq!(
-            text(&Field::TimestampMicros(i64::MAX)),
+            text(&Field::TimestampMicros(i64::MAX), &number()),
             i64::MAX.to_string()
         );
         assert_eq!(
-            text(&Field::TimestampMicros(-1)),
+            text(&Field::TimestampMicros(-1), &number()),
             "1969-12-31T23:59:59.999999"
         );
     }
 
     #[test]
     fn a_number_of_json_keeps_its_value() {
-        assert_eq!(json(&Field::Double(0.1)), Value::from(0.1));
-        assert_eq!(json(&Field::Float(12.1)), Value::from(12.1));
-        assert_eq!(json(&Field::ULong(u64::MAX)), Value::from(u64::MAX));
-        assert_eq!(json(&Field::Long(-3)), Value::from(-3));
-        assert_eq!(json(&Field::Double(f64::NAN)), Value::from("NaN"));
-        assert_eq!(json(&Field::Double(f64::INFINITY)), Value::from("inf"));
-        assert_eq!(json(&Field::Bool(false)), Value::from(false));
-        assert_eq!(json(&Field::Null), Value::Null);
+        assert_eq!(json(&Field::Double(0.1), &number()), Value::from(0.1));
+        assert_eq!(json(&Field::Float(12.1), &number()), Value::from(12.1));
+        assert_eq!(
+            json(&Field::ULong(u64::MAX), &number()),
+            Value::from(u64::MAX)
+        );
+        assert_eq!(json(&Field::Long(-3), &number()), Value::from(-3));
+        assert_eq!(
+            json(&Field::Double(f64::NAN), &number()),
+            Value::from("NaN")
+        );
+        assert_eq!(
+            json(&Field::Double(f64::INFINITY), &number()),
+            Value::from("inf")
+        );
+        assert_eq!(json(&Field::Bool(false), &number()), Value::from(false));
+        assert_eq!(json(&Field::Null, &number()), Value::Null);
     }
 }
