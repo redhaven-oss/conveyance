@@ -3831,7 +3831,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-conveyance"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "arrow-array",
  "arrow-schema",
