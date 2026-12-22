@@ -23,7 +23,7 @@ Three rules hold for each gap:
 | G-9 | The builder of `docs/design.md`. | Closed by decision for 0.1. |
 | G-10 | A sync that deletes what its source no longer has. | Done, with the delete in the feed. |
 | G-11 | A change mark of a source beyond its length. | Done, with the time of last change, an `ETag`, or a hash. |
-| G-12 | A list of a feed's runs. | Open. |
+| G-12 | A list of a feed's runs. | Done, by pages. |
 | G-13 | Metrics of runs. | Open. |
 | G-14 | A dashboard of runs. | Done, in the showcase. |
 | G-15 | A callback per batch. | Open. |
@@ -115,9 +115,10 @@ Closed by the macro. What it can't do stays a limit of Conveyance.
 
 ### G-12: A list of a feed's runs
 
-- **What it has now.** `status::<F>(id)` reads one run by its ID, and `StatusRoute` serves it at `GET {prefix}/runs/{run}`. An application finds a run only by an ID that it stored.
+- **Before.** `status::<F>(id)` reads one run by its ID, and `StatusRoute` serves it at `GET {prefix}/runs/{run}`. An application finds a run only by an ID that it stored.
 - **Stays.** Filters beyond the state and the time. The application's own query of `conveyance_runs` does them.
-- **Done when.** A list reads the runs of the feed in the work's tenant, newest first, by pages, with the ID and the `Status` of each. It reads the tenant as `status` does, and writes nothing. A filter by `State` finds the failed runs, and the running runs that no attempt changed since a time, as after a crash. `StatusRoute` serves the list at `GET {prefix}/runs`. A test lists the runs of one tenant, with runs of another tenant and of another feed.
+- **Done.** `runs::<F>(query)`, in `src/run.rs`, lists the runs by pages of 50, each as its `Status`. A `RunsQuery` filters by `State` and by the time since the last change, and `after` takes the `next` of the page before. `StatusRoute` serves the list at `GET {prefix}/runs`, with `show_runs`. `tests/run.rs` pages over runs that start at the same instant, `tests/tenants.rs` lists the runs of one tenant beside another's, and `tests/route.rs` pins the JSON.
+- **Was done when.** A list reads the runs of the feed in the work's tenant, newest first, by pages, with the ID and the `Status` of each. It reads the tenant as `status` does, and writes nothing. A filter by `State` finds the failed runs, and the running runs that no attempt changed since a time, as after a crash. `StatusRoute` serves the list at `GET {prefix}/runs`. A test lists the runs of one tenant, with runs of another tenant and of another feed.
 
 ### G-13: Metrics of runs
 
