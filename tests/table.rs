@@ -3,8 +3,12 @@
 
 mod common;
 
+use std::collections::BTreeMap;
+
 use common::*;
 use laravel::db::{self, Values, col, values};
+use laravel::testing::prelude::*;
+use laravel::time::Timestamp;
 use redhaven_conveyance::{Batch, Error, Feed, Record, Source, Table, resume, run, start};
 use serde_json::{Value, json};
 
@@ -89,6 +93,45 @@ async fn a_run_reads_the_rows_of_a_table_in_the_order_of_its_key() -> laravel::R
             "{tenant_id}"
         );
     }
+    Ok(())
+}
+
+/// An application with a second database, the connection `other`: a SQLite database in memory,
+/// with one connection in its pool.
+fn with_another_database() -> Application {
+    configure()
+        .with_config(|config, _| {
+            config.database.add_connection("other", memory());
+        })
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test(app = with_another_database)]
+async fn a_table_of_no_connection_reads_the_default_connection_of_the_work() -> laravel::Result<()>
+{
+    insert_customers().await?;
+    let of_the_work = ImportFrom(Table::new("legacy_customers"));
+    let named = ImportFrom(Table::on("app", "legacy_customers"));
+
+    let in_the_other = db::using_connection("other", async {
+        db::migrate().await?;
+        let row = values! { id: 1, code: "a", customer_id: "C-7", email: "other@example.com", name: "Other", seats: "7" };
+        db::table("legacy_customers").insert(row).await?;
+        let moved = within(tenant("other"), run(&of_the_work)).await?;
+        let stayed = within(tenant("app"), run(&named)).await?;
+        Ok::<_, laravel::Error>((moved, stayed, customers().await?))
+    });
+    let (moved, stayed, copied) = Box::pin(in_the_other).await?;
+    let report = run(&of_the_work).await?;
+
+    assert_eq!(counts(&moved), (1, 1, 0));
+    assert_eq!(counts(&stayed), (6, 3, 3));
+    let mut expected = expected_customers("app");
+    expected.push(customer("other", "C-7", "other@example.com", 7));
+    assert_eq!(copied, expected);
+    assert_eq!(counts(&report), (6, 3, 3));
+    assert_eq!(customers().await?, expected_customers(""));
     Ok(())
 }
 
@@ -186,7 +229,21 @@ async fn a_cursor_that_the_source_did_not_write_stops_the_read() -> laravel::Res
     insert_customers().await?;
     let source = Table::on("app", "legacy_customers");
 
-    for cursor in ["20", "nC-1", "x20"] {
+    let live = Table::on("app", "legacy_changes").changed_at("version");
+    let of_a_table = ["20", "nC-1", "x20", r#"["n1","n20"]"#].map(|cursor| (&source, cursor));
+    let of_a_live_table = [
+        "20",
+        "x20",
+        "[",
+        "[]",
+        r#"["n1"]"#,
+        r#"["n1","20"]"#,
+        r#"[null,"n1","n20"]"#,
+        r#"["n1","n1",null,null]"#,
+    ]
+    .map(|cursor| (&live, cursor));
+
+    for (source, cursor) in of_a_table.into_iter().chain(of_a_live_table) {
         let error = source
             .read(Some(cursor), 2)
             .await
@@ -221,6 +278,13 @@ async fn a_key_of_neither_integers_nor_texts_stops_the_read() -> laravel::Result
             "{error}"
         );
     }
+    let error = Table::new("legacy_values")
+        .by("ratio")
+        .read(None, 2)
+        .await
+        .expect_err("the key is a double");
+    let of_the_work = r#"the key "ratio" of the table "legacy_values" of the default connection"#;
+    assert!(error.to_string().contains(of_the_work), "{error}");
     Ok(())
 }
 
@@ -239,5 +303,315 @@ async fn a_column_of_bytes_stops_the_read() -> laravel::Result<()> {
         matches!(conveyance(&error), Error::Unreadable { record: 0, message } if message.starts_with(r#"the column "bytes" has a type that Conveyance doesn't read as text"#)),
         "{error}"
     );
+    Ok(())
+}
+
+/// The columns of `legacy_changes` that hold the time of a row's last change.
+const TIMES: [&str; 5] = ["seconds", "micros", "zoned", "version", "label"];
+
+/// The values of `TIMES` at the tick `tick`. Two ticks are as near as the column tells apart.
+fn at(tick: i64) -> Values {
+    let start = 1_700_000_000;
+    let seconds = Timestamp::from_second(start + tick).unwrap();
+    let micros = Timestamp::from_microsecond(start * 1_000_000 + tick).unwrap();
+    values! {
+        seconds: seconds,
+        micros: micros,
+        zoned: micros,
+        version: tick,
+        label: format!("v {tick:06}"),
+    }
+}
+
+/// Inserts a row of `legacy_changes` for each key, at the tick, or with no time.
+async fn insert_changes(
+    keys: impl IntoIterator<Item = i64>,
+    tick: Option<i64>,
+) -> laravel::Result<()> {
+    let rows: Vec<Values> = keys
+        .into_iter()
+        .map(|id| {
+            tick.map_or_else(Values::new, at)
+                .set("id", id)
+                .set("customer_id", format!("C-{id}"))
+                .set("email", format!("c{id}@example.com"))
+                .set("name", "Ada")
+                .set("seats", "1")
+        })
+        .collect();
+    db::table("legacy_changes").insert(rows).await?;
+    Ok(())
+}
+
+/// Changes the row of each key at the tick: its seats are the tick's number.
+async fn change(keys: &[i64], tick: i64) -> laravel::Result<()> {
+    db::table("legacy_changes")
+        .filter(col("id").is_in(keys))
+        .update(at(tick).set("seats", tick.to_string()))
+        .await?;
+    Ok(())
+}
+
+/// The key and the seats of each record.
+fn read_of(records: &[Record]) -> Vec<(i64, i64)> {
+    let number = |record: &Record, name: &str| record.get(name).unwrap().parse().unwrap();
+    records
+        .iter()
+        .map(|record| (number(record, "id"), number(record, "seats")))
+        .collect()
+}
+
+/// The records of the reads after `cursor`, of `limit` records each, up to the source's end.
+async fn rest(source: &Table, cursor: &str, limit: usize) -> laravel::Result<Vec<Vec<(i64, i64)>>> {
+    let mut cursor = cursor.to_owned();
+    let mut pages = Vec::new();
+    loop {
+        assert!(pages.len() < 100, "the source never ends: {cursor}");
+        let read = source.read(Some(&cursor), limit).await?;
+        pages.push(read_of(&read.records));
+        if read.end {
+            return Ok(pages);
+        }
+        cursor = read.cursor;
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_row_that_changes_behind_the_cursor_is_read_again_in_the_same_run() -> laravel::Result<()>
+{
+    insert_changes([10, 20, 30], Some(1)).await?;
+    let feed = ImportFrom(Table::on("app", "legacy_changes").changed_at("micros"));
+    let id = start(&feed).await?;
+    let outages = outage(10, true);
+
+    let crashed = resume(&feed, id)
+        .await
+        .expect_err("the outage stops the run after its first batch");
+    outages.end();
+    let before = customers().await?;
+    change(&[10], 2).await?;
+    insert_changes([5], Some(3)).await?;
+    let report = resume(&feed, id).await?;
+
+    assert!(crashed.is::<Outage>(), "{crashed}");
+    let of = |id: i64, seats| {
+        let email = format!("c{id}@example.com");
+        customer("", &format!("C-{id}"), &email, seats)
+    };
+    assert_eq!(before, [of(10, 1), of(20, 1)]);
+    assert_eq!(counts(&report), (5, 5, 0));
+    assert_eq!(
+        customers().await?,
+        [of(10, 2), of(20, 1), of(30, 1), of(5, 1)]
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn rows_that_change_in_one_tick_are_each_read_once_more_across_the_reads()
+-> laravel::Result<()> {
+    insert_changes(1..=7, Some(1)).await?;
+    for (round, time) in (0..).zip(TIMES) {
+        let tick = 10 * round;
+        let source = Table::on("app", "legacy_changes").changed_at(time);
+        change(&[1, 2, 3, 4, 5, 6, 7], tick).await?;
+
+        let first = source.read(None, 4).await?;
+        change(&[1, 2, 3, 4, 6], tick + 2).await?;
+        change(&[7], tick + 1).await?;
+        let pages = rest(&source, &first.cursor, 2).await?;
+
+        assert_eq!(
+            read_of(&first.records),
+            [1, 2, 3, 4].map(|id| (id, tick)),
+            "{time}"
+        );
+        assert_eq!(
+            pages,
+            [
+                vec![(5, tick), (6, tick + 2)],
+                vec![(7, tick + 1)],
+                vec![(7, tick + 1), (1, tick + 2)],
+                vec![(2, tick + 2), (3, tick + 2)],
+                vec![(4, tick + 2), (6, tick + 2)],
+                vec![],
+            ],
+            "{time}"
+        );
+    }
+    Ok(())
+}
+
+/// A read inside the rows of one time takes them by the key alone, so it sends one statement.
+#[laravel::test(app = common::create)]
+async fn a_read_of_rows_that_changed_in_one_tick_sends_one_statement() -> laravel::Result<()> {
+    insert_changes(1..=5, Some(2)).await?;
+    let source = Table::on("app", "legacy_changes").changed_at("version");
+    let sent = attempts();
+
+    let read = source.read(Some(r#"["n2","n2","n1"]"#), 2).await?;
+
+    assert_eq!(read_of(&read.records), [(2, 1), (3, 1)]);
+    assert_eq!(
+        (read.cursor.as_str(), read.end),
+        (r#"["n2","n2","n3"]"#, false)
+    );
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_table_that_does_not_change_is_read_once() -> laravel::Result<()> {
+    let empty = Table::on("app", "legacy_changes").changed_at("micros");
+    let none = empty.read(None, 2).await?;
+    assert_eq!((none.records.len(), none.end), (0, true));
+
+    insert_changes(1..=4, Some(1)).await?;
+    for time in TIMES {
+        let source = Table::on("app", "legacy_changes").changed_at(time);
+        let first = source.read(None, 3).await?;
+
+        assert_eq!(read_of(&first.records), [(1, 1), (2, 1), (3, 1)], "{time}");
+        assert!(!first.end, "{time}");
+        assert_eq!(rest(&source, &first.cursor, 3).await?, [[(4, 1)]], "{time}");
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_row_without_a_time_is_read_once_and_again_when_it_gets_one() -> laravel::Result<()> {
+    for time in TIMES {
+        insert_changes(1..=4, None).await?;
+        let source = Table::on("app", "legacy_changes").changed_at(time);
+
+        let first = source.read(None, 2).await?;
+        change(&[2], 7).await?;
+        let pages = rest(&source, &first.cursor, 3).await?;
+
+        assert_eq!(read_of(&first.records), [(1, 1), (2, 1)], "{time}");
+        assert_eq!(pages, [vec![(3, 1), (4, 1)], vec![(2, 7)]], "{time}");
+        db::table("legacy_changes").delete().await?;
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn the_reads_of_a_table_that_always_changes_end() -> laravel::Result<()> {
+    insert_changes(1..=5, Some(1)).await?;
+    let all = [1, 2, 3, 4, 5];
+    let source = Table::on("app", "legacy_changes").changed_at("micros");
+    let mut cursor = None;
+    let mut read = Vec::new();
+    for tick in 2..20 {
+        let page = source.read(cursor.as_deref(), 2).await?;
+        read.extend(read_of(&page.records));
+        if page.end {
+            break;
+        }
+        cursor = Some(page.cursor);
+        change(&all, tick).await?;
+    }
+
+    assert_eq!(read, [(1, 1), (2, 1), (3, 2), (4, 2), (5, 3)]);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_cursor_of_a_table_without_changed_at_resumes_with_it() -> laravel::Result<()> {
+    insert_changes(1..=4, Some(1)).await?;
+    for (key, cursor) in [("id", "n2"), ("customer_id", "tC-2")] {
+        let source = Table::on("app", "legacy_changes")
+            .by(key)
+            .changed_at("micros");
+
+        let read = source.read(Some(cursor), 2).await?;
+        change(&[1], 2).await?;
+        let pages = rest(&source, &read.cursor, 2).await?;
+
+        assert_eq!(read_of(&read.records), [(3, 1), (4, 1)], "{key}");
+        assert_eq!(pages, [vec![], vec![(1, 2)]], "{key}");
+        change(&[1], 1).await?;
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_time_that_has_no_order_stops_the_read() -> laravel::Result<()> {
+    insert_changes([1], Some(1)).await?;
+    db::table("legacy_changes")
+        .update(values! { ratio: 1.5 })
+        .await?;
+
+    let error = Table::on("app", "legacy_changes")
+        .changed_at("ratio")
+        .read(None, 2)
+        .await
+        .expect_err("the time is a double");
+
+    let expected = r#"the column "ratio" of the table "legacy_changes" of the connection "app" holds a value that is no timestamp, integer, or text; name a column that holds the time of each row's last change with `changed_at`"#;
+    assert!(
+        matches!(conveyance(&error), Error::Unreadable { record: 0, message } if message == expected),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// The changes between the reads come from a fixed sequence of numbers. Each row that the table
+/// had when the second pass began is read as it was then, unless it changed in the second pass.
+#[laravel::test(app = common::create)]
+async fn random_changes_between_the_reads_lose_no_row_and_no_change() -> laravel::Result<()> {
+    let mut seed = 7_u64;
+    let mut below = |bound: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        i64::try_from((seed >> 33) % bound).unwrap()
+    };
+    let mut again = 0;
+    for case in 0..60 {
+        let source = Table::new("legacy_changes").changed_at(TIMES[case % 5]);
+        let limit = usize::try_from(1 + below(4)).unwrap();
+        let mut table: BTreeMap<i64, i64> = (1..=below(9)).map(|key| (key * 1000, 1)).collect();
+        let old: Vec<i64> = table.keys().copied().collect();
+        insert_changes(old.clone(), Some(1)).await?;
+        let mut expected = None;
+        let mut read = Vec::new();
+        let mut cursor: Option<String> = None;
+        for tick in 2.. {
+            assert!(tick < 100, "the reads of case {case} never end");
+            let page = source.read(cursor.as_deref(), limit).await?;
+            assert!(page.records.len() <= limit, "case {case}");
+            read.extend(read_of(&page.records));
+            let parts: Vec<Value> = serde_json::from_str(&page.cursor)?;
+            if page.end || parts.len() == 3 {
+                expected.get_or_insert_with(|| table.clone());
+            }
+            if page.end {
+                break;
+            }
+            cursor = Some(page.cursor);
+            let keys: Vec<i64> = (0..below(4)).map(|_| 1000 * (1 + below(8))).collect();
+            change(&keys, tick).await?;
+            for key in keys.iter().filter(|key| old.contains(key)) {
+                table.insert(*key, tick);
+                if let Some(expected) = &mut expected {
+                    expected.remove(key);
+                }
+            }
+            if below(3) == 0 {
+                let key = 1000 * below(9) + tick;
+                insert_changes([key], Some(tick)).await?;
+                table.insert(key, 1);
+            }
+        }
+
+        again += read.len();
+        let last: BTreeMap<i64, i64> = read.into_iter().collect();
+        again -= last.len();
+        for (key, seats) in expected.unwrap() {
+            assert_eq!(last.get(&key), Some(&seats), "the row {key} of case {case}");
+        }
+        assert!(old.iter().all(|key| last.contains_key(key)), "case {case}");
+        db::table("legacy_changes").delete().await?;
+    }
+    assert!(again > 50, "only {again} rows were read again");
     Ok(())
 }

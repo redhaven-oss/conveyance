@@ -6,10 +6,12 @@ mod common;
 use std::sync::Mutex;
 
 use common::*;
+use laravel::db::{self, Values, values};
 use laravel::queue::Next;
 use laravel::testing::prelude::*;
-use redhaven_conveyance::{Report, resume, start};
+use redhaven_conveyance::{Batch, Feed, Record, Report, Table, resume, start};
 use redhaven_tenantry::{TenantId, central, in_tenant, run, tenants};
+use serde_json::{Value, json};
 
 async fn create_acme_and_globex() -> laravel::Result<()> {
     for tenant in ["acme", "globex"] {
@@ -67,6 +69,82 @@ async fn each_tenant_runs_a_feed_in_its_own_rows_and_central_runs_a_central_one(
             })
             .await;
     }
+}
+
+/// The customers of a table.
+struct ImportFrom(Table);
+
+impl Feed for ImportFrom {
+    const NAME: &'static str = "customers_of_a_table";
+    type Source = Table;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Table {
+        self.0.clone()
+    }
+
+    fn input(&self, record: &Record) -> Value {
+        json!({
+            "external_id": record.text("customer_id"),
+            "email": record.text("email"),
+            "seats": record.number("seats"),
+        })
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        ImportCustomers.write(rows, batch).await
+    }
+}
+
+/// Inserts `rows` customers of `owner` in `legacy_customers` on the default connection.
+async fn insert_legacy_customers(owner: &str, rows: i64) -> laravel::Result<()> {
+    let rows: Vec<Values> = (1..=rows)
+        .map(|id| {
+            values! {
+                id: id,
+                customer_id: format!("{owner}-{id}"),
+                email: format!("{owner}@example.com"),
+                seats: id,
+            }
+        })
+        .collect();
+    db::table("legacy_customers").insert(rows).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_table_of_no_connection_reads_the_database_of_the_tenant() {
+    let deployment = Deployment::new("tables", Mode::DatabaseForEachTenant);
+    deployment
+        .run(deployment.app(|app| app), async || {
+            create_acme_and_globex().await?;
+            central(|| insert_legacy_customers("central", 3)).await?;
+            for (tenant, rows) in [("acme", 1), ("globex", 2)] {
+                run(tenant_id(tenant), || insert_legacy_customers(tenant, rows)).await?;
+            }
+
+            let of_the_tenant = ImportFrom(Table::new("legacy_customers"));
+            for (tenant, rows) in [("acme", 1_u64), ("globex", 2)] {
+                let report = run(tenant_id(tenant), || {
+                    redhaven_conveyance::run(&of_the_tenant)
+                })
+                .await?;
+                let expected: Vec<_> = (1..=rows)
+                    .map(|id| (tenant.to_owned(), format!("{tenant}-{id}")))
+                    .collect();
+
+                assert_eq!(counts(&report), (rows, rows, 0), "{tenant}");
+                assert_eq!(run(tenant_id(tenant), customers).await?, expected);
+            }
+            let of_the_application = ImportFrom(Table::on("app", "legacy_customers"));
+            let report = run(tenant_id("acme"), || {
+                redhaven_conveyance::run(&of_the_application)
+            })
+            .await?;
+            assert_eq!(counts(&report), (3, 3, 0));
+            Ok(())
+        })
+        .await;
 }
 
 /// The outcome of a run: its counts, or the Conveyance error.
