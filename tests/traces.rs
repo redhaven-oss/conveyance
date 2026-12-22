@@ -294,7 +294,9 @@ async fn a_run_after_an_attempt_that_never_ended_it_is_a_resume() -> laravel::Re
 async fn a_resume_of_a_done_run_ends_nothing() -> laravel::Result<()> {
     let feed = ImportCustomers::of(CUSTOMERS);
     let id = start(&feed).await?;
-    resume(&feed, id).await?;
+    // Each `resume` of this file runs in `Kept::of`. `tracing` asks the first thread that emits an
+    // event whether to keep it, so one without a subscriber can turn it off for the other tests.
+    Box::pin(Kept::of(resume(&feed, id))).await.0?;
 
     let (report, seen) = Box::pin(Kept::of(resume(&feed, id))).await;
 
