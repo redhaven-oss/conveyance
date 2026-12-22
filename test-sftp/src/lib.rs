@@ -52,6 +52,9 @@ pub const PASSPHRASE: &str = "tr0ub4dor&3";
 /// one takes seconds to make.
 pub const RSA_KEY: &str = include_str!("rsa.key");
 
+/// A user certificate of the [`RSA_KEY`], from an authority that no server knows.
+pub const RSA_CERTIFICATE: &str = include_str!("rsa-cert.pub");
+
 /// A running server. Dropping it stops it from taking new connections.
 pub struct SftpServer {
     /// The port on 127.0.0.1.

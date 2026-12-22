@@ -487,7 +487,9 @@ mod tests {
 
     #[cfg(unix)]
     use redhaven_conveyance_test_sftp::{AgentKey, SshAgent};
-    use redhaven_conveyance_test_sftp::{PASSPHRASE, PASSWORD, RSA_KEY, SftpServer, USER};
+    use redhaven_conveyance_test_sftp::{
+        PASSPHRASE, PASSWORD, RSA_CERTIFICATE, RSA_KEY, SftpServer, USER,
+    };
 
     use super::*;
 
@@ -983,25 +985,37 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_rsa_key_signs_with_sha_1_only_outside_an_agent_and_on_an_old_server() {
+    async fn an_rsa_key_signs_with_sha_1_only_without_a_certificate_or_an_agent_on_an_old_server() {
         let root = tempfile::tempdir().unwrap();
         let agent = SshAgent::serve(root.path(), vec![agent_key(RSA_KEY)]);
-        let key = Login::Key {
+        let key = |certificate| Login::Key {
             key: RSA_KEY.to_owned(),
             passphrase: None,
-            certificate: None,
+            certificate,
         };
         let new = SftpServer::serve(root.path()).await;
         let old = SftpServer::serve_with_sha_1(root.path()).await;
 
         for served in [&new, &old] {
-            for login in [Login::Agent(agent.socket.clone()), key.clone()] {
+            for login in [
+                key(None),
+                key(Some(RSA_CERTIFICATE.to_owned())),
+                Login::Agent(agent.socket.clone()),
+            ] {
                 connect(&server(served, login)).await.unwrap_err();
             }
         }
 
-        assert_eq!(new.logins(), ["key rsa-sha2-512", "key rsa-sha2-512"]);
-        assert_eq!(old.logins(), ["key rsa-sha2-256", "key ssh-rsa"]);
+        let signed = |served: &SftpServer| {
+            let mut logins = served.logins();
+            logins.retain(|login| login.starts_with("key "));
+            logins
+        };
+        assert_eq!(signed(&new), ["key rsa-sha2-512"; 3]);
+        assert_eq!(
+            signed(&old),
+            ["key ssh-rsa", "key rsa-sha2-256", "key rsa-sha2-256"]
+        );
     }
 
     #[cfg(unix)]
