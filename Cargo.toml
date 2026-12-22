@@ -100,9 +100,10 @@ serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
 # The spans and events of a run. The application's subscriber, such as Laravel's, sends them on.
 tracing = "0.1"
-# The local copy of a file on a disk of `laravel::storage`, for the run that reads it.
+# The local copy of a file that only the fallback of a read-through disk has, for the run that reads
+# it.
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "rt", "sync"] }
+tokio = { version = "1", features = ["fs", "io-util", "rt", "sync", "time"] }
 
 # An application's own `laravel-rust` selects the database driver. The framework doesn't compile
 # without one, so a build of this crate alone selects one here.
