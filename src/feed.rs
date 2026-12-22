@@ -100,6 +100,28 @@ pub trait Feed: Send + Sync + 'static {
     /// [`resume`]: crate::resume
     const KEEPS_STAGING: bool = true;
 
+    /// The version of the feed's code, such as `Some(2)`. It is `None` by default, and a run then
+    /// goes on with whatever code resumes it.
+    ///
+    /// Raise it with a change that must not apply to the rest of a run in progress, such as one of
+    /// [`Input`](Feed::Input), [`input`](Feed::input), or [`write`](Feed::write).
+    /// [`start`](crate::start) stores it on the run. A [`resume`] of a run that has another version,
+    /// or none, applies nothing and returns [`OtherVersion`](crate::OtherVersion). The run is then
+    /// `failed`, with that error and the attempts it had. Start a new run. A run that is done
+    /// returns its report, whatever its version.
+    ///
+    /// The refused run keeps the rows that it wrote, and its staging. A worker with the earlier code
+    /// can still resume it.
+    ///
+    /// A run that started before the feed declared its first version has none. So the first
+    /// version refuses it too.
+    ///
+    /// The column `version` of `conveyance_runs` holds it. So a feed with a version needs the
+    /// migration of [`add_version!`](crate::add_version).
+    ///
+    /// [`resume`]: crate::resume
+    const VERSION: Option<u32> = None;
+
     /// Where the records come from.
     type Source: Source;
 
@@ -137,6 +159,12 @@ pub trait Feed: Send + Sync + 'static {
     /// It runs in the transaction that moves the run's checkpoint past the batch. So a batch that
     /// fails moves nothing, and a resume gives the same rows again. A batch is written once: a
     /// second worker of the same run finds the checkpoint moved, and writes nothing.
+    ///
+    /// The database can cancel the transaction, as when two runs that write the same rows deadlock.
+    /// Then nothing of the batch stays, and the run reads the batch's records again, and calls
+    /// [`check_batch`](Feed::check_batch) and this again. So send nothing outside the database here,
+    /// such as an email: a batch can send it twice. Work for after the commit goes in
+    /// `laravel::db::after_commit`.
     ///
     /// # Errors
     ///
@@ -222,6 +250,8 @@ pub trait Feed: Send + Sync + 'static {
     /// ```
     ///
     /// It runs once for a run. A second worker of the same run finds it done, and runs nothing.
+    /// When the database cancels the transaction, as in a deadlock, nothing of `finish` stays, and
+    /// the run calls it again.
     ///
     /// # Errors
     ///

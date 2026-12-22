@@ -5,17 +5,21 @@
 mod common;
 
 use std::fmt::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::deployment::{Deployment, together};
+use common::deployment::{Deployment, driver, together};
 use common::{
-    CUSTOMERS, CustomerInput, ImportCustomers, conveyance, customers, quarantine, runs, staged,
-    tenant, within, write_customers,
+    CUSTOMERS, Cancels, CustomerInput, ImportCustomers, conveyance, counts, customers,
+    expected_customers, expected_quarantine, quarantine, runs, staged, tenant, within,
+    write_customers,
 };
-use laravel::db;
+use laravel::db::{self, Driver, ErrorKind, col, values};
 use redhaven_conveyance::{
-    Batch, Csv, Error, Feed, Record, Records, Report, Source, forget_tenant, resume, start,
+    Batch, Csv, Error, Feed, Record, Records, Report, Source, forget_tenant, resume, run, start,
 };
-use tokio::sync::Notify;
+use serde_json::Value;
+use tokio::sync::{Barrier, Notify};
 
 /// A CSV of `rows` customers. Each seventh has an invalid email, and each customer's ID comes
 /// twice, so the second record of it wins.
@@ -110,6 +114,105 @@ async fn many_workers_of_one_run_apply_each_record_once() {
             // Each worker that found the run not done claimed it once. A worker that came after the
             // end found it done, and claimed nothing.
             assert!((1..=8).contains(&attempts), "{attempts} attempts");
+            Ok(())
+        })
+        .await;
+}
+
+/// Two customers of a CSV text, whose write updates one at a time. Between the two, the first write
+/// of each run waits until the other run wrote its first customer. An upsert would hang here: on
+/// MySQL, it also locks the end of the table, so the other run could never write its first one.
+struct Crossed {
+    text: &'static str,
+    met: Arc<Barrier>,
+    writes: Arc<AtomicUsize>,
+}
+
+impl Feed for Crossed {
+    const NAME: &'static str = "crossed";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::text(self.text)
+    }
+
+    fn input(&self, record: &Record) -> Value {
+        ImportCustomers::of(self.text).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        let write = self.writes.fetch_add(1, Ordering::SeqCst);
+        for (at, row) in rows.into_iter().enumerate() {
+            db::table("customers")
+                .filter(col("external_id").eq(row.external_id))
+                .filter(col("tenant_id").eq(batch.tenant().unwrap_or_default()))
+                .update(values! { name: row.name })
+                .await?;
+            // SQLite runs one transaction at a time, so there the other run would never come.
+            if at == 0 && write < 2 && driver() != Driver::Sqlite {
+                self.met.wait().await;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[laravel::test]
+async fn two_runs_that_deadlock_on_the_same_rows_both_end_in_their_first_attempt() {
+    let deployment = Deployment::new("deadlock");
+    deployment
+        .run(deployment.configure().create(), async || {
+            let met = Arc::new(Barrier::new(2));
+            let writes = Arc::new(AtomicUsize::new(0));
+            let text = "Customer ID,Email,Name,Seats\n\
+                        C-1,ada@example.com,Ada Lovelace,1\n\
+                        C-2,grace@example.com,Grace Hopper,2\n";
+            let turned = "Customer ID,Email,Name,Seats\n\
+                          C-2,grace@example.com,Grace Hopper,2\n\
+                          C-1,ada@example.com,Ada Lovelace,1\n";
+            run(&ImportCustomers::of(text)).await?;
+
+            let reports: Vec<laravel::Result<Report>> = together([text, turned].map(|text| {
+                let feed = Crossed {
+                    text,
+                    met: Arc::clone(&met),
+                    writes: Arc::clone(&writes),
+                };
+                async move { run(&feed).await }
+            }))
+            .await;
+
+            for report in reports {
+                let report = report?;
+                assert_eq!((report.written, report.attempts), (2, 1));
+            }
+            assert_eq!(customers().await?.len(), 2);
+            let writes = writes.load(Ordering::SeqCst);
+            // A cancelled run writes again, and can lock its first customer before the other run gets
+            // it. Then the two deadlock again.
+            let deadlocked = driver() != Driver::Sqlite;
+            assert_eq!(writes > 2, deadlocked, "{writes} writes of two batches");
+            Ok(())
+        })
+        .await;
+}
+
+/// MariaDB fails a write of a row that changed after the snapshot of its transaction with 1020, and
+/// cancels the transaction. The framework then drops the connection, which a test that never
+/// commits can't lose.
+#[laravel::test]
+async fn a_transaction_that_mariadb_cancels_for_its_snapshot_runs_again() {
+    let deployment = Deployment::new("snapshot");
+    deployment
+        .run(deployment.configure().create(), async || {
+            let feed = Cancels::of(1, ErrorKind::Other, Some(1020));
+
+            let report = run(&feed).await?;
+
+            assert_eq!((counts(&report), report.attempts), ((6, 3, 3), 1));
+            assert_eq!(customers().await?, expected_customers(""));
+            assert_eq!(quarantine().await?, expected_quarantine(""));
             Ok(())
         })
         .await;
