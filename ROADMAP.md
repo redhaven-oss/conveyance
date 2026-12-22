@@ -25,7 +25,7 @@ Three rules hold for each gap:
 | G-11 | A change mark of a source beyond its length. | Done, with the time of last change, an `ETag`, or a hash. |
 | G-12 | A list of a feed's runs. | Open. |
 | G-13 | Metrics of runs. | Open. |
-| G-14 | A dashboard of runs. | Open. |
+| G-14 | A dashboard of runs. | Done, in the showcase. |
 | G-15 | A callback per batch. | Open. |
 
 G-12 to G-15 come from watching a run. They are in the order of their use, the most useful first.
@@ -127,9 +127,10 @@ Closed by the macro. What it can't do stays a limit of Conveyance.
 
 ### G-14: A dashboard of runs
 
-- **What it has now.** `StatusRoute` serves the JSON of one run.
+- **Before.** `StatusRoute` served the JSON of one run, and no page showed the runs.
+- **Done.** The showcase serves a dashboard at `/imports`: `examples/showcase/src/http/dashboard.html`, one file with its own style and script. It reads the list of G-12 with the imports' token, and shows each run's state, counts, attempts, and times, newest first, by pages. A filter shows the runs of one state, or the running runs that nothing changed for 10 minutes. The page itself holds no run, and a test checks it.
 - **Stays.** The application's admin pages, their auth, and their look. A page of runs holds tenant data, so the application's middleware guards it, as it guards `StatusRoute`.
-- **Done when.** G-12 is done. The showcase has a page of its feed's runs, from the list's route, with each run's state and counts. Conveyance serves no page of its own.
+- **Was done when.** G-12 is done. The showcase has a page of its feed's runs, from the list's route, with each run's state and counts. Conveyance serves no page of its own.
 
 ### G-15: A callback per batch
 

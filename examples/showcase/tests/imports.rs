@@ -130,3 +130,27 @@ async fn the_status_of_a_run_needs_the_imports_token(app: Application) -> larave
         .assert_ok();
     Ok(())
 }
+
+#[laravel::test]
+async fn the_dashboard_needs_no_token_and_holds_no_run(app: Application) -> laravel::Result<()> {
+    let run = redhaven_conveyance::start(&app::feeds::ImportCustomers {
+        path: "customers.csv".to_owned(),
+    })
+    .await?;
+
+    let page = app.get("/imports").await;
+
+    page.assert_ok()
+        .assert_see_html("<h1>Customer imports</h1>")
+        .assert_dont_see_html(&run.to_string())
+        .assert_dont_see_html("test-token");
+    let policy = page.header("content-security-policy").expect("a policy");
+    let nonce = policy
+        .split_once("script-src 'nonce-")
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .expect("a nonce")
+        .0;
+    page.assert_see_html(&format!("<script nonce=\"{nonce}\">"))
+        .assert_see_html(&format!("<style nonce=\"{nonce}\">"));
+    Ok(())
+}
