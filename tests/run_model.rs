@@ -10,6 +10,10 @@
 //! row. A second transaction of the run waits for the lock, then finds the checkpoint moved, and
 //! changes nothing. SQLite runs one transaction at a time.
 //!
+//! The database can cancel a transaction, as when it deadlocks with a transaction of another run.
+//! It then changes nothing, and the worker reads the progress again and goes on. A cancel past the
+//! worker's last retry is an error of the statement.
+//!
 //! A `fault!` scenario breaks its properties: a fault that the code still has. It fails when the
 //! model no longer breaks them.
 //!
@@ -46,6 +50,7 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
 #[expect(dead_code, reason = "tests/architecture.rs reads it")]
 const AWAITS: &[(&str, &[&str])] = &[
     ("run::advance", &["apply", "fetch", "finish", "reread"]),
+    ("run::allow_version", &["first"]),
     (
         "run::apply",
         &[
@@ -67,7 +72,10 @@ const AWAITS: &[(&str, &[&str])] = &[
     ),
     ("run::finish", &["transaction(Ok)", "update", "finish"]),
     ("run::reread", &["first"]),
-    ("run::resume", &["claim", "advance", "unstage", "fail"]),
+    (
+        "run::resume",
+        &["allow_version", "claim", "advance", "unstage", "fail"],
+    ),
     ("run::start", &["insert"]),
 ];
 
@@ -105,6 +113,9 @@ struct Progress {
 enum Step {
     /// Between two attempts. It starts one while it has attempts left.
     Idle,
+    /// `run::allow_version`: the read of the version of the feed that started the run. A worker of
+    /// another version fails here, before it claims the run, unless the run is done.
+    Version,
     /// `run::claim`: the read of the row's status, which says whether the attempt goes on after a
     /// failed one, or after one that never ended the run. Only an event of `tracing` reads it.
     Look,
@@ -112,7 +123,8 @@ enum Step {
     Claim,
     /// `run::reread` in `run::claim`. An error here returns before `run::fail`.
     ReadClaim,
-    /// `run::reread` in `run::advance`: the worker reads the progress again.
+    /// `run::reread` in `run::advance`: the worker reads the progress again, after it found the
+    /// checkpoint moved, or after the database cancelled its transaction.
     Reread,
     /// `run::fetch`: the read of a batch from the source, outside a transaction.
     Read,
@@ -179,6 +191,8 @@ enum Action {
     Step(usize),
     Crash(usize),
     Error(usize),
+    /// The database cancels the transaction of a `Stage`, `Apply`, or `Finish` step.
+    Cancel(usize),
     Change(Change),
 }
 
@@ -201,6 +215,8 @@ struct Run {
     changes: &'static [Change],
     /// The source tells a change by its length, as `Csv` does.
     tells: bool,
+    /// The first worker's feed has another version than the feed that started the run.
+    other_version: bool,
 }
 
 impl Progress {
@@ -275,6 +291,12 @@ impl Model for Run {
             if worker.step != Step::Idle && state.faults < self.faults {
                 actions.push(Action::Crash(index));
                 actions.push(Action::Error(index));
+                if matches!(
+                    worker.step,
+                    Step::Stage { .. } | Step::Apply { .. } | Step::Finish
+                ) {
+                    actions.push(Action::Cancel(index));
+                }
             }
         }
         if !state.changed && state.workers.iter().any(|worker| !worker.is_finished()) {
@@ -307,6 +329,10 @@ impl Model for Run {
                     _ => Step::Fail,
                 };
                 worker.progress = None;
+                state.faults += 1;
+            }
+            Action::Cancel(index) => {
+                state.workers[index].step = Step::Reread;
                 state.faults += 1;
             }
             Action::Step(index) => self.step(&mut state, index),
@@ -368,6 +394,15 @@ impl Model for Run {
                     .iter()
                     .all(|worker| worker.step != Step::Returned || state.row.status == Status::Done)
             }),
+            Property::<Self>::always(
+                "a worker of another version works on no run that isn't done",
+                |run: &Self, state| {
+                    !run.other_version
+                        || state.workers[0]
+                            .progress
+                            .is_none_or(|progress| progress.status == Status::Done)
+                },
+            ),
             Property::<Self>::always("each worker can finish", |_, state| {
                 let returned = |worker: &Worker| worker.step == Step::Returned;
                 let gave_up = |worker: &Worker| worker.step == Step::Idle && worker.attempts == 0;
@@ -398,8 +433,9 @@ impl Run {
         worker.step = match std::mem::replace(&mut worker.step, Step::Idle) {
             Step::Idle => {
                 worker.attempts -= 1;
-                Step::Look
+                Step::Version
             }
+            Step::Version => self.version(state, index),
             Step::Look => Step::Claim,
             Step::Claim => {
                 if state.row.status != Status::Done {
@@ -493,6 +529,14 @@ impl Run {
         state.workers[index] = worker;
     }
 
+    fn version(&self, state: &State, index: usize) -> Step {
+        if self.other_version && index == 0 && state.row.status != Status::Done {
+            Step::Fail
+        } else {
+            Step::Look
+        }
+    }
+
     /// The read of a batch at the worker's cursor. A source that tells a change fails the read,
     /// as `Csv` does with `Error::SourceChanged`.
     fn read(&self, state: &State, worker: &Worker) -> Step {
@@ -563,6 +607,7 @@ macro_rules! scenario {
                     faults: $faults,
                     changes: $changes,
                     tells: true,
+                    other_version: false,
                 });
             }
 
@@ -575,6 +620,7 @@ macro_rules! scenario {
                     faults: $faults,
                     changes: $changes,
                     tells: true,
+                    other_version: false,
                 });
             }
         }
@@ -597,6 +643,7 @@ macro_rules! fault {
                     faults: 0,
                     changes: $changes,
                     tells: false,
+                    other_version: false,
                 };
                 check_fault(run, &$faults);
             }
@@ -610,6 +657,7 @@ macro_rules! fault {
                     faults: 0,
                     changes: $changes,
                     tells: false,
+                    other_version: false,
                 };
                 check_fault(run, &$faults);
             }
@@ -628,6 +676,21 @@ scenario!(
     faults: 1,
     changes: &[Change::Prepend, Change::RemoveFirst]
 );
+
+#[test]
+fn a_worker_of_another_version_leaves_the_run_to_the_others() {
+    for batch in [1, 2] {
+        check(Run {
+            workers: 2,
+            attempts: 2,
+            batch,
+            faults: 2,
+            changes: &[],
+            tells: true,
+            other_version: true,
+        });
+    }
+}
 
 // A source whose cursor is a position, and that doesn't tell a change, repeats a record when one
 // comes before the cursor, and loses one when one leaves. `Csv` tells by the length of the file.

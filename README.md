@@ -96,7 +96,7 @@ impl Feed for ImportCustomers {
 - `NAME` is the feed's stored name. Each run keeps it, so a change of the name hides the feed's runs.
 - `input` gives the JSON that the input decodes from. By default, it is each value as a string, by its name. `Record::number` gives a number when the text is one, and the text otherwise, so the input's rules reject it.
 - `key` gives the key of a valid input, such as its customer's ID. Of the rows of a batch with one key, `write` gets only the last, so one upsert writes each key once. By default, a row has no key, and `write` gets each row.
-- `write` gets the valid inputs of one batch, in the order of their records. It runs in the transaction that moves the checkpoint. So a batch that fails moves nothing, and a resume writes the same rows again.
+- `write` gets the valid inputs of one batch, in the order of their records. It runs in the transaction that moves the checkpoint. So a batch that fails moves nothing, and a resume writes the same rows again. When the database cancels the transaction for a deadlock, the run gives `write` the batch again in the same attempt. So `write` sends nothing outside the database, such as an email.
 - `batch_size` is 500 by default.
 
 ## Runs
@@ -143,6 +143,27 @@ ResumeImport { feed, run, tenant_id: redhaven_tenantry::id()? }.dispatch().await
 A job that fails goes back on the queue, as its `tries` allow, and its next attempt resumes the run. Two workers can resume one run at the same time. Each batch moves the checkpoint with a compare-and-set, so the second worker finds it moved and goes on from there. Neither stages nor applies a batch twice.
 
 A failed attempt keeps its error in the run's `error` column, and the status `failed`. The next resume claims the run again. A done run clears the error.
+
+## A version of a feed
+
+A run in progress can meet new code, as when a deploy comes between two resumes. By default, the resume applies the rest of the source with the new code. A feed that declares a version refuses that:
+
+```rust
+const VERSION: Option<u32> = Some(2);
+```
+
+`start` stores the version on the run. A `resume` of a run that has another version, or none, applies nothing. It returns `OtherVersion`, whose message says to start a new run. The run is then `failed`, with that error and the attempts it had, and `status` reads it as any other failed run. A queued job fails with the same error at each of its tries. A run that is done returns its report, whatever its version. The refused run keeps the rows that it wrote, and its staging.
+
+Raise the version with each change of `Input`, `input`, `check_batch`, or `write` that must not apply to half a source. The first version that a feed declares refuses the runs that started without one, so declare it when no run is in progress, or when each must start again.
+
+A feed with a version needs one more column. Add a migration after the one of the tables, in the same folder:
+
+```rust
+// database/migrations/2026_12_22_000000_add_version_to_conveyance_runs.rs
+redhaven_conveyance::add_version!();
+```
+
+An application whose feeds declare no version needs no such migration.
 
 ## Sources
 
@@ -305,7 +326,7 @@ A `Status` has the run's `state`, the `Report` of its committed batches, its att
 
 The quarantine holds each record that the run rejected, with its errors, in `conveyance_quarantine`, as [the audit trail and the quarantine](#the-audit-trail-and-the-quarantine) says. Read it with a filter on `tenant_id` and `run_id`.
 
-Each `resume` is a `tracing` span, `conveyance.run`, with the run's `feed`, `run`, and `tenant`. At its end, the span has the run's `attempt`, `read`, `written`, `rejected`, and `status`: `done`, or `failed` with `otel.status_code` set to `error`. In it, the run emits an event for each committed batch, `conveyance.batch`, with the number of its first record and its counts; one for each record that went to the quarantine, `conveyance.quarantine`, at the `debug` level, with its number and the names of the fields with errors; one for the end of the run, `conveyance.done`; and one when the call goes on after a failed attempt, `conveyance.retry`, or after an attempt that never ended the run, as in a crash, `conveyance.resume`. No span or event holds a value of a record or an error's message, since both can quote tenant data. The doc of `resume` lists each field.
+Each `resume` is a `tracing` span, `conveyance.run`, with the run's `feed`, `run`, and `tenant`. At its end, the span has the run's `attempt`, `read`, `written`, `rejected`, and `status`: `done`, or `failed` with `otel.status_code` set to `error`. In it, the run emits an event for each committed batch, `conveyance.batch`, with the number of its first record and its counts; one for each record that went to the quarantine, `conveyance.quarantine`, at the `debug` level, with its number and the names of the fields with errors; one for the end of the run, `conveyance.done`; and one when the call goes on after a failed attempt, `conveyance.retry`, or after an attempt that never ended the run, as in a crash, `conveyance.resume`. When the database cancels a transaction of the run, as in a deadlock, and the run does it again, it emits `conveyance.cancelled`, with the checkpoint and the number of the retry. A batch that ran twice still has one `conveyance.batch`. No span or event holds a value of a record or an error's message, since both can quote tenant data. The doc of `resume` lists each field.
 
 Laravel for Rust sets up `tracing` itself, and its `opentelemetry` feature exports the spans, as its [tracing guide](https://laravel.com/rust/docs/tracing) says. Conveyance depends on no OpenTelemetry crate. The span of a run is a child of the span around it, such as the queued job's, and the framework's spans of the run's queries are its children. Laravel exports each span with its fields, so the totals of a run reach OpenTelemetry on the span. It exports the events of the application's own code, but not those of a crate from crates.io, such as Conveyance's: they go to the application's log channels, and not to OpenTelemetry. A subscriber of the application's own with a `tracing-opentelemetry` layer, in place of Laravel's exporter, gets them too.
 
@@ -392,10 +413,10 @@ A test without the tenancy package passes work that fails in production, such as
 - A read of a file on an SFTP server connects again once, when its open of the file fails on the connection of an earlier read. A request that fails after the open, such as when the connection drops in the middle of a read, stops the run. The application's job retries the resume.
 - A `Csv` record is text. `Record::number` reads an integer or a decimal, and nothing else, such as `1,200` or `$12`. Map such a value in `input` yourself.
 - A batch can hold two records of one key. One upsert of both fails on PostgreSQL with "ON CONFLICT DO UPDATE command cannot affect row a second time". Give the feed a `key`, as the example does, and `write` gets the last record of each key. Across batches, the later batch wins.
-- Two runs that write the same rows at the same time can deadlock on MySQL and MariaDB. The database stops one, and its attempt fails. The next resume goes on from its checkpoint. A queued job retries by itself.
+- Two runs that write the same rows at the same time can deadlock, except on SQLite. The database cancels the transaction of one, and that run does its batch again, up to 9 times in a row. After that, its attempt fails, and the next resume goes on from its checkpoint. So does a wait for a lock that times out, and a deadlock inside a transaction of the caller of `resume`. A `write` that writes its rows in the order of their key deadlocks less.
 - Each run's staged records stay in `conveyance_staging` after the run is done, until a `prune`, unless the feed's `KEEPS_STAGING` is `false`.
 - A run applies one batch in one transaction, with the feed's `write`. A large `batch_size` holds the transaction longer, and the locks of its rows.
-- `resume` of a run whose feed changed its `Input` or its `write` applies the rest of the source with the new code. The earlier batches keep what the old code wrote.
+- `resume` of a run whose feed changed its `Input` or its `write` applies the rest of the source with the new code, unless the feed declares a `VERSION`, and the change raised it. Conveyance can't see a change of the code by itself. The earlier batches keep what the old code wrote. A run that `resume` refused for its version keeps its staging, as each run that isn't done does.
 - A source reads each page apart. A source whose order changes between reads, such as a query without `order_by`, gives some records twice and others never.
 - `laravel::db::using_connection` to another database inside a tenant writes the runs there. The tenancy package deletes a tenant's rows on the application's connection, or with the tenant's database. So the rows on the other database stay. Delete them yourself.
 

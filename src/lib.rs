@@ -127,7 +127,7 @@ mod source;
 mod tenant;
 mod xlsx;
 
-pub use self::error::Error;
+pub use self::error::{Error, OtherVersion};
 pub use self::feed::{Batch, Feed, Run};
 pub use self::input::Input;
 pub use self::record::Record;

@@ -5,13 +5,13 @@ mod common;
 
 use common::*;
 use laravel::config::filesystems::LaravelCloudDisk;
-use laravel::db::{self, col, values};
+use laravel::db::{self, ErrorKind, col, values};
 use laravel::http::StatusCode;
 use laravel::http::client::{self, Request};
 use laravel::validation::InvalidInput;
 use redhaven_conveyance::{
-    Batch, Csv, Error, Feed, Mapped, Parquet, Record, Records, Source, State, Xlsx, prune, resume,
-    run, start, status,
+    Batch, Csv, Error, Feed, Mapped, OtherVersion, Parquet, Record, Records, Source, State, Xlsx,
+    prune, resume, run, start, status,
 };
 
 #[laravel::test(app = common::create)]
@@ -396,6 +396,171 @@ async fn a_crashed_run_reads_as_running_with_its_committed_batches() -> laravel:
         ),
         (fetched, written, rejected, attempts)
     );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_transaction_that_the_database_cancels_runs_again_in_the_same_attempt()
+-> laravel::Result<()> {
+    for kind in [ErrorKind::Deadlock, ErrorKind::SerializationFailure] {
+        let tenant_id = format!("{kind:?}");
+        let feed = Cancels::of(4, kind, None);
+
+        let report = Box::pin(within(tenant(&tenant_id), run(&feed))).await?;
+
+        assert_eq!((counts(&report), report.attempts), ((6, 3, 3), 1));
+        let (rows, rejected) = rows_of(&tenant_id).await?;
+        assert_eq!(rows, expected_customers(&tenant_id));
+        assert_eq!(rejected, expected_quarantine(&tenant_id));
+        let call = |first: u64, ids: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(|&id| id.to_owned()).collect();
+            vec![(first, ids); 5]
+        };
+        assert_eq!(
+            *feed.calls.lock().unwrap(),
+            [call(1, &["C-1", "C-2"]), call(5, &["C-1"]), call(0, &[])].concat(),
+            "each write gets the same rows again"
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_transaction_that_the_database_cancels_ten_times_in_a_row_fails_the_attempt()
+-> laravel::Result<()> {
+    let feed = Cancels::of(10, ErrorKind::Deadlock, None);
+    let id = start(&feed).await?;
+
+    let _ = resume(&feed, id).await.expect_err("the tenth cancel stops");
+
+    assert_eq!(feed.calls.lock().unwrap().len(), 10);
+    assert_eq!(customers().await?, vec![]);
+    let failed = status::<Cancels>(id).await?.expect("the run");
+    assert_eq!((failed.state, failed.report.attempts), (State::Failed, 1));
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn an_error_that_cancels_no_transaction_fails_the_attempt_at_once() -> laravel::Result<()> {
+    let feed = Cancels::of(1, ErrorKind::CheckViolation, Some(3819));
+
+    let _ = run(&feed).await.expect_err("the check fails");
+
+    assert_eq!(feed.calls.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_cancel_inside_a_transaction_of_the_caller_goes_to_the_caller() -> laravel::Result<()> {
+    let feed = Cancels::of(1, ErrorKind::Deadlock, None);
+
+    let _ = Box::pin(db::transaction(async |_| run(&feed).await))
+        .await
+        .expect_err("the caller's transaction is cancelled too");
+
+    assert_eq!(feed.calls.lock().unwrap().len(), 1);
+    assert_eq!(runs().await?, vec![]);
+    Ok(())
+}
+
+/// The customers of `CUSTOMERS`, whose feed has the version `V`, or none for 0. With `fails`, its
+/// write fails after the first batch.
+struct Versioned<const V: u32> {
+    fails: bool,
+}
+
+impl<const V: u32> Feed for Versioned<V> {
+    const NAME: &'static str = "customers";
+    const VERSION: Option<u32> = if V == 0 { None } else { Some(V) };
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::text(CUSTOMERS)
+    }
+
+    fn input(&self, record: &Record) -> serde_json::Value {
+        ImportCustomers::of(CUSTOMERS).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        if self.fails && batch.first() > 1 {
+            return Err(Outage.into());
+        }
+        write_customers(rows, batch).await
+    }
+
+    fn batch_size(&self) -> usize {
+        2
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_resume_by_a_feed_of_another_version_applies_nothing_and_says_so() -> laravel::Result<()>
+{
+    let id = start(&Versioned::<1> { fails: true }).await?;
+    let _ = resume(&Versioned::<1> { fails: true }, id)
+        .await
+        .expect_err("the second write fails");
+    let before = (runs().await?, staged().await?, customers().await?);
+
+    let error = resume(&Versioned::<2> { fails: false }, id)
+        .await
+        .expect_err("version 1 started the run");
+
+    let refused: &OtherVersion = error.downcast_ref().expect("a refusal");
+    assert_eq!(
+        (refused.feed, refused.started, refused.version),
+        ("customers", Some(1), 2)
+    );
+    let message = "a run of the feed `customers` started with version 1, and the feed now has \
+                   version 2; start a new run, or resume the run with the code that started it";
+    assert_eq!(error.to_string(), message);
+    assert_eq!((runs().await?, staged().await?, customers().await?), before);
+    let refused = status::<Versioned<2>>(id).await?.expect("the run");
+    assert_eq!((refused.state, refused.report.attempts), (State::Failed, 1));
+    assert_eq!(refused.error.as_deref(), Some(message));
+
+    let report = resume(&Versioned::<1> { fails: false }, id).await?;
+    assert_eq!((counts(&report), report.attempts), ((6, 3, 3), 2));
+    let done = resume(&Versioned::<2> { fails: false }, id).await?;
+    assert_eq!(done, report, "a done run applies nothing more");
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_without_a_version_is_refused_only_by_a_feed_with_one() -> laravel::Result<()> {
+    let feed = Versioned::<0> { fails: false };
+    let old = start(&feed).await?;
+
+    let error = resume(&Versioned::<1> { fails: false }, old)
+        .await
+        .expect_err("no version started the run");
+
+    assert!(
+        error.to_string().contains("started with no version"),
+        "{error}"
+    );
+    assert_eq!(counts(&resume(&feed, old).await?), (6, 3, 3));
+    let new = start(&Versioned::<1> { fails: false }).await?;
+    assert_eq!(counts(&resume(&feed, new).await?), (6, 3, 3));
+    let unknown = resume(&Versioned::<1> { fails: false }, laravel::str::uuid7())
+        .await
+        .unwrap_err();
+    assert!(matches!(conveyance(&unknown), Error::UnknownRun { .. }));
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_feed_without_a_version_never_names_the_column_of_the_version() -> laravel::Result<()> {
+    let attempts = attempts();
+
+    run(&Versioned::<0> { fails: false }).await?;
+
+    let statements = attempts.lock().unwrap().clone();
+    let naming = |text: &str| statements.iter().filter(|sql| sql.contains(text)).count();
+    assert!(naming("conveyance_runs") > 0);
+    assert_eq!(naming("version"), 0, "{statements:?}");
     Ok(())
 }
 
