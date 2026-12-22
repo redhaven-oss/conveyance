@@ -23,9 +23,9 @@ Three rules hold for each gap:
 | G-9 | The builder of `docs/design.md`. | Closed by decision for 0.1. |
 | G-10 | A sync that deletes what its source no longer has. | Done, with the delete in the feed. |
 | G-11 | A change mark of a source beyond its length. | Done, with the time of last change, an `ETag`, or a hash. |
-| G-12 | A list of a feed's runs. | Open. |
-| G-13 | Metrics of runs. | Open. |
-| G-14 | A dashboard of runs. | Open. |
+| G-12 | A list of a feed's runs. | Done, by pages. |
+| G-13 | Metrics of runs. | Done, with counters on events of `tracing`. |
+| G-14 | A dashboard of runs. | Done, in the showcase. |
 | G-15 | A callback per batch. | Done, at most once for a batch. |
 
 G-12 to G-15 come from watching a run. They are in the order of their use, the most useful first.
@@ -115,21 +115,24 @@ Closed by the macro. What it can't do stays a limit of Conveyance.
 
 ### G-12: A list of a feed's runs
 
-- **What it has now.** `status::<F>(id)` reads one run by its ID, and `StatusRoute` serves it at `GET {prefix}/runs/{run}`. An application finds a run only by an ID that it stored.
+- **Before.** `status::<F>(id)` reads one run by its ID, and `StatusRoute` serves it at `GET {prefix}/runs/{run}`. An application finds a run only by an ID that it stored.
 - **Stays.** Filters beyond the state and the time. The application's own query of `conveyance_runs` does them.
-- **Done when.** A list reads the runs of the feed in the work's tenant, newest first, by pages, with the ID and the `Status` of each. It reads the tenant as `status` does, and writes nothing. A filter by `State` finds the failed runs, and the running runs that no attempt changed since a time, as after a crash. `StatusRoute` serves the list at `GET {prefix}/runs`. A test lists the runs of one tenant, with runs of another tenant and of another feed.
+- **Done.** `runs::<F>(query)`, in `src/run.rs`, lists the runs by pages of 50, each as its `Status`. A `RunsQuery` filters by `State` and by the time since the last change, and `after` takes the `next` of the page before. `StatusRoute` serves the list at `GET {prefix}/runs`, with `show_runs`. `tests/run.rs` pages over runs that start at the same instant, `tests/tenants.rs` lists the runs of one tenant beside another's, and `tests/route.rs` pins the JSON.
+- **Was done when.** A list reads the runs of the feed in the work's tenant, newest first, by pages, with the ID and the `Status` of each. It reads the tenant as `status` does, and writes nothing. A filter by `State` finds the failed runs, and the running runs that no attempt changed since a time, as after a crash. `StatusRoute` serves the list at `GET {prefix}/runs`. A test lists the runs of one tenant, with runs of another tenant and of another feed.
 
 ### G-13: Metrics of runs
 
-- **What it has now.** The span `conveyance.run` holds the run's counts and its status at its end. Its events, such as `conveyance.batch`, `conveyance.retry`, and `conveyance.quarantine`, reach a subscriber of `tracing`. The `opentelemetry` layer of Laravel for Rust exports only the application's own events, so they don't reach an OpenTelemetry collector.
-- **Stays.** Conveyance depends on no OpenTelemetry crate. The exporter and its backend are the application's.
-- **Done when.** Counters of the records read, written, and rejected, of the runs done and failed, and of the retries and resumes, reach a collector from `tracing` alone, through the setup of Laravel for Rust. A test with a subscriber checks each counter. It needs a check first: that the metrics layer of `tracing-opentelemetry`, in that setup, takes the events of a library.
+- **Before.** The span `conveyance.run` holds the run's counts and its status at its end. Its events, such as `conveyance.batch`, `conveyance.retry`, and `conveyance.quarantine`, reach a subscriber of `tracing`. The `opentelemetry` layer of Laravel for Rust exports only the application's own events, so they don't reach an OpenTelemetry collector.
+- **Done.** `resume` emits `conveyance.count` events, whose fields are counters and the feed. `tests/traces.rs` checks each counter with a layer of its own: after a run, a failed attempt, an attempt that never ended its run, a cancelled transaction, and a resume of a done run. The check of the metrics layer passed, in a program outside this repository, with Laravel for Rust 0.4.0 and `tracing-opentelemetry` 0.34.0. An application's `logging.layer(..)` takes a `MetricsLayer`, which gets the events of a library at each level of the log channels, with Laravel's own exporter of spans and without it. The showcase's import, with the README's `main`, sent its counts to an OTLP endpoint over HTTP.
+- **Stays.** Conveyance depends on no OpenTelemetry crate. The exporter and its backend are the application's. A label for the tenant: it has many values, and is tenant data. An exact count after a crash between a commit and its event, which the run's row gives.
+- **Was done when.** Counters of the records read, written, and rejected, of the runs done and failed, and of the retries and resumes, reach a collector from `tracing` alone, through the setup of Laravel for Rust. A test with a subscriber checks each counter. It needs a check first: that the metrics layer of `tracing-opentelemetry`, in that setup, takes the events of a library.
 
 ### G-14: A dashboard of runs
 
-- **What it has now.** `StatusRoute` serves the JSON of one run.
+- **Before.** `StatusRoute` served the JSON of one run, and no page showed the runs.
+- **Done.** The showcase serves a dashboard at `/imports`: `examples/showcase/src/http/dashboard.html`, one file with its own style and script. It reads the list of G-12 with the imports' token, and shows each run's state, counts, attempts, and times, newest first, by pages. A filter shows the runs of one state, or the running runs that nothing changed for 10 minutes. The page itself holds no run, and a test checks it.
 - **Stays.** The application's admin pages, their auth, and their look. A page of runs holds tenant data, so the application's middleware guards it, as it guards `StatusRoute`.
-- **Done when.** G-12 is done. The showcase has a page of its feed's runs, from the list's route, with each run's state and counts. Conveyance serves no page of its own.
+- **Was done when.** G-12 is done. The showcase has a page of its feed's runs, from the list's route, with each run's state and counts. Conveyance serves no page of its own.
 
 ### G-15: A callback per batch
 

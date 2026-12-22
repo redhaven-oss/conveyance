@@ -22,6 +22,8 @@ curl localhost:8000/api/imports/runs/<run> -H 'Authorization: Bearer change-me'
 curl localhost:8000/api/imports/<run>/quarantine
 ```
 
+`http://localhost:8000/imports` is a dashboard of the runs: each run's state, counts, attempts, and times, with a filter by state. The page holds no run, so it needs no token. It asks for the token of `IMPORTS_TOKEN`, keeps it only until the page closes, and reads `GET /api/imports/runs` with it. The filter "Maybe stuck" shows the running runs that nothing changed for 10 minutes, as after a crash.
+
 ## Test it
 
 ```sh
@@ -48,5 +50,6 @@ The tests run on SQLite. `CONVEYANCE_TEST_DATABASE` names another database, as f
 | `run` in a command, and its `Report` | `src/console/mod.rs` |
 | The status of a run, at the route of `StatusRoute` | `src/app.rs`, `with_providers` |
 | The middleware that authorizes the route | `src/http/mod.rs`, `ensure_imports_token` |
+| A dashboard of the runs, from the list of `StatusRoute` | `src/http/mod.rs`, `dashboard`, and `src/http/dashboard.html` |
 | The quarantine, with each record's errors | `src/http/mod.rs`, `quarantine` |
 | A run that a test drives: the faked queue, then the job | `tests/imports.rs` |
