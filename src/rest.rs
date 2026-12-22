@@ -4,6 +4,7 @@ use serde_json::{Map, Value};
 pub(crate) struct Page {
     pub(crate) records: Vec<Vec<(String, String)>>,
     pub(crate) next: Option<String>,
+    pub(crate) total: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -11,30 +12,18 @@ pub(crate) enum Error {
     NotJson { message: String },
     NoRecords { at: String },
     NotAnObject { record: usize },
+    NoTotal { at: String },
 }
 
-pub(crate) fn page(body: &[u8], records: &str, next: Option<&str>) -> Result<Page, Error> {
-    let body: Value = serde_json::from_slice(body).map_err(|error| Error::NotJson {
+pub(crate) fn page(
+    body: &[u8],
+    records: &str,
+    next: Option<&str>,
+    total: Option<&str>,
+) -> Result<Page, Error> {
+    let mut body: Value = serde_json::from_slice(body).map_err(|error| Error::NotJson {
         message: error.to_string(),
     })?;
-    let array = body
-        .pointer(records)
-        .and_then(Value::as_array)
-        .ok_or_else(|| Error::NoRecords {
-            at: records.to_owned(),
-        })?;
-    let records = array
-        .iter()
-        .enumerate()
-        .map(|(at, record)| {
-            let object = record
-                .as_object()
-                .ok_or(Error::NotAnObject { record: at + 1 })?;
-            let mut fields = Vec::new();
-            flatten("", object, &mut fields);
-            Ok(fields)
-        })
-        .collect::<Result<_, _>>()?;
     let next = next
         .and_then(|next| body.pointer(next))
         .and_then(|next| match next {
@@ -43,18 +32,48 @@ pub(crate) fn page(body: &[u8], records: &str, next: Option<&str>) -> Result<Pag
             _ => None,
         })
         .filter(|next| !next.is_empty());
+    let total = total
+        .map(|total| {
+            body.pointer(total)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| Error::NoTotal {
+                    at: total.to_owned(),
+                })
+        })
+        .transpose();
+    let Some(Value::Array(array)) = body.pointer_mut(records).map(Value::take) else {
+        return Err(Error::NoRecords {
+            at: records.to_owned(),
+        });
+    };
+    let records = array
+        .into_iter()
+        .enumerate()
+        .map(|(at, record)| {
+            let Value::Object(object) = record else {
+                return Err(Error::NotAnObject { record: at + 1 });
+            };
+            let mut fields = Vec::new();
+            flatten("", object, &mut fields);
+            Ok(fields)
+        })
+        .collect::<Result<_, _>>()?;
 
-    Ok(Page { records, next })
+    Ok(Page {
+        records,
+        next,
+        total: total?,
+    })
 }
 
-fn flatten(prefix: &str, object: &Map<String, Value>, fields: &mut Vec<(String, String)>) {
+fn flatten(prefix: &str, object: Map<String, Value>, fields: &mut Vec<(String, String)>) {
     for (name, value) in object {
         let name = format!("{prefix}{name}");
         match value {
             Value::Object(nested) if !nested.is_empty() => {
                 flatten(&format!("{name}."), nested, fields);
             }
-            Value::String(text) => fields.push((name, text.clone())),
+            Value::String(text) => fields.push((name, text)),
             Value::Null => fields.push((name, String::new())),
             other => fields.push((name, other.to_string())),
         }
@@ -115,7 +134,7 @@ mod tests {
     fn each_value_is_the_text_of_its_json() {
         let body = br#"[{"s": "text", "n": 1.5, "i": 7, "t": true, "z": null, "a": [1, "x"], "e": {}, "o": {"p": {"q": "deep"}}}]"#;
 
-        let page = page(body, "", None).unwrap();
+        let page = page(body, "", None, None).unwrap();
 
         assert_eq!(
             page.records,
@@ -135,7 +154,7 @@ mod tests {
 
     #[test]
     fn the_next_page_is_a_text_or_a_number_of_the_body() {
-        let next = |body: &[u8]| page(body, "/data", Some("/meta/next")).unwrap().next;
+        let next = |body: &[u8]| page(body, "/data", Some("/meta/next"), None).unwrap().next;
 
         assert_eq!(
             next(br#"{"data": [], "meta": {"next": "c2"}}"#).as_deref(),
@@ -156,21 +175,41 @@ mod tests {
     }
 
     #[test]
+    fn the_total_is_a_whole_number_of_the_body() {
+        let total = |body: &[u8]| page(body, "/data", None, Some("/total")).map(|page| page.total);
+
+        assert_eq!(total(br#"{"data": [], "total": 7}"#), Ok(Some(7)));
+        for none in [
+            &br#"{"data": []}"#[..],
+            br#"{"data": [], "total": null}"#,
+            br#"{"data": [], "total": "7"}"#,
+            br#"{"data": [], "total": 7.5}"#,
+        ] {
+            assert_eq!(
+                total(none),
+                Err(Error::NoTotal {
+                    at: "/total".into()
+                })
+            );
+        }
+    }
+
+    #[test]
     fn a_body_without_records_is_an_error() {
         assert!(matches!(
-            page(b"<html>", "", None),
+            page(b"<html>", "", None, None),
             Err(Error::NotJson { .. })
         ));
         assert_eq!(
-            page(br#"{"items": []}"#, "/data", None),
+            page(br#"{"items": []}"#, "/data", None, None),
             Err(Error::NoRecords { at: "/data".into() })
         );
         assert_eq!(
-            page(br#"{"data": {"id": 1}}"#, "/data", None),
+            page(br#"{"data": {"id": 1}}"#, "/data", None, None),
             Err(Error::NoRecords { at: "/data".into() })
         );
         assert_eq!(
-            page(br#"[{"id": 1}, 2]"#, "", None),
+            page(br#"[{"id": 1}, 2]"#, "", None, None),
             Err(Error::NotAnObject { record: 2 })
         );
     }

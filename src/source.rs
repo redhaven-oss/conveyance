@@ -2,6 +2,7 @@ use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::vec;
 
 use laravel::config::filesystems::LocalDisk;
 use laravel::db::{self, Decode, FromRow, Row, col};
@@ -743,10 +744,12 @@ fn not_parquet(error: ParquetError) -> Error {
 /// their path, such as `address.city`. Its cursor is the page, and the number of its records
 /// read. A failed request fails the read, so a resume sends the request for the same page again.
 ///
-/// A resume fetches each page once: the reads of one page share it. A read from another page
-/// fetches that page. A page that loses a record read before fails the read with
-/// [`Error::SourceChanged`]. A record that moves to another page is lost, or read twice. The
-/// checkpoint holds the next page's URL or cursor, as the API sent it.
+/// A resume fetches each page once: the reads of one page share it, and it holds only the page's
+/// records that no read returned yet. A read from another page, or from a record read before,
+/// fetches the page. A page that loses a record read before fails the read with
+/// [`Error::SourceChanged`]. A record that moves to another page is lost, or read twice.
+/// [`total`](Rest::total) stops the run at a page whose API counts more or fewer records than
+/// before. The checkpoint holds the next page's URL or cursor, as the API sent it.
 ///
 /// ```
 /// use laravel::http::client;
@@ -765,7 +768,8 @@ pub struct Rest {
     request: PendingRequest,
     records: Arc<str>,
     pages: Pages,
-    fetched: Mutex<Option<Arc<Fetched>>>,
+    total: Option<Arc<str>>,
+    fetched: Mutex<Option<Fetched>>,
 }
 
 impl Clone for Rest {
@@ -774,6 +778,7 @@ impl Clone for Rest {
             request: self.request.clone(),
             records: Arc::clone(&self.records),
             pages: self.pages.clone(),
+            total: self.total.clone(),
             fetched: Mutex::default(),
         }
     }
@@ -782,8 +787,10 @@ impl Clone for Rest {
 #[derive(Debug)]
 struct Fetched {
     page: String,
-    records: Vec<Vec<(String, String)>>,
+    read: usize,
+    records: vec::IntoIter<Vec<(String, String)>>,
     next: Option<String>,
+    total: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -795,13 +802,18 @@ enum Pages {
 
 impl Rest {
     /// The API that `request` reads. Its body is the array of records, and its `Link` header
-    /// names the next page by `rel="next"`. A next URL keeps the request's options, and its
-    /// query parameters too, but those that the next URL already has.
+    /// names the next page by `rel="next"`. A next URL keeps the request's options, and the
+    /// parameters of its `query` that the next URL lacks.
+    ///
+    /// Give a parameter that a next URL changes, such as an offset, in the request's URL, not in
+    /// its `query`. A next URL with another value of a parameter of the `query` fails the read
+    /// with [`Error::Unreadable`], which names the parameter.
     pub fn new(request: PendingRequest) -> Self {
         Self {
             request,
             records: Arc::from(""),
             pages: Pages::Link,
+            total: None,
             fetched: Mutex::default(),
         }
     }
@@ -835,50 +847,68 @@ impl Rest {
         };
         self
     }
+
+    /// The API's total count of records is the whole number at the JSON pointer `pointer` of the
+    /// body of each page, such as `/meta/total`. The cursor holds it, and a page with another
+    /// total fails the read with [`Error::SourceChanged`].
+    ///
+    /// So a record that the API adds or removes during a run stops the run, before it loses
+    /// records or reads them twice. A change that keeps the total passes, such as one record
+    /// added and one removed, or a new order. A page without the total fails the read with
+    /// [`Error::Unreadable`].
+    #[must_use]
+    pub fn total(mut self, pointer: impl Into<Arc<str>>) -> Self {
+        self.total = Some(pointer.into());
+        self
+    }
 }
 
 impl Source for Rest {
     async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
-        let (read, page) = cursor.map_or(Ok((0, "")), on_page)?;
+        let (read, total, page) = cursor.map_or(Ok((0, None, "")), on_page)?;
         let kept = self
             .fetched
             .lock()
             .ok()
-            .and_then(|fetched| fetched.clone())
-            .filter(|fetched| fetched.page == page);
-        let fetched = if let Some(fetched) = kept {
-            fetched
-        } else {
-            let fetched = Arc::new(self.fetch(cursor, page).await?);
-            if let Ok(mut slot) = self.fetched.lock() {
-                *slot = Some(Arc::clone(&fetched));
-            }
-            fetched
+            .and_then(|mut slot| slot.take())
+            .filter(|fetched| fetched.page == page && fetched.read <= read);
+        let mut fetched = match kept {
+            Some(fetched) => fetched,
+            None => self.fetch(cursor, page).await?,
         };
-        let Fetched { records, next, .. } = &*fetched;
-        if read > records.len() {
+        if let (Some(before), Some(now)) = (total, fetched.total)
+            && before != now
+        {
             return Err(Error::SourceChanged {
-                change: format!(
-                    "its page had {read} records or more, and has {} records",
-                    records.len()
-                ),
+                change: format!("its API counted {before} records, and counts {now} now"),
             }
             .into());
         }
-        let length = records.len();
-        let records: Vec<Record> = records
-            .iter()
-            .skip(read)
+        let length = fetched.read + fetched.records.len();
+        if read > length {
+            return Err(Error::SourceChanged {
+                change: format!("its page had {read} records or more, and has {length} records"),
+            }
+            .into());
+        }
+        let records: Vec<Record> = fetched
+            .records
+            .by_ref()
+            .skip(read - fetched.read)
             .take(limit)
-            .cloned()
             .map(Record::new)
             .collect();
-        let read = read + records.len();
-
-        Ok(match next {
-            Some(next) if read == length => Records::new(records, format!("0 {next}"), false),
-            _ => Records::new(records, format!("{read} {page}"), read == length),
-        })
+        fetched.read = read + records.len();
+        let total = fetched.total.map_or_default(|total| format!("/{total}"));
+        let ended = fetched.read == length;
+        let read = match &fetched.next {
+            Some(next) if ended => Records::new(records, format!("0{total} {next}"), false),
+            _ => Records::new(records, format!("{}{total} {page}", fetched.read), ended),
+        };
+        if let Ok(mut slot) = self.fetched.lock() {
+            *slot = Some(fetched);
+        }
+        Ok(read)
     }
 }
 
@@ -888,7 +918,7 @@ impl Rest {
             (_, "") => self.request.clone(),
             (Pages::Link, url) => self.request.request(
                 self.request.method().clone(),
-                unrepeated(&self.request, url),
+                unrepeated(&self.request, url)?,
             ),
             (Pages::Number { query } | Pages::Cursor { query, .. }, page) => {
                 self.request.clone().query([(&**query, page)])
@@ -900,9 +930,17 @@ impl Rest {
             Pages::Cursor { next, .. } => Some(&**next),
             Pages::Link | Pages::Number { .. } => None,
         };
-        let RestPage { records, next } =
-            crate::rest::page(response.bytes(), &self.records, next_at)
-                .map_err(|error| not_records(&error, url))?;
+        let RestPage {
+            records,
+            next,
+            total,
+        } = crate::rest::page(
+            response.bytes(),
+            &self.records,
+            next_at,
+            self.total.as_deref(),
+        )
+        .map_err(|error| not_records(&error, url))?;
         let next = match &self.pages {
             Pages::Link => response
                 .header("link")
@@ -915,45 +953,70 @@ impl Rest {
         };
         Ok(Fetched {
             page: page.to_owned(),
-            records,
+            read: 0,
+            records: records.into_iter(),
             next,
+            total,
         })
     }
 }
 
-fn unrepeated(request: &PendingRequest, next: &str) -> String {
+fn unrepeated(request: &PendingRequest, next: &str) -> Result<String, Error> {
     let own = request
         .request(request.method().clone(), "http://localhost/")
         .url()
         .ok();
     let (Some(own), Ok(mut next)) = (own, Url::parse(next)) else {
-        return next.to_owned();
+        return Ok(next.to_owned());
     };
-    let mut own: Vec<&str> = own.query().unwrap_or_default().split('&').collect();
+    let mut own: Vec<_> = own.query_pairs().collect();
     let kept: Vec<&str> = next
         .query()
         .unwrap_or_default()
         .split('&')
-        .filter(|pair| {
+        .filter(|text| !text.is_empty())
+        .zip(next.query_pairs())
+        .filter(|(_, pair)| {
             own.iter()
                 .position(|own| own == pair)
                 .map(|at| own.swap_remove(at))
                 .is_none()
         })
+        .map(|(text, _)| text)
         .collect();
+    if let Some((name, _)) = next
+        .query_pairs()
+        .find(|(name, _)| own.iter().any(|(own, _)| own == name))
+    {
+        return Err(Error::Unreadable {
+            record: 0,
+            message: format!(
+                "the `Link` header names a next page of {} with other values of the query \
+                 parameter `{name}` than the request's `query`; give `{name}` in the URL of the \
+                 request, not in its `query`",
+                without_query(next.as_str())
+            ),
+        });
+    }
     let kept = kept.join("&");
     next.set_query(
         Some(&kept)
             .filter(|kept| !kept.is_empty())
             .map(String::as_str),
     );
-    next.into()
+    Ok(next.into())
 }
 
-fn on_page(cursor: &str) -> Result<(usize, &str), Error> {
+fn on_page(cursor: &str) -> Result<(usize, Option<u64>, &str), Error> {
     cursor
         .split_once(' ')
-        .and_then(|(read, page)| Some((read.parse().ok()?, page)))
+        .and_then(|(read, page)| {
+            let (read, total) = match read.split_once('/') {
+                Some((read, total)) => (read, Some(total.parse().ok()?)),
+                None => (read, None),
+            };
+            Some((read.parse().ok()?, total, page))
+        })
         .ok_or_else(|| Error::InvalidCursor {
             cursor: cursor.to_owned(),
         })
@@ -994,6 +1057,9 @@ fn not_records(error: &RestError, url: &str) -> Error {
         }
         RestError::NotAnObject { record } => {
             format!("the record {record} of the response of {url} isn't a JSON object")
+        }
+        RestError::NoTotal { at } => {
+            format!("the response of {url} has no whole number at \"{at}\", its total of records")
         }
     };
     Error::Unreadable { record: 0, message }
