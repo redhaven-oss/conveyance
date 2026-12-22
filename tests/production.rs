@@ -181,8 +181,10 @@ async fn two_runs_that_deadlock_on_the_same_rows_both_end_in_their_first_attempt
             }
             assert_eq!(customers().await?.len(), 2);
             let writes = writes.load(Ordering::SeqCst);
-            let deadlocks = usize::from(driver() != Driver::Sqlite);
-            assert_eq!(writes, 2 + deadlocks, "the database cancels one of the two");
+            // A cancelled run writes again, and can lock its first customer before the other run gets
+            // it. Then the two deadlock again.
+            let deadlocked = driver() != Driver::Sqlite;
+            assert_eq!(writes > 2, deadlocked, "{writes} writes of two batches");
             Ok(())
         })
         .await;
