@@ -94,7 +94,7 @@ impl Feed for ImportCustomers {
 ```
 
 - `NAME` is the feed's stored name. Each run keeps it, so a change of the name hides the feed's runs.
-- `input` gives the JSON that the input decodes from. By default, it is each value as a string, by its name. `Record::number` gives a number when the text is one, and the text otherwise, so the input's rules reject it.
+- `input` gives the JSON that the input decodes from. By default, it is each value as a string, by its name. `Record::number` gives a number when the text is one, and the text otherwise, so the input's rules reject it. `Record::number_in("Total", '.', ',', "€")` reads `1.200,50 €`: it takes the separator of the thousands, the separator of the decimals, and the currency. A value in another format rejects the record.
 - `key` gives the key of a valid input, such as its customer's ID. Of the rows of a batch with one key, `write` gets only the last, so one upsert writes each key once. By default, a row has no key, and `write` gets each row.
 - `write` gets the valid inputs of one batch, in the order of their records. It runs in the transaction that moves the checkpoint. So a batch that fails moves nothing, and a resume writes the same rows again.
 - `batch_size` is 500 by default.
@@ -422,7 +422,7 @@ A test without the tenancy package passes work that fails in production, such as
 - A `Rest` request can't have a parameter in its `query` that a `Link` URL changes, since the client can't remove it from the request. The read of such a page fails, and names the parameter. Give it in the request's URL.
 - A `Rest` checkpoint holds the next page's URL or cursor, as the API sent it.
 - A read of a file on an SFTP server connects again once, when its open of the file fails on the connection of an earlier read. A request that fails after the open, such as when the connection drops in the middle of a read, stops the run. The application's job retries the resume.
-- A `Csv` record is text. `Record::number` reads an integer or a decimal, and nothing else, such as `1,200` or `$12`. Map such a value in `input` yourself.
+- A `Csv` record is text. `Record::number` reads an integer or a decimal, and doesn't guess the format of `1,200` or `$12`. `Record::number_in` reads such a value in the format that you name, with its thousands in groups of three. Map any other value in `input` yourself, such as `1,20,000`, `12%`, or a column of several currencies.
 - A batch can hold two records of one key. One upsert of both fails on PostgreSQL with "ON CONFLICT DO UPDATE command cannot affect row a second time". Give the feed a `key`, as the example does, and `write` gets the last record of each key. Across batches, the later batch wins.
 - Two runs that write the same rows at the same time can deadlock on MySQL and MariaDB. The database stops one, and its attempt fails. The next resume goes on from its checkpoint. A queued job retries by itself.
 - Each run's staged records stay in `conveyance_staging` after the run is done, until a `prune`, unless the feed's `KEEPS_STAGING` is `false`.
