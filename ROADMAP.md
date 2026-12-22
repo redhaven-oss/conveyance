@@ -24,7 +24,7 @@ Three rules hold for each gap:
 | G-10 | A sync that deletes what its source no longer has. | Done, with the delete in the feed. |
 | G-11 | A change mark of a source beyond its length. | Done, with the time of last change, an `ETag`, or a hash. |
 | G-12 | A list of a feed's runs. | Open. |
-| G-13 | Metrics of runs. | Open. |
+| G-13 | Metrics of runs. | Done, with counters on events of `tracing`. |
 | G-14 | A dashboard of runs. | Open. |
 | G-15 | A callback per batch. | Open. |
 
@@ -121,9 +121,10 @@ Closed by the macro. What it can't do stays a limit of Conveyance.
 
 ### G-13: Metrics of runs
 
-- **What it has now.** The span `conveyance.run` holds the run's counts and its status at its end. Its events, such as `conveyance.batch`, `conveyance.retry`, and `conveyance.quarantine`, reach a subscriber of `tracing`. The `opentelemetry` layer of Laravel for Rust exports only the application's own events, so they don't reach an OpenTelemetry collector.
-- **Stays.** Conveyance depends on no OpenTelemetry crate. The exporter and its backend are the application's.
-- **Done when.** Counters of the records read, written, and rejected, of the runs done and failed, and of the retries and resumes, reach a collector from `tracing` alone, through the setup of Laravel for Rust. A test with a subscriber checks each counter. It needs a check first: that the metrics layer of `tracing-opentelemetry`, in that setup, takes the events of a library.
+- **Before.** The span `conveyance.run` holds the run's counts and its status at its end. Its events, such as `conveyance.batch`, `conveyance.retry`, and `conveyance.quarantine`, reach a subscriber of `tracing`. The `opentelemetry` layer of Laravel for Rust exports only the application's own events, so they don't reach an OpenTelemetry collector.
+- **Done.** `resume` emits `conveyance.count` events, whose fields are counters and the feed. `tests/traces.rs` checks each counter with a layer of its own: after a run, a failed attempt, an attempt that never ended its run, a cancelled transaction, and a resume of a done run. The check of the metrics layer passed, in a program outside this repository, with Laravel for Rust 0.4.0 and `tracing-opentelemetry` 0.34.0. An application's `logging.layer(..)` takes a `MetricsLayer`, which gets the events of a library at each level of the log channels, with Laravel's own exporter of spans and without it. The showcase's import, with the README's `main`, sent its counts to an OTLP endpoint over HTTP.
+- **Stays.** Conveyance depends on no OpenTelemetry crate. The exporter and its backend are the application's. A label for the tenant: it has many values, and is tenant data. An exact count after a crash between a commit and its event, which the run's row gives.
+- **Was done when.** Counters of the records read, written, and rejected, of the runs done and failed, and of the retries and resumes, reach a collector from `tracing` alone, through the setup of Laravel for Rust. A test with a subscriber checks each counter. It needs a check first: that the metrics layer of `tracing-opentelemetry`, in that setup, takes the events of a library.
 
 ### G-14: A dashboard of runs
 

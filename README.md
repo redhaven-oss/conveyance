@@ -333,7 +333,7 @@ A feed that needs no audit trail of its records sets `const KEEPS_STAGING: bool 
 
 ## Watching a run
 
-An application watches a run in five ways: its status, the route of its status, its quarantine, its traces, and its feed's `finish`.
+An application watches a run in six ways: its status, the route of its status, its quarantine, its traces, its metrics, and its feed's `finish`.
 
 `status::<F>(run)` reads the run's row in the work's tenant, and returns its `Status`, or `None` for a run of another tenant, another feed, or an unknown ID. It reads the tenant as `resume` does, before any SQL. It writes nothing, takes no lock, and never claims or resumes the run, so a request can poll a run that a queued job resumes:
 
@@ -357,6 +357,59 @@ The quarantine holds each record that the run rejected, with its errors, in `con
 Each `resume` is a `tracing` span, `conveyance.run`, with the run's `feed`, `run`, and `tenant`. At its end, the span has the run's `attempt`, `read`, `written`, `rejected`, and `status`: `done`, or `failed` with `otel.status_code` set to `error`. In it, the run emits an event for each committed batch, `conveyance.batch`, with the number of its first record and its counts; one for each record that went to the quarantine, `conveyance.quarantine`, at the `debug` level, with its number and the names of the fields with errors; one for the end of the run, `conveyance.done`; and one when the call goes on after a failed attempt, `conveyance.retry`, or after an attempt that never ended the run, as in a crash, `conveyance.resume`. When the database cancels a transaction of the run, as in a deadlock, and the run does it again, it emits `conveyance.cancelled`, with the checkpoint and the number of the retry. A batch that ran twice still has one `conveyance.batch`. No span or event holds a value of a record or an error's message, since both can quote tenant data. The doc of `resume` lists each field.
 
 Laravel for Rust sets up `tracing` itself, and its `opentelemetry` feature exports the spans, as its [tracing guide](https://laravel.com/rust/docs/tracing) says. Conveyance depends on no OpenTelemetry crate. The span of a run is a child of the span around it, such as the queued job's, and the framework's spans of the run's queries are its children. Laravel exports each span with its fields, so the totals of a run reach OpenTelemetry on the span. It exports the events of the application's own code, but not those of a crate from crates.io, such as Conveyance's: they go to the application's log channels, and not to OpenTelemetry. A subscriber of the application's own with a `tracing-opentelemetry` layer, in place of Laravel's exporter, gets them too.
+
+The metrics of the runs are counters on events of `tracing`, `conveyance.count`, in the form that the `MetricsLayer` of `tracing-opentelemetry` reads. They are at the `trace` level, so a log channel shows them only at that level. Laravel exports no metrics, so the application adds the layer, with an exporter of its own. The versions are those that Laravel for Rust 0.4 uses:
+
+```toml
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "metrics", "reqwest-blocking-client"] }
+opentelemetry_sdk = "0.33"
+tracing-opentelemetry = "0.34"
+tracing-subscriber = "0.3"
+```
+
+```rust
+use std::process::ExitCode;
+use std::sync::OnceLock;
+
+use opentelemetry_otlp::MetricExporter;
+use opentelemetry_sdk::metrics::SdkMeterProvider;
+use tracing_opentelemetry::MetricsLayer;
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::{LevelFilter, Targets};
+
+static METRICS: OnceLock<SdkMeterProvider> = OnceLock::new();
+
+fn main() -> ExitCode {
+    let code = app::configure()
+        .with_logging(|logging, _| {
+            let exporter = MetricExporter::builder().with_http().build();
+            let exporter = exporter.expect("the OTEL_* variables are valid");
+            let metrics = SdkMeterProvider::builder().with_periodic_exporter(exporter).build();
+            let conveyance = Targets::new().with_target("redhaven_conveyance", LevelFilter::TRACE);
+            logging.layer(MetricsLayer::new(metrics.clone()).with_filter(conveyance));
+            let _ = METRICS.set(metrics);
+        })
+        .run();
+    if let Some(metrics) = METRICS.get() {
+        let _ = metrics.shutdown();
+    }
+    code
+}
+```
+
+The filter needs the `trace` level: a higher one drops each count. The `shutdown` sends the last counts, which a command that ends before the next export would lose. The exporter reads the `OTEL_*` variables of the process. Laravel loads `.env` later, so a variable that only `.env` has needs a call of its own, such as `.with_endpoint(..)`.
+
+| Metric | Counts |
+| --- | --- |
+| `conveyance.records.read` | The records that a run read from its source, and staged. |
+| `conveyance.records.written` | The valid records of the committed batches. |
+| `conveyance.records.rejected` | The records that the committed batches put in the quarantine. |
+| `conveyance.runs.done` | The runs that ended. |
+| `conveyance.runs.retried` | The times that a call went on with a run whose last attempt failed. |
+| `conveyance.runs.resumed` | The times that a call went on with a run that an attempt never ended, as after a crash. |
+| `conveyance.attempts.failed` | The calls of `resume` that failed, not the runs. A run that fails twice and is then done counts twice here, and once in `conveyance.runs.done`. |
+
+Each has one label, `feed`, the feed's `NAME`. None has the run or the tenant, since each run and each tenant would be a series of its own, and a tenant's ID is tenant data. A count follows its commit, so a batch that the database cancelled, or that an earlier attempt committed, counts once, and a resume of a done run counts nothing. A worker that crashes right after a commit leaves that batch out. The counts of `status` are the exact ones.
 
 `StatusRoute` is a route of the status, for an application that polls a run from its frontend or another service. It is a service provider, and off until the application adds it, with a prefix and the middleware that authorizes it:
 
@@ -425,7 +478,7 @@ A test without the tenancy package passes work that fails in production, such as
 - `tests/production.rs`: eight workers resume one run at the same time, in the `production` environment.
 - `tests/tenants.rs` and `tests/no_tenancy.rs`: each scope, with a tenancy package and without one.
 - `tests/run_model.rs`: a Stateright model of a run, with crashes and errors at each step.
-- `tests/traces.rs`: the spans and events of a run, read with a layer of the test's own.
+- `tests/traces.rs`: the spans, events, and counters of a run, read with a layer of the test's own.
 - `tests/route.rs`: the route of a run's status, its middleware, and the shape of its JSON.
 - `tests/oracle/`: random imports in five scopes, from a CSV text or a table, with outages, on the test database.
 - `with-tenantry/` and `with-old-tenantry/`: Conveyance with Tenantry, and with Tenantry 0.12.0.

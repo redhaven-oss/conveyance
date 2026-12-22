@@ -374,6 +374,28 @@ pub async fn start<F: Feed>(_: &F) -> laravel::Result<Uuid> {
 /// - `conveyance.batch`, `first`, `records`, `written`, `rejected`: the run committed a batch.
 ///   `first` is the number of its first record, and the counts are the batch's.
 /// - `conveyance.done`, `read`, `written`, `rejected`: the call ended the run.
+/// - `conveyance.count`, at the `trace` level, with counters and `feed`: see below.
+///
+/// # Metrics
+///
+/// A `conveyance.count` holds only counters and `feed`. Each counter is a field whose name starts
+/// with `monotonic_counter.`, as the `MetricsLayer` of `tracing-opentelemetry` reads it. The layer
+/// makes the rest of the name a metric, and `feed` its label. No counter has the run or the tenant,
+/// since each would be a series of its own.
+///
+/// - `conveyance.records.read`: records that a read staged.
+/// - `conveyance.records.written`: valid records of the committed batches.
+/// - `conveyance.records.rejected`: records that the committed batches put in the quarantine.
+/// - `conveyance.runs.done`: runs that ended.
+/// - `conveyance.runs.retried`: the `conveyance.retry` events.
+/// - `conveyance.runs.resumed`: the `conveyance.resume` events.
+/// - `conveyance.attempts.failed`: calls whose span has the status `failed`. A run that fails
+///   twice counts twice. A call that [`OtherVersion`] refuses counts too.
+///
+/// A count follows its commit, so a step that the database cancelled, or that another worker did,
+/// counts nothing. A worker that crashes between the two leaves that step out of the metrics. In a
+/// transaction of the caller, a count comes before the caller's commit. The run's row has the exact
+/// counts.
 #[tracing::instrument(
     name = "conveyance.run",
     skip_all,
@@ -417,6 +439,11 @@ pub async fn resume<F: Feed>(feed: &F, id: Uuid) -> laravel::Result<Report> {
         Err(error) => {
             span.record("status", "failed");
             span.record("otel.status_code", "error");
+            tracing::trace!(
+                name: "conveyance.count",
+                feed = F::NAME,
+                monotonic_counter.conveyance.attempts.failed = 1,
+            );
             fail::<F>(&tenant, id, &error).await?;
             Err(error)
         }
@@ -688,7 +715,7 @@ async fn claim<F: Feed>(tenant: &Tenant, id: Uuid) -> laravel::Result<Progress> 
         .use_write_connection()
         .first()
         .await?;
-    db::table(RUNS)
+    let claimed = db::table(RUNS)
         .filter(of_the_run::<F>(tenant, id) & col("status").ne("done"))
         .update(values! {
             status: "running",
@@ -698,18 +725,33 @@ async fn claim<F: Feed>(tenant: &Tenant, id: Uuid) -> laravel::Result<Progress> 
         .await?;
     let progress = reread::<F>(tenant, id).await?;
     match before.as_ref().map(|(status,)| status.as_str()) {
-        Some("failed") => tracing::info!(
-            name: "conveyance.retry",
-            attempt = progress.attempts,
-            applied = progress.applied,
-            "a run goes on after its last attempt failed"
-        ),
-        Some("running") => tracing::info!(
-            name: "conveyance.resume",
-            attempt = progress.attempts,
-            applied = progress.applied,
-            "a run goes on after an attempt that never ended it"
-        ),
+        _ if claimed == 0 => {}
+        Some("failed") => {
+            tracing::info!(
+                name: "conveyance.retry",
+                attempt = progress.attempts,
+                applied = progress.applied,
+                "a run goes on after its last attempt failed"
+            );
+            tracing::trace!(
+                name: "conveyance.count",
+                feed = F::NAME,
+                monotonic_counter.conveyance.runs.retried = 1,
+            );
+        }
+        Some("running") => {
+            tracing::info!(
+                name: "conveyance.resume",
+                attempt = progress.attempts,
+                applied = progress.applied,
+                "a run goes on after an attempt that never ended it"
+            );
+            tracing::trace!(
+                name: "conveyance.count",
+                feed = F::NAME,
+                monotonic_counter.conveyance.runs.resumed = 1,
+            );
+        }
         _ => {}
     }
     Ok(progress)
@@ -782,10 +824,23 @@ async fn advance<F: Feed>(
             }
         };
         progress = match moved {
-            Some(moved) => moved,
+            Some(moved) => {
+                counted(F::NAME, &progress, &moved);
+                moved
+            }
             None => reread::<F>(tenant, id).await?,
         };
     }
+}
+
+fn counted(feed: &str, before: &Progress, after: &Progress) {
+    tracing::trace!(
+        name: "conveyance.count",
+        feed,
+        monotonic_counter.conveyance.records.read = after.fetched - before.fetched,
+        monotonic_counter.conveyance.records.written = after.written - before.written,
+        monotonic_counter.conveyance.records.rejected = after.rejected - before.rejected,
+    );
 }
 
 fn cancelled(error: &laravel::Error) -> bool {
@@ -1092,6 +1147,11 @@ async fn finish<F: Feed>(
             written = progress.written,
             rejected = progress.rejected,
             "a run is done"
+        );
+        tracing::trace!(
+            name: "conveyance.count",
+            feed = F::NAME,
+            monotonic_counter.conveyance.runs.done = 1,
         );
     }
 
