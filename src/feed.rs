@@ -108,7 +108,7 @@ pub trait Feed: Send + Sync + 'static {
     type Input: Input;
 
     /// The source of a run. Each resume calls it once, and reads it for each batch. So a source
-    /// can keep what its reads share, such as the copy of a file on a disk.
+    /// can keep what its reads share, such as the signed URL of a file on a disk.
     fn source(&self) -> Self::Source;
 
     /// The JSON that a record's input decodes from. By default, it is [`Record::to_json`]: each

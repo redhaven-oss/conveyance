@@ -345,6 +345,23 @@ async fn a_resume_after_a_file_on_an_sftp_server_changed_stops_the_run() -> lara
 }
 
 #[laravel::test(app = common::create)]
+async fn a_first_read_waits_until_no_change_can_keep_the_time_of_a_file_on_an_sftp_server()
+-> laravel::Result<()> {
+    let served = Served::start().await;
+    let changed = UNIX_EPOCH.elapsed()?.as_secs();
+    served.write("customers.csv", CUSTOMERS, changed);
+    let source = Csv::sftp(&served.sftp(), "customers.csv");
+
+    let (read, ()) = tokio::join!(source.read(None, 1), async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        served.write("customers.csv", &CUSTOMERS.replace("Ada", "Eva"), changed);
+    });
+
+    assert_eq!(read?.records[0].get("Name"), Some("Eva Lovelace"));
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
 async fn a_failed_read_on_an_sftp_server_stops_the_run_and_a_resume_reads_on() -> laravel::Result<()>
 {
     let served = Served::start().await;

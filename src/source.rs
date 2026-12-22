@@ -1,18 +1,18 @@
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use laravel::config::filesystems::LocalDisk;
 use laravel::db::{self, Decode, FromRow, Row, col};
 use laravel::http::client::reqwest::Url;
-use laravel::http::client::{self, Error as ClientError, PendingRequest};
+use laravel::http::client::{self, Error as ClientError, PendingRequest, StreamedResponse};
 use laravel::numeric::Decimal;
-use laravel::storage::{Disk, NotFound};
+use laravel::storage::{Disk, NotFound, ReadFile};
 use laravel::str::Uuid;
 use laravel::stream::{BoxStream, StreamExt};
 use laravel::time::Timestamp;
 use laravel::time::civil::{Date, DateTime, Time};
+use tokio::io::AsyncWriteExt as _;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
@@ -34,7 +34,8 @@ use crate::xlsx::{Error as XlsxError, Page as Sheet};
 ///
 /// A source gives the same records from a cursor until a run stages them. A record that changes
 /// before that is lost, or read twice. [`Csv`], [`Xlsx`], and [`Parquet`] fail a read with
-/// [`Error::SourceChanged`] when the length of their file changed, or its time of last change.
+/// [`Error::SourceChanged`] when the length of their file changed, or its time of last change, or
+/// the hash of a text or bytes in memory.
 ///
 /// A resume takes the feed's source once, and reads it for each batch.
 ///
@@ -126,8 +127,11 @@ impl Records {
 ///
 /// Each record names its values by the header row. Its cursor is the byte position after the
 /// last record read, and the length of the text. The cursor of a file also holds its time of last
-/// change. A file whose length or time differs from the cursor's fails the read with
-/// [`Error::SourceChanged`].
+/// change, and the cursor of a text in memory a hash of the text. A source that differs from its
+/// cursor fails the read with [`Error::SourceChanged`].
+///
+/// The first read of a file that changed in the last day waits, until a later change of the file
+/// gets another time: 20 milliseconds, or 1.1 seconds for a time in whole seconds.
 ///
 /// ```
 /// use redhaven_conveyance::Csv;
@@ -151,7 +155,8 @@ impl Clone for Csv {
 }
 
 impl Csv {
-    /// The CSV file at `path`. Each read opens the file again, and checks its time of last change.
+    /// The CSV file at `path`. Each read opens the file again, and checks its time of last change
+    /// before and after.
     pub fn file(path: impl Into<PathBuf>) -> Self {
         Self::at(Place::File(path.into()))
     }
@@ -161,9 +166,13 @@ impl Csv {
     /// A resume of a file on an S3 or Laravel Cloud disk signs a URL of the file once, for a day,
     /// and each read asks for the bytes from the checkpoint, and for those that the file's parser
     /// needs. A read after the file changed during the resume fails with [`Error::Unreadable`]. A
-    /// resume of a file on a local disk copies it to a temporary file once, and reads the copy. A
-    /// clone of the source has neither yet. The cursor holds the file's time of last change, as
-    /// the disk reports it.
+    /// read whose URL is refused, as after it expired, signs a new one once. A clone of the source
+    /// has no URL yet. The cursor holds the file's time of last change, as the disk reports it, and
+    /// a hash of its `ETag`.
+    ///
+    /// A file on a local disk is read in place. A read after the file changed fails with
+    /// [`Error::SourceChanged`]. A file that only the fallback of a read-through disk has is copied
+    /// to a temporary file once, when the disk's primary is local and doesn't get the file.
     pub fn disk(disk: impl Into<Arc<str>>, path: impl Into<Arc<str>>) -> Self {
         Self::at(Place::Disk(Stored::on(disk.into(), path.into())))
     }
@@ -177,9 +186,10 @@ impl Csv {
         Self::at(Place::Sftp(Remote::on(server.clone(), path.into())))
     }
 
-    /// A CSV text in memory.
+    /// A CSV text in memory. The source hashes the text once, here.
     pub fn text(text: impl Into<Arc<str>>) -> Self {
-        Self::at(Place::Memory(text.into()))
+        let text = text.into();
+        Self::at(Place::Memory(hashed("", text.as_bytes()), text))
     }
 
     fn at(text: Place<Arc<str>>) -> Self {
@@ -234,7 +244,7 @@ impl Source for Csv {
             *headers = Some(Arc::new(page.headers.clone()));
         }
 
-        Ok(marked(records(page), mark))
+        self.text.marked(records(page), &mark).await
     }
 }
 
@@ -304,8 +314,8 @@ fn refused(error: CsvError) -> Error {
 /// Each record names its values by the header row: the first row of the sheet with a value. A row
 /// without a value is no record. Each value is the text of its cell: a number as its shortest
 /// decimal, a date as ISO 8601, a formula as the value that the file stores for it. Its cursor is
-/// the row after the last record read, the length of the file, and its time of last change. A
-/// file whose length or time differs from the cursor's fails the read with
+/// the row after the last record read, the length of the file, and its time of last change, or a
+/// hash of a workbook in memory. A source that differs from its cursor fails the read with
 /// [`Error::SourceChanged`].
 ///
 /// ```
@@ -349,9 +359,13 @@ impl Xlsx {
     /// A resume of a file on an S3 or Laravel Cloud disk signs a URL of the file once, for a day,
     /// and each read asks for the bytes from the checkpoint, and for those that the file's parser
     /// needs. A read after the file changed during the resume fails with [`Error::Unreadable`]. A
-    /// resume of a file on a local disk copies it to a temporary file once, and reads the copy. A
-    /// clone of the source has neither yet. The cursor holds the file's time of last change, as
-    /// the disk reports it.
+    /// read whose URL is refused, as after it expired, signs a new one once. A clone of the source
+    /// has no URL yet. The cursor holds the file's time of last change, as the disk reports it, and
+    /// a hash of its `ETag`.
+    ///
+    /// A file on a local disk is read in place. A read after the file changed fails with
+    /// [`Error::SourceChanged`]. A file that only the fallback of a read-through disk has is copied
+    /// to a temporary file once, when the disk's primary is local and doesn't get the file.
     pub fn disk(disk: impl Into<Arc<str>>, path: impl Into<Arc<str>>) -> Self {
         Self {
             workbook: Place::Disk(Stored::on(disk.into(), path.into())),
@@ -372,10 +386,11 @@ impl Xlsx {
         }
     }
 
-    /// The first sheet of an XLSX workbook in memory.
+    /// The first sheet of an XLSX workbook in memory. The source hashes the bytes once, here.
     pub fn bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
+        let bytes = bytes.into();
         Self {
-            workbook: Place::Memory(bytes.into()),
+            workbook: Place::Memory(hashed("", &bytes), bytes),
             sheet: None,
             parked: Parked::default(),
         }
@@ -425,7 +440,7 @@ impl Source for Xlsx {
             self.parked.park(page.next, requests);
         }
 
-        Ok(marked(sheet_records(page), mark))
+        self.workbook.marked(sheet_records(page), &mark).await
     }
 }
 
@@ -560,9 +575,10 @@ fn unreadable(error: XlsxError) -> Error {
 /// Each record names its values by the file's columns. Each value is the text of its column's
 /// value: a number as its decimal, a decimal with its scale, a date, a time, and a timestamp as
 /// ISO 8601, bytes as base64, a list, a map, or a struct as its JSON text, and a null as an empty
-/// value. Its cursor is the row group and the row after the last record read, and the length of
-/// the file, and its time of last change. A read decodes only the row groups of its records. A file
-/// whose length or time differs from the cursor's fails the read with [`Error::SourceChanged`].
+/// value. Its cursor is the row group and the row after the last record read, the length of the
+/// file, and its time of last change, or a hash of a file in memory. A read decodes only the row
+/// groups of its records. A source that differs from its cursor fails the read with
+/// [`Error::SourceChanged`].
 ///
 /// ```
 /// use redhaven_conveyance::Parquet;
@@ -600,9 +616,13 @@ impl Parquet {
     /// A resume of a file on an S3 or Laravel Cloud disk signs a URL of the file once, for a day,
     /// and each read asks for the bytes from the checkpoint, and for those that the file's parser
     /// needs. A read after the file changed during the resume fails with [`Error::Unreadable`]. A
-    /// resume of a file on a local disk copies it to a temporary file once, and reads the copy. A
-    /// clone of the source has neither yet. The cursor holds the file's time of last change, as
-    /// the disk reports it.
+    /// read whose URL is refused, as after it expired, signs a new one once. A clone of the source
+    /// has no URL yet. The cursor holds the file's time of last change, as the disk reports it, and
+    /// a hash of its `ETag`.
+    ///
+    /// A file on a local disk is read in place. A read after the file changed fails with
+    /// [`Error::SourceChanged`]. A file that only the fallback of a read-through disk has is copied
+    /// to a temporary file once, when the disk's primary is local and doesn't get the file.
     pub fn disk(disk: impl Into<Arc<str>>, path: impl Into<Arc<str>>) -> Self {
         Self {
             file: Place::Disk(Stored::on(disk.into(), path.into())),
@@ -621,10 +641,11 @@ impl Parquet {
         }
     }
 
-    /// A Parquet file in memory.
+    /// A Parquet file in memory. The source hashes the bytes once, here.
     pub fn bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
+        let bytes = bytes.into();
         Self {
-            file: Place::Memory(bytes.into()),
+            file: Place::Memory(hashed("", &bytes), bytes),
             parked: Parked::default(),
         }
     }
@@ -663,7 +684,7 @@ impl Source for Parquet {
             self.parked.park(page.next, requests);
         }
 
-        Ok(marked(group_records(page), mark))
+        self.file.marked(group_records(page), &mark).await
     }
 }
 
@@ -1202,7 +1223,7 @@ fn shown<T: Decode + std::fmt::Display>(row: &Row, at: usize) -> Option<String> 
 #[derive(Clone, Debug)]
 enum Place<M> {
     File(PathBuf),
-    Memory(M),
+    Memory(Arc<str>, M),
     Disk(Stored),
     Sftp(Remote),
 }
@@ -1221,26 +1242,46 @@ impl<M: Clone> Place<M> {
     async fn local<'a>(
         &self,
         cursor: Option<&'a str>,
-    ) -> laravel::Result<(Local<M>, Option<&'a str>, Option<Arc<str>>)> {
+    ) -> laravel::Result<(Local<M>, Option<&'a str>, Arc<str>)> {
+        let (file, mark) = self.open().await?;
+        let Some(cursor) = cursor else {
+            let Some(tick) = unsettled(&mark) else {
+                return Ok((file, None, mark));
+            };
+            tokio::time::sleep(tick).await;
+            let (file, now) = self.open().await?;
+            same(&mark, &now)?;
+            return Ok((file, None, now));
+        };
+        let cursor = unmarked(cursor, &mark)?;
+        Ok((file, Some(cursor), mark))
+    }
+
+    async fn open(&self) -> laravel::Result<(Local<M>, Arc<str>)> {
         match self {
             Self::File(path) => {
                 let changed = std::fs::metadata(path).and_then(|file| file.modified());
-                let mark = mark(changed.ok());
-                let cursor = cursor.map(|cursor| unmarked(cursor, &mark)).transpose()?;
-                Ok((Local::File(path.clone()), cursor, Some(mark)))
+                Ok((Local::File(path.clone()), mark(changed.ok())))
             }
-            Self::Memory(memory) => Ok((Local::Memory(memory.clone()), cursor, None)),
-            Self::Disk(stored) => {
-                let (file, mark) = stored.open().await?;
-                let cursor = cursor.map(|cursor| unmarked(cursor, &mark)).transpose()?;
-                Ok((file, cursor, Some(mark)))
-            }
+            Self::Memory(mark, memory) => Ok((Local::Memory(memory.clone()), Arc::clone(mark))),
+            Self::Disk(stored) => stored.open().await,
             Self::Sftp(remote) => {
                 let (file, mark) = remote.open().await?;
-                let cursor = cursor.map(|cursor| unmarked(cursor, &mark)).transpose()?;
-                Ok((Local::Remote(Box::new(file)), cursor, Some(mark)))
+                Ok((Local::Remote(Box::new(file)), mark))
             }
         }
+    }
+
+    async fn marked(&self, read: Records, mark: &str) -> laravel::Result<Records> {
+        if !matches!(self, Self::Sftp(_)) {
+            let (_, now) = self.open().await?;
+            same(mark, &now)?;
+        }
+        Ok(Records {
+            records: read.records,
+            cursor: format!("{}@{mark}", read.cursor),
+            end: read.end,
+        })
     }
 }
 
@@ -1253,19 +1294,21 @@ struct Stored {
 
 #[derive(Debug)]
 enum Kept {
+    InPlace(PathBuf),
     Copy(Copy),
-    Signed(Signed),
+    Signed(Arc<Signed>),
 }
 
 #[derive(Debug)]
 struct Copy {
-    path: PathBuf,
+    path: tempfile::TempPath,
     mark: Arc<str>,
-    _directory: tempfile::TempDir,
 }
 
 struct Signed {
-    url: String,
+    disk: Disk,
+    path: Arc<str>,
+    url: Mutex<String>,
     size: u64,
     etag: Option<String>,
     mark: Arc<str>,
@@ -1282,6 +1325,8 @@ impl std::fmt::Debug for Signed {
 }
 
 const SIGNED_FOR: Duration = Duration::from_hours(24);
+
+const REFUSED: [u16; 3] = [400, 401, 403];
 
 impl Clone for Stored {
     fn clone(&self) -> Self {
@@ -1304,10 +1349,19 @@ impl Stored {
             kept
         } else {
             let disk = laravel::storage::disk(&self.disk)?;
-            let kept = Arc::new(if disk.path(&self.path)?.is_some() {
-                Kept::Copy(self.copy(&disk).await?)
+            let kept = Arc::new(if let Some(path) = disk.path(&self.path)? {
+                let file = disk.read_stream(&self.path).await;
+                let file = file.map_err(|error| match error.downcast_ref::<NotFound>() {
+                    Some(_) => self.missing(),
+                    None => error,
+                })?;
+                if path.is_file() {
+                    Kept::InPlace(path)
+                } else {
+                    Kept::Copy(copy(file).await?)
+                }
             } else {
-                Kept::Signed(self.sign(&disk).await?)
+                Kept::Signed(Arc::new(self.sign(disk).await?))
             });
             if let Ok(mut slot) = self.kept.lock() {
                 *slot = Some(Arc::clone(&kept));
@@ -1315,7 +1369,20 @@ impl Stored {
             kept
         };
         Ok(match &*kept {
-            Kept::Copy(copy) => (Local::File(copy.path.clone()), Arc::clone(&copy.mark)),
+            Kept::InPlace(path) => match std::fs::metadata(path) {
+                Ok(file) => (Local::File(path.clone()), mark(file.modified().ok())),
+                Err(error) => {
+                    return Err(Error::Unreadable {
+                        record: 0,
+                        message: format!(
+                            "the disk \"{}\" can't read \"{}\": {error}",
+                            self.disk, self.path
+                        ),
+                    }
+                    .into());
+                }
+            },
+            Kept::Copy(copy) => (Local::File(copy.path.to_path_buf()), Arc::clone(&copy.mark)),
             Kept::Signed(signed) => (
                 Local::Remote(Box::new(Ranged::of(signed))),
                 Arc::clone(&signed.mark),
@@ -1323,26 +1390,7 @@ impl Stored {
         })
     }
 
-    async fn copy(&self, disk: &Disk) -> laravel::Result<Copy> {
-        let file = disk.read_stream(&self.path).await.map_err(|error| {
-            match error.downcast_ref::<NotFound>() {
-                Some(_) => self.missing(),
-                None => error,
-            }
-        })?;
-        let mark = mark(file.metadata.last_modified);
-        let directory = tempfile::tempdir()?;
-        laravel::storage::build(LocalDisk::new(directory.path()))?
-            .write_stream("copy", file.stream)
-            .await?;
-        Ok(Copy {
-            path: directory.path().join("copy"),
-            mark,
-            _directory: directory,
-        })
-    }
-
-    async fn sign(&self, disk: &Disk) -> laravel::Result<Signed> {
+    async fn sign(&self, disk: Disk) -> laravel::Result<Signed> {
         let url = disk.temporary_url(&self.path, SIGNED_FOR).await?;
         let probe = client::get(&url)
             .header("range", "bytes=0-0")
@@ -1371,11 +1419,18 @@ impl Stored {
             .and_then(|date| chrono::DateTime::parse_from_rfc2822(date).ok())
             .and_then(|date| u64::try_from(date.timestamp()).ok())
             .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds));
+        let etag = probe.header("etag").map(str::to_owned);
+        let changed = mark(changed);
         Ok(Signed {
-            url,
+            disk,
+            path: Arc::clone(&self.path),
+            url: Mutex::new(url),
             size,
-            etag: probe.header("etag").map(str::to_owned),
-            mark: mark(changed),
+            mark: match &etag {
+                Some(etag) => hashed(&changed, etag.as_bytes()),
+                None => changed,
+            },
+            etag,
         })
     }
 
@@ -1388,10 +1443,32 @@ impl Stored {
     }
 }
 
+async fn copy(mut file: ReadFile) -> laravel::Result<Copy> {
+    let (copy, path) = tempfile::NamedTempFile::new()?.into_parts();
+    let mut copy = tokio::fs::File::from_std(copy);
+    let mut content = HASH_OF_NOTHING;
+    while let Some(chunk) = file.stream.next().await {
+        let chunk = chunk?;
+        content = hash(content, &chunk);
+        copy.write_all(&chunk).await?;
+    }
+    copy.flush().await?;
+    Ok(Copy {
+        path,
+        mark: format!("{}#{content:016x}", mark(file.metadata.last_modified)).into(),
+    })
+}
+
+impl Signed {
+    async fn renew(&self) -> laravel::Result<()> {
+        let url = self.disk.temporary_url(&self.path, SIGNED_FOR).await?;
+        *self.url.lock().unwrap_or_else(PoisonError::into_inner) = url;
+        Ok(())
+    }
+}
+
 struct Ranged {
-    url: String,
-    size: u64,
-    etag: Option<String>,
+    signed: Arc<Signed>,
     position: u64,
     body: Option<Body>,
     runtime: Handle,
@@ -1403,28 +1480,37 @@ struct Body {
 }
 
 impl Ranged {
-    fn of(signed: &Signed) -> Self {
+    fn of(signed: &Arc<Signed>) -> Self {
         Self {
-            url: signed.url.clone(),
-            size: signed.size,
-            etag: signed.etag.clone(),
+            signed: Arc::clone(signed),
             position: 0,
             body: None,
             runtime: Handle::current(),
         }
     }
 
-    fn body(&self) -> io::Result<Body> {
-        let mut request = client::get(&self.url)
+    fn ask(&self) -> io::Result<StreamedResponse> {
+        let url = self.signed.url.lock();
+        let url = url.unwrap_or_else(PoisonError::into_inner).clone();
+        let mut request = client::get(&url)
             .header("range", format!("bytes={}-", self.position))
             .redact_url();
-        if let Some(etag) = &self.etag {
+        if let Some(etag) = &self.signed.etag {
             request = request.header("if-match", etag);
         }
-        let response = self
-            .runtime
+        self.runtime
             .block_on(request.stream())
-            .map_err(io::Error::other)?;
+            .map_err(io::Error::other)
+    }
+
+    fn body(&self) -> io::Result<Body> {
+        let mut response = self.ask()?;
+        if REFUSED.contains(&response.status().as_u16()) {
+            self.runtime
+                .block_on(self.signed.renew())
+                .map_err(io::Error::other)?;
+            response = self.ask()?;
+        }
         match response.status().as_u16() {
             206 => Ok(Body {
                 chunks: response.chunks().boxed(),
@@ -1444,7 +1530,7 @@ impl Ranged {
 
 impl Read for Ranged {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if buffer.is_empty() || self.position >= self.size {
+        if buffer.is_empty() || self.position >= self.signed.size {
             return Ok(0);
         }
         let mut retried = false;
@@ -1488,7 +1574,7 @@ impl Seek for Ranged {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         let position = match to {
             SeekFrom::Start(position) => Some(position),
-            SeekFrom::End(offset) => self.size.checked_add_signed(offset),
+            SeekFrom::End(offset) => self.signed.size.checked_add_signed(offset),
             SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
         }
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a seek before the file"))?;
@@ -1507,20 +1593,64 @@ fn mark(changed: Option<SystemTime>) -> Arc<str> {
         .into()
 }
 
+const HASH_OF_NOTHING: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn hash(before: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(before, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+fn hashed(changed: &str, content: &[u8]) -> Arc<str> {
+    format!("{changed}#{:016x}", hash(HASH_OF_NOTHING, content)).into()
+}
+
+const SETTLED_AFTER: Duration = Duration::from_hours(24);
+
+const TICK: Duration = Duration::from_millis(20);
+
+const TICK_IN_SECONDS: Duration = Duration::from_millis(1_100);
+
+fn unsettled(mark: &str) -> Option<Duration> {
+    let changed = Duration::from_nanos(mark.parse().ok()?);
+    let settled = SystemTime::now()
+        .duration_since(UNIX_EPOCH + changed + SETTLED_AFTER)
+        .is_ok();
+    let tick = match changed.subsec_nanos() {
+        0 => TICK_IN_SECONDS,
+        _ => TICK,
+    };
+    (!settled).then_some(tick)
+}
+
 fn unmarked<'a>(cursor: &'a str, now: &str) -> Result<&'a str, Error> {
-    let (cursor, mark) = cursor
-        .rsplit_once('@')
-        .ok_or_else(|| Error::InvalidCursor {
+    let in_memory = now.starts_with('#');
+    match cursor.rsplit_once('@') {
+        Some((cursor, mark)) if mark.starts_with('#') == in_memory => {
+            same(mark, now).map(|()| cursor)
+        }
+        None if in_memory => Ok(cursor),
+        _ => Err(Error::InvalidCursor {
             cursor: cursor.to_owned(),
-        })?;
-    if mark != now {
-        return Err(Error::SourceChanged {
-            change: format!(
-                "its time of last change was {mark}, and is {now}, in nanoseconds since 1970"
-            ),
-        });
+        }),
     }
-    Ok(cursor)
+}
+
+fn same(mark: &str, now: &str) -> Result<(), Error> {
+    let (changed, content) = mark.split_once('#').unwrap_or((mark, ""));
+    let (changed_now, content_now) = now.split_once('#').unwrap_or((now, ""));
+    let change = if changed != changed_now {
+        format!(
+            "its time of last change was {changed}, and is {changed_now}, in nanoseconds since 1970"
+        )
+    } else if !content.is_empty() && content != content_now {
+        format!(
+            "the hash of its content, or of its `ETag`, was {content}, and is \"{content_now}\""
+        )
+    } else {
+        return Ok(());
+    };
+    Err(Error::SourceChanged { change })
 }
 
 /// An SFTP server, with its host key and the login of its user. A source reads its file from it,
@@ -1718,58 +1848,114 @@ fn buffered(file: Box<dyn Seekable>) -> BufReader<Box<dyn Seekable>> {
     BufReader::with_capacity(BYTES_PER_REMOTE_READ, file)
 }
 
-fn marked(records: Records, mark: Option<Arc<str>>) -> Records {
-    match mark {
-        Some(mark) => Records {
-            records: records.records,
-            cursor: format!("{}@{mark}", records.cursor),
-            end: records.end,
-        },
-        None => records,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn the_cursor_of_a_copy_ends_with_its_mark() {
-        let read = marked(
-            Records::new(vec![Record::new([("a", "1")])], "12/40".into(), true),
-            Some("1734630000123456789".into()),
-        );
-
-        assert_eq!(read.cursor, "12/40@1734630000123456789");
-        assert_eq!(read.records, [Record::new([("a", "1")])]);
-        assert!(read.end);
-        assert_eq!(
-            unmarked(&read.cursor, "1734630000123456789").ok(),
-            Some("12/40")
-        );
-        assert_eq!(unmarked("12/40@-", "-").ok(), Some("12/40"));
+    fn a_cursor_with_the_mark_of_its_source_is_the_cursor_before_the_mark() {
+        for (cursor, now) in [
+            ("12/40@1734630000123456789", "1734630000123456789"),
+            ("12/40@-", "-"),
+            ("12/40@5#af63dc4c8601ec8c", "5#af63dc4c8601ec8c"),
+            ("12/40@#af63dc4c8601ec8c", "#af63dc4c8601ec8c"),
+        ] {
+            assert_eq!(unmarked(cursor, now).ok(), Some("12/40"), "{cursor}");
+        }
         assert_eq!(unmarked("a@b@5", "5").ok(), Some("a@b"));
     }
 
     #[test]
-    fn a_cursor_without_a_mark_is_kept_as_it_is() {
-        let read = marked(Records::new(Vec::new(), "12/40".into(), false), None);
-
-        assert_eq!(read.cursor, "12/40");
-        assert!(!read.end);
+    fn a_cursor_of_0_2_7_is_checked_by_the_time_or_nothing_beside_the_length() {
+        assert_eq!(
+            unmarked("12/40@5", "5#af63dc4c8601ec8c").ok(),
+            Some("12/40")
+        );
+        assert_eq!(unmarked("12/40", "#af63dc4c8601ec8c").ok(), Some("12/40"));
+        assert!(
+            matches!(
+                unmarked("12/40@5", "6#af63dc4c8601ec8c"),
+                Err(Error::SourceChanged { .. })
+            ),
+            "a file on S3 with another time"
+        );
     }
 
     #[test]
-    fn a_copy_of_another_mark_is_a_change_of_the_source() {
-        let error = unmarked("12/40@5", "6").unwrap_err();
+    fn a_mark_that_another_kind_of_source_wrote_is_an_invalid_cursor() {
+        for (cursor, now) in [
+            ("12/40", "6"),
+            ("12/40@5", "#af63dc4c8601ec8c"),
+            ("12/40@#af63dc4c8601ec8c", "5"),
+        ] {
+            assert!(
+                matches!(unmarked(cursor, now), Err(Error::InvalidCursor { cursor: named }) if named == cursor),
+                "{cursor}"
+            );
+        }
+    }
 
-        assert!(
-            matches!(&error, Error::SourceChanged { change } if change == "its time of last change was 5, and is 6, in nanoseconds since 1970"),
-            "{error:?}"
+    #[test]
+    fn another_time_or_another_hash_is_a_change_of_the_source() {
+        for (mark, now, expected) in [
+            (
+                "5",
+                "6",
+                "its time of last change was 5, and is 6, in nanoseconds since 1970",
+            ),
+            (
+                "5#a",
+                "6#a",
+                "its time of last change was 5, and is 6, in nanoseconds since 1970",
+            ),
+            (
+                "5#a",
+                "5#b",
+                "the hash of its content, or of its `ETag`, was a, and is \"b\"",
+            ),
+            (
+                "5#a",
+                "5",
+                "the hash of its content, or of its `ETag`, was a, and is \"\"",
+            ),
+        ] {
+            let error = same(mark, now).unwrap_err();
+            assert!(
+                matches!(&error, Error::SourceChanged { change } if change == expected),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_hash_of_a_content_is_its_64_bit_fnv_1a_hash() {
+        assert_eq!(&*hashed("", b""), "#cbf29ce484222325");
+        assert_eq!(&*hashed("5", b"a"), "5#af63dc4c8601ec8c");
+        assert_eq!(
+            hash(hash(HASH_OF_NOTHING, b"foo"), b"bar"),
+            0x8594_4171_f739_67e8
         );
-        assert!(
-            matches!(unmarked("12/40", "6"), Err(Error::InvalidCursor { cursor }) if cursor == "12/40"),
-        );
+    }
+
+    #[test]
+    fn a_file_that_changed_in_the_last_day_settles_after_a_tick_of_its_clock() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let hour = Duration::from_hours(1);
+        let ago = |hours: u32| now.checked_sub(hours * hour).unwrap();
+        let at = |since: Duration, nanos: u32| format!("{}{nanos:09}", since.as_secs());
+
+        for since in [now, ago(23), now + hour] {
+            assert_eq!(unsettled(&at(since, 0)), Some(TICK_IN_SECONDS));
+            assert_eq!(unsettled(&at(since, 1)), Some(TICK));
+        }
+        assert_eq!(unsettled(&at(ago(25), 1)), None);
+        for other in [
+            "-",
+            "#af63dc4c8601ec8c",
+            "1734630000123456789#af63dc4c8601ec8c",
+        ] {
+            assert_eq!(unsettled(other), None, "{other}");
+        }
     }
 
     #[test]

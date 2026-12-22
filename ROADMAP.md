@@ -14,7 +14,7 @@ Three rules hold for each gap:
 | --- | --- | --- |
 | G-1 | XLSX files. | Done. |
 | G-2 | Parquet files. | Done. |
-| G-3 | Files on S3. | Done, with a whole download per resume. |
+| G-3 | Files on S3. | Done, in ranges. |
 | G-4 | Files on SFTP. | Done, with a read from the checkpoint. |
 | G-5 | REST APIs, with pages. | Done. |
 | G-6 | Another database. | Done. |
@@ -22,7 +22,7 @@ Three rules hold for each gap:
 | G-8 | The pruning of staged records. | Done. |
 | G-9 | The builder of `docs/design.md`. | Closed by decision for 0.1. |
 | G-10 | A sync that deletes what its source no longer has. | Done, with the delete in the feed. |
-| G-11 | A change mark of a source beyond its length. | Done, with the time of last change. |
+| G-11 | A change mark of a source beyond its length. | Done, with the time of last change, an `ETag`, or a hash. |
 | G-12 | A list of a feed's runs. | Open. |
 | G-13 | Metrics of runs. | Open. |
 | G-14 | A dashboard of runs. | Open. |
@@ -51,7 +51,7 @@ G-12 to G-15 come from watching a run. They are in the order of their use, the m
 - **Before.** A file is a path on the server.
 - **What it has now.** `Csv::file` opens the file at each read, and seeks to the checkpoint.
 - **Done.** `Csv::disk`, `Xlsx::disk`, and `Parquet::disk` read a file on any disk of `laravel::storage`: S3, Laravel Cloud, read-through, or local. A resume copies the file once, with `Disk::read_stream`, to a temporary local disk, and reads the copy. The cursor holds the file's length and its time of last change, and a file that changed fails with `SourceChanged`. A resume takes the feed's source once, so its reads share the copy. `tests/run.rs` runs each kind of file from a fake disk, changes the file during a resume, and changes it in place, with the same length, between resumes.
-- **Stays.** Credentials: the application's `laravel::storage` disk holds them. The mark is the time of last change. Since 0.2.7, a file on S3 or Laravel Cloud is read in ranges, with a URL from `Disk::temporary_url`, and its `ETag` in `If-Match`: no resume downloads it whole. A file on a local disk is copied at each resume.
+- **Stays.** Credentials: the application's `laravel::storage` disk holds them. The mark is the time of last change. Since 0.2.7, a file on S3 or Laravel Cloud is read in ranges, with a URL from `Disk::temporary_url`, and its `ETag` in `If-Match`: no resume downloads it whole. A read whose URL expired signs a new one. A file on a local disk is read in place. The cursor holds a hash of the `ETag`. A file that only the fallback of a read-through disk has is copied at each resume, when the disk's primary is local and the disk doesn't promote it.
 - **Was done when.** A CSV, XLSX, or Parquet source reads from a disk of `laravel::storage`, with a ranged read from the checkpoint. The cursor holds the object's `ETag`, and a changed object fails with `SourceChanged`. A test runs against a fake disk.
 
 ### G-4: Files on SFTP
@@ -59,7 +59,7 @@ G-12 to G-15 come from watching a run. They are in the order of their use, the m
 - **Before.** No SFTP.
 - **What it has now.** As G-3.
 - **Done.** `Csv::sftp`, `Xlsx::sftp`, and `Parquet::sftp` read a file on an SFTP server, which an `Sftp` names, with its host key and a login by password or private key. The SSH client is in `src/sftp.rs`, on `russh` and `russh-sftp`, without C code. A resume connects once, and checks the host key before the login. Each read asks the server for the bytes from the checkpoint, and for those that the parser needs: the header row of a CSV file, the footer and the row groups of a Parquet file, the sheet of a workbook. The cursor holds the file's length and its time of last change, so a file that changed fails with `SourceChanged`. `tests/sftp.rs` runs each kind of file from an SFTP server in the test's own process, in `test-sftp/`, changes the file between resumes, fails a request mid-run and resumes, and checks each failed connection's message. It also checks that a read near the end of a 2 MB file asks for less than a quarter of it.
-- **Stays.** Keys and host keys: the application's config holds them, and Conveyance reads no `known_hosts` file. An SSH agent, a keyboard-interactive login, and a user certificate. A time of last change finer than a second: SFTP version 3 has none, so the mark is the length and the second.
+- **Stays.** Keys and host keys: the application's config holds them, and Conveyance reads no `known_hosts` file. An SSH agent, a keyboard-interactive login, and a user certificate. A time of last change finer than a second: SFTP version 3 has none, so the mark is the length and the second, and the first read of a run waits until a later change gets another second. A change during a read shows at the next read.
 - **Was done when.** A disk or a source reads from SFTP, with a read from the checkpoint's offset, and the cursor holds the file's size and modification time. A test runs against an SFTP server in CI.
 
 ### G-5: REST APIs
@@ -108,8 +108,8 @@ Closed by the macro. What it can't do stays a limit of Conveyance.
 ### G-11: A change mark beyond the length
 
 - **Before.** `Csv`, `Xlsx`, and `Parquet` check the length of their file. A file that changed in place with the same length passes, unless it is on a disk or an SFTP server, whose time of last change is in the cursor.
-- **Done.** `Csv::file`, `Xlsx::file`, and `Parquet::file` read the file's time of last change at each read, in nanoseconds, and their cursor holds it after an `@`, as the cursor of a file on a disk does. A read whose file has another time fails with `SourceChanged`. `tests/run.rs` changes one byte of a CSV file in the middle of a run, with the same length and a later time, and the resume stops.
-- **Stays.** A source that changes while a run reads it fails. The run doesn't restart by itself. A hash of the bytes before the checkpoint: each read would hash them again. A change in the same tick of the file system's clock, or a tool that sets the old time again, passes. A run that a version without the mark started has a cursor without it, and a resume fails with `InvalidCursor`.
+- **Done.** `Csv::file`, `Xlsx::file`, and `Parquet::file` read the file's time of last change at each read, in nanoseconds, and their cursor holds it after an `@`, as the cursor of a file on a disk does. A read whose file has another time fails with `SourceChanged`. `tests/run.rs` changes one byte of a CSV file in the middle of a run, with the same length and a later time, and the resume stops. The mark of a file on S3 or Laravel Cloud also has a hash of its `ETag`, and the mark of a text or bytes in memory is a hash of the content. The first read of a run waits for one tick of the file's clock, when the file changed in the last day.
+- **Stays.** A source that changes while a run reads it fails. The run doesn't restart by itself. A hash of the bytes before the checkpoint: each read would hash them again. A tool that sets the old time again passes, and so does a change in a tick longer than the wait of the first read. A run that a version without the mark started has a cursor without it, and a resume fails with `InvalidCursor`.
 - **Was done when.** `Csv` stores a hash of the bytes before the checkpoint in its cursor, or the file's modification time, and a test changes one byte of a file in the middle of a run.
 
 ### G-12: A list of a feed's runs
