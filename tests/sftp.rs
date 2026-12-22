@@ -13,6 +13,8 @@ use laravel::db::{self, col};
 use redhaven_conveyance::{
     Batch, Csv, Error, Feed, Parquet, Record, Sftp, Source, Xlsx, resume, run, start,
 };
+#[cfg(unix)]
+use redhaven_conveyance_test_sftp::{AgentKey, SshAgent};
 use redhaven_conveyance_test_sftp::{PASSPHRASE, PASSWORD, SftpServer, USER};
 
 /// A server with the customers in a CSV file, a workbook, and a Parquet file, in its directory.
@@ -141,6 +143,49 @@ async fn a_run_reads_each_kind_of_file_from_an_sftp_server() -> laravel::Result<
             "{tenant_id}"
         );
     }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_logs_in_to_a_known_server_with_the_certificate_of_an_encrypted_key()
+-> laravel::Result<()> {
+    let served = Served::start().await;
+    let known_hosts = served.root.path().join("known_hosts");
+    let line = format!(
+        "[127.0.0.1]:{} {}\n",
+        served.server.port, served.server.host_key
+    );
+    std::fs::write(&known_hosts, line).unwrap();
+    let sftp = Sftp::known_server("127.0.0.1", known_hosts)
+        .port(served.server.port)
+        .certificate(
+            USER,
+            served.server.other_encrypted_key.clone(),
+            Some(PASSPHRASE.to_owned()),
+            served.server.certificate.clone(),
+        );
+
+    let report = run(&ImportFrom::of(Csv::sftp(&sftp, "customers.csv"))).await?;
+
+    assert_eq!(counts(&report), (6, 3, 3));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[laravel::test(app = common::create)]
+async fn a_run_logs_in_with_a_key_of_an_ssh_agent() -> laravel::Result<()> {
+    let served = Served::start().await;
+    let key = AgentKey {
+        key: served.server.key.clone(),
+        certificate: None,
+        declines: false,
+    };
+    let agent = SshAgent::serve(served.root.path(), vec![key]);
+    let sftp = served.at().agent(USER, &agent.socket);
+
+    let report = run(&ImportFrom::of(Csv::sftp(&sftp, "customers.csv"))).await?;
+
+    assert_eq!(counts(&report), (6, 3, 3));
     Ok(())
 }
 
@@ -412,6 +457,10 @@ async fn each_failed_connection_stops_the_run_and_says_why() -> laravel::Result<
     let port = served.server.port;
     let host_key = &served.server.host_key;
     let named = format!(r#"the SFTP server "127.0.0.1:{port}""#);
+    let asking = Served::start().await;
+    asking.server.ask(&[&[("One-time code: ", true)]]);
+    let known_hosts = served.root.path().join("known_hosts");
+    std::fs::write(&known_hosts, format!("127.0.0.1 {host_key}\n")).unwrap();
     let closed = {
         let gone = Served::start().await;
         gone.at().password(USER, PASSWORD)
@@ -447,6 +496,44 @@ async fn each_failed_connection_stops_the_run_and_says_why() -> laravel::Result<
             format!("the host key of {named} isn't an OpenSSH public key: "),
         ),
         (closed, "can't be reached: ".to_owned()),
+        (
+            Sftp::known_server("127.0.0.1", &known_hosts)
+                .port(port)
+                .password(USER, PASSWORD),
+            format!(
+                r#"the source expects an unrevoked key in the known_hosts file "{}" for {named}, and the file has none for "[127.0.0.1]:{port}""#,
+                known_hosts.display()
+            ),
+        ),
+        (
+            Sftp::known_server("127.0.0.1", served.root.path())
+                .port(port)
+                .password(USER, PASSWORD),
+            format!(
+                r#"the source expects an unrevoked key in the known_hosts file "{}" for {named}, and can't read the file: "#,
+                served.root.path().display()
+            ),
+        ),
+        (
+            served
+                .at()
+                .certificate(USER, served.server.key.clone(), None, "not a certificate"),
+            format!(
+                r#"the certificate of the user "{USER}" of {named} isn't an OpenSSH certificate: "#
+            ),
+        ),
+        (
+            served.at().agent(USER, "missing.sock"),
+            format!(
+                r#"the SSH agent gave the user "{USER}" no login to {named}: "missing.sock": "#
+            ),
+        ),
+        (
+            asking.at().password(USER, PASSWORD),
+            format!(
+                r#"asked the user "{USER}" for more than one password, such as a one-time code"#
+            ),
+        ),
     ];
 
     for (sftp, expected) in cases {
@@ -472,8 +559,14 @@ fn the_debug_text_of_a_server_holds_no_secret() {
         "the key",
         "the passphrase",
     );
+    let certificate = Sftp::known_server("sftp.example.com", "known_hosts").certificate(
+        "imports",
+        "the key",
+        Some("the passphrase".to_owned()),
+        "the certificate",
+    );
 
-    for debug in [format!("{password:?}"), format!("{key:?}")] {
+    for debug in [password, key, certificate].map(|server| format!("{server:?}")) {
         assert!(debug.contains("sftp.example.com"), "{debug}");
         for secret in ["the password", "the key", "the passphrase"] {
             assert!(!debug.contains(secret), "{debug}");

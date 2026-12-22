@@ -168,7 +168,16 @@ let server = Sftp::server("sftp.example.com", config.sftp_host_key)
 let source = Csv::sftp(&server, "exports/customers.csv");
 ```
 
-`Sftp::server` takes the server's host key, its public key in the OpenSSH format, such as `ssh-ed25519 AAAA...`: a line of `known_hosts` without its host names. A connection checks it before the login, and a server with another key stops the run. The login is `.password(user, password)`, `.key(user, private_key)`, or `.encrypted_key(user, private_key, passphrase)`, with a private key in the OpenSSH format. The application's config holds them. The `Debug` text of an `Sftp` holds no password and no key.
+`Sftp::server` takes the server's host key, its public key in the OpenSSH format, such as `ssh-ed25519 AAAA...`: a line of `known_hosts` without its host names. A connection checks it before the login, and a server with another key stops the run. `Sftp::known_server(host, path)` takes the host keys from the `known_hosts` file at `path` instead. A host without a key in the file stops the run before the connection, and nothing adds it. So does a host whose only keys are on `@revoked` or `@cert-authority` lines.
+
+The login is one of these, with each key and certificate in the OpenSSH format:
+
+- `.password(user, password)`. When the server takes no password by itself, but asks for it by a keyboard-interactive login, the password answers its one hidden prompt.
+- `.key(user, private_key)`, or `.encrypted_key(user, private_key, passphrase)`.
+- `.certificate(user, private_key, passphrase, certificate)`, with the user certificate of the key. The passphrase is `None` for a key that isn't encrypted.
+- `.agent(user, socket)`, with a key or a certificate of the SSH agent at the path in `SSH_AUTH_SOCK`. The server gets the first six, in the agent's order.
+
+The application's config holds the secrets. The `Debug` text of an `Sftp` holds no password and no key.
 
 Each record names its values by the header row. A record with more values than the header names the rest by their place, from `headers + 1`. A `Csv` cursor holds the byte position and the length of the text. An `Xlsx` cursor holds the row and the length of the file. A `Parquet` cursor holds the row group, the row in it, and the length of the file. A file whose length changed fails with `Error::SourceChanged`, which says to start a new run. The cursor of a file also holds the file's time of last change, after an `@`: a local file's, in nanoseconds, or a file on a disk's, as the disk reports it. So a read of a local file that changed in place fails with `Error::SourceChanged` too, even when the length is the same. A resume whose file on a disk has another time fails with `Error::SourceChanged` too, even when the length is the same. A disk without the file fails with `Error::Unreadable`, which names the disk and the file. The cursor of a file on an SFTP server holds the file's time of last change in the same way, as the server reports it at each read. So a read after a change fails with `Error::SourceChanged`, not only a resume. A server that can't be reached, a host key that differs, a refused login, a missing file, and a failed request each fail with `Error::Unreadable`, which names the server and says why. The run keeps its checkpoint, and the next resume connects again.
 
@@ -382,7 +391,7 @@ A test without the tenancy package passes work that fails in production, such as
 - A test fakes a disk with `laravel::storage::fake("s3")`, before the application resolves a disk, and puts the file on it.
 - The time of last change of a file on an SFTP server is in whole seconds, as SFTP version 3 reports it. So a file that changed in place, with the same length, in the same second as the run's last read, passes.
 - The client of an SFTP server asks for some bytes ahead of each read, so a read takes up to a few hundred KiB more than its records. The first read of an `Xlsx` resume asks the server for the sheet up to the checkpoint, and opening a workbook asks for its parts more than once: some times the size of the file. The first read of a `Parquet` resume asks for the footer, and for the row group of the checkpoint. Each later read goes on from the last.
-- An SFTP login is a password or a private key. Conveyance has no SSH agent, no keyboard-interactive login, and no user certificate. It reads no `known_hosts` file: the application gives the host key.
+- An SFTP login answers one prompt, with the password. A server that asks for more, such as a one-time code, stops the run. An SSH agent needs a Unix socket, so on Windows its login stops the run. Conveyance checks no host certificate: a host with only a `@cert-authority` line in the `known_hosts` file stops the run.
 - A `Table` reads in the order of its key. So a row that changes after the run read it, or a new row with a key before the cursor, waits for the next run. A key of texts is in the order of the column's collation, the same in each read.
 - A `Table` reads its connection whatever the work's tenant. A tenancy package that gives each tenant a database of its own doesn't change the connection that a `Table` names.
 - A `Rest` resume holds the records of one page in memory, from its first read of the page to the read of the next page.

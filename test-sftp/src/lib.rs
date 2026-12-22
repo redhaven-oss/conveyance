@@ -1,15 +1,20 @@
 //! An SFTP server in the test's own process, for the tests of the SFTP source. Never published.
 //!
 //! It serves the files of a directory, to read only, to the user [`USER`], who logs in with the
-//! password [`PASSWORD`] or with the server's [`key`](SftpServer::key). A test changes a file in
-//! the directory, and the next read sees the change. The server counts the bytes that it sent of
-//! the files.
+//! password [`PASSWORD`], with the server's [`key`](SftpServer::key), or with its
+//! [`certificate`](SftpServer::certificate). A server that [asks](SftpServer::ask) takes the
+//! password by a keyboard-interactive login. A test changes a file in the directory, and the next
+//! read sees the change. The server counts the bytes that it sent of the files, and keeps what
+//! each login sent. On Unix, [`SshAgent`] is an SSH agent for the logins.
 
 #![expect(
     clippy::unused_async_trait_impl,
     reason = "the handlers of russh and russh-sftp are async traits, and most of this server's \
               answers need no wait"
 )]
+
+#[cfg(unix)]
+mod agent;
 
 use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
@@ -19,14 +24,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh::keys::ssh_key::LineEnding;
-use russh::keys::{Algorithm, PrivateKey, PublicKey};
-use russh::server::{Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicKey};
-use russh::{Channel, ChannelId};
+use russh::keys::ssh_key::certificate::{Builder, CertType};
+use russh::keys::{Algorithm, Certificate, EcdsaCurve, PrivateKey, PublicKey};
+use russh::server::{
+    Auth, ChannelOpenHandle, Msg, PublicKeyOffer, Response, Session, VerifiedPublicKey,
+};
+use russh::{Channel, ChannelId, MethodKind, MethodSet};
 use russh_sftp::protocol::{
     Attrs, Data, FileAttributes, Handle, OpenFlags, SftpHandle, SftpString, Status, StatusCode,
 };
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+
+#[cfg(unix)]
+pub use self::agent::{AgentKey, SshAgent};
 
 /// The user that the server lets in.
 pub const USER: &str = "imports";
@@ -43,12 +54,23 @@ pub struct SftpServer {
     pub port: u16,
     /// The server's host key, as an OpenSSH public key.
     pub host_key: String,
+    /// The server's second host key, an ECDSA key, as an OpenSSH public key.
+    pub second_host_key: String,
     /// A private key of [`USER`], in the OpenSSH format.
     pub key: String,
     /// The same private key, encrypted with [`PASSPHRASE`], in the OpenSSH format.
     pub encrypted_key: String,
     /// A private key that the server doesn't let in, in the OpenSSH format.
     pub other_key: String,
+    /// The [`other_key`](Self::other_key), encrypted with [`PASSPHRASE`], in the OpenSSH format.
+    pub other_encrypted_key: String,
+    /// A user certificate of the [`other_key`](Self::other_key), which lets [`USER`] in.
+    pub certificate: String,
+    /// A user certificate of the [`other_key`](Self::other_key) from an authority that the server
+    /// doesn't know.
+    pub other_certificate: String,
+    asking: Arc<Mutex<Option<Asking>>>,
+    logins: Arc<Mutex<Vec<String>>>,
     refusing: Arc<AtomicBool>,
     sent: Arc<AtomicU64>,
     connections: Arc<Mutex<Connections>>,
@@ -63,10 +85,18 @@ impl SftpServer {
     /// When the server can't make its keys, or can't listen on a port of 127.0.0.1.
     pub async fn serve(root: impl Into<PathBuf>) -> Self {
         let host = random_key();
+        let second_host = PrivateKey::random(
+            &mut rand::rng(),
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP256,
+            },
+        )
+        .expect("an ECDSA key is random");
         let user = random_key();
         let other = random_key();
+        let authority = random_key();
         let config = Arc::new(russh::server::Config {
-            keys: vec![host.clone()],
+            keys: vec![host.clone(), second_host.clone()],
             auth_rejection_time: Duration::ZERO,
             auth_rejection_time_initial: Some(Duration::ZERO),
             ..russh::server::Config::default()
@@ -78,11 +108,16 @@ impl SftpServer {
             .local_addr()
             .expect("the listener has an address")
             .port();
+        let asking = Arc::default();
+        let logins = Arc::default();
         let refusing = Arc::new(AtomicBool::new(false));
         let sent = Arc::new(AtomicU64::new(0));
         let shared = Arc::new(Shared {
             root: root.into(),
             user: user.public_key().clone(),
+            authority: authority.public_key().clone(),
+            asking: Arc::clone(&asking),
+            logins: Arc::clone(&logins),
             refusing: Arc::clone(&refusing),
             sent: Arc::clone(&sent),
         });
@@ -97,6 +132,8 @@ impl SftpServer {
                 let handler = Ssh {
                     shared: Arc::clone(&shared),
                     channels: HashMap::new(),
+                    asked: 0,
+                    answers: Vec::new(),
                 };
                 let config = Arc::clone(&config);
                 let running = Arc::clone(&accepted);
@@ -120,17 +157,16 @@ impl SftpServer {
 
         Self {
             port,
-            host_key: host
-                .public_key()
-                .to_openssh()
-                .expect("a public key has an OpenSSH form"),
+            host_key: public(host.public_key()),
+            second_host_key: public(second_host.public_key()),
             key: openssh(&user),
-            encrypted_key: openssh(
-                &user
-                    .encrypt(&mut rand::rng(), PASSPHRASE)
-                    .expect("a key is encrypted with its passphrase"),
-            ),
+            encrypted_key: encrypted(&user),
             other_key: openssh(&other),
+            other_encrypted_key: encrypted(&other),
+            certificate: certificate(&other, &authority),
+            other_certificate: certificate(&other, &random_key()),
+            asking,
+            logins,
             refusing,
             sent,
             connections,
@@ -158,6 +194,35 @@ impl SftpServer {
         for task in tasks {
             task.await.ok();
         }
+    }
+
+    /// From now on, the server refuses the password method, and asks `requests` by a
+    /// keyboard-interactive login, one after the other. Each is the prompts of one request, with
+    /// whether the user sees the answer. The answers let [`USER`] in when they are the
+    /// [`PASSWORD`], once.
+    pub fn ask(&self, requests: &[&[(&'static str, bool)]]) {
+        self.set_asking(requests, false);
+    }
+
+    /// As [`ask`](Self::ask), for a server that takes the password by the password method first.
+    pub fn ask_after_the_password(&self, requests: &[&[(&'static str, bool)]]) {
+        self.set_asking(requests, true);
+    }
+
+    fn set_asking(&self, requests: &[&[(&'static str, bool)]], after_the_password: bool) {
+        if let Ok(mut asking) = self.asking.lock() {
+            *asking = Some(Asking {
+                requests: requests.iter().map(|prompts| prompts.to_vec()).collect(),
+                after_the_password,
+            });
+        }
+    }
+
+    /// What each login sent, in order: `password`, `keyboard-interactive`, `answer` and the
+    /// answer, `key` and the public key that it offered, or `certificate`.
+    #[must_use]
+    pub fn logins(&self) -> Vec<String> {
+        self.logins.lock().map_or_default(|logins| logins.clone())
     }
 
     /// While `refusing`, the server fails each open and each read of a file, as a server that
@@ -189,6 +254,39 @@ fn openssh(key: &PrivateKey) -> String {
         .to_string()
 }
 
+fn encrypted(key: &PrivateKey) -> String {
+    openssh(
+        &key.encrypt(&mut rand::rng(), PASSPHRASE)
+            .expect("a key is encrypted with its passphrase"),
+    )
+}
+
+fn public(key: &PublicKey) -> String {
+    key.to_openssh().expect("a public key has an OpenSSH form")
+}
+
+fn certificate(key: &PrivateKey, authority: &PrivateKey) -> String {
+    let mut builder =
+        Builder::new_with_random_nonce(&mut rand::rng(), key.public_key(), 0, u64::MAX >> 1)
+            .expect("the certificate is valid at each time");
+    builder
+        .cert_type(CertType::User)
+        .and_then(|builder| builder.key_id("the certificate of the tests"))
+        .and_then(|builder| builder.valid_principal(USER))
+        .expect("the certificate has each field once");
+    builder
+        .sign(authority)
+        .and_then(|certificate| certificate.to_openssh())
+        .expect("the authority signs the certificate")
+}
+
+/// The requests of a keyboard-interactive login.
+#[derive(Clone)]
+struct Asking {
+    requests: Vec<Vec<(&'static str, bool)>>,
+    after_the_password: bool,
+}
+
 /// The connections of the server: the handle of each session, and the task that runs it.
 #[derive(Default)]
 struct Connections {
@@ -199,6 +297,9 @@ struct Connections {
 struct Shared {
     root: PathBuf,
     user: PublicKey,
+    authority: PublicKey,
+    asking: Arc<Mutex<Option<Asking>>>,
+    logins: Arc<Mutex<Vec<String>>>,
     refusing: Arc<AtomicBool>,
     sent: Arc<AtomicU64>,
 }
@@ -206,6 +307,16 @@ struct Shared {
 impl Shared {
     fn refusing(&self) -> bool {
         self.refusing.load(Ordering::SeqCst)
+    }
+
+    fn asking(&self) -> Option<Asking> {
+        self.asking.lock().ok().and_then(|asking| asking.clone())
+    }
+
+    fn login(&self, login: String) {
+        if let Ok(mut logins) = self.logins.lock() {
+            logins.push(login);
+        }
     }
 
     fn path(&self, name: &[u8]) -> Option<PathBuf> {
@@ -221,17 +332,83 @@ impl Shared {
 struct Ssh {
     shared: Arc<Shared>,
     channels: HashMap<ChannelId, Channel<Msg>>,
+    asked: usize,
+    answers: Vec<String>,
+}
+
+fn refused(partial_success: bool, methods: &[MethodKind]) -> Auth {
+    Auth::Reject {
+        proceed_with_methods: Some(MethodSet::from(methods)),
+        partial_success,
+    }
 }
 
 impl russh::server::Handler for Ssh {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
-        Ok(if user == USER && password == PASSWORD {
-            Auth::Accept
-        } else {
-            Auth::reject()
+        self.shared.login("password".to_owned());
+        let right = user == USER && password == PASSWORD;
+        Ok(match self.shared.asking() {
+            None if right => Auth::Accept,
+            None => refused(
+                false,
+                &[
+                    MethodKind::PublicKey,
+                    MethodKind::Password,
+                    MethodKind::KeyboardInteractive,
+                ],
+            ),
+            Some(asking) => refused(
+                right && asking.after_the_password,
+                &[MethodKind::PublicKey, MethodKind::KeyboardInteractive],
+            ),
         })
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        user: &str,
+        _submethods: &str,
+        response: Option<Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        match response {
+            None => self.shared.login("keyboard-interactive".to_owned()),
+            Some(answers) => {
+                for answer in answers {
+                    let answer = String::from_utf8_lossy(&answer).into_owned();
+                    self.shared.login(format!("answer {answer}"));
+                    self.answers.push(answer);
+                }
+            }
+        }
+        let Some(asking) = self.shared.asking() else {
+            return Ok(Auth::reject());
+        };
+        let prompts = asking.requests.get(self.asked);
+        self.asked += 1;
+        Ok(match prompts {
+            Some(prompts) => Auth::Partial {
+                name: "".into(),
+                instructions: "".into(),
+                prompts: prompts
+                    .iter()
+                    .map(|(prompt, shown)| ((*prompt).into(), *shown))
+                    .collect(),
+            },
+            None if user == USER && self.answers == [PASSWORD] => Auth::Accept,
+            None => Auth::reject(),
+        })
+    }
+
+    async fn auth_publickey_offered(
+        &mut self,
+        _user: &str,
+        offer: PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        self.shared
+            .login(format!("key {}", public(offer.public_key)));
+        Ok(Auth::Accept)
     }
 
     async fn auth_publickey(
@@ -246,6 +423,24 @@ impl russh::server::Handler for Ssh {
                 Auth::reject()
             },
         )
+    }
+
+    async fn auth_openssh_certificate(
+        &mut self,
+        user: &str,
+        certificate: &Certificate,
+    ) -> Result<Auth, Self::Error> {
+        self.shared.login("certificate".to_owned());
+        let known = certificate.signature_key() == self.shared.authority.key_data();
+        let named = certificate
+            .valid_principals()
+            .iter()
+            .any(|principal| principal == user);
+        Ok(if known && named {
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
     }
 
     async fn channel_open_session(

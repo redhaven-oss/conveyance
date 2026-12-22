@@ -66,6 +66,8 @@ bytes = "1.9"
 calamine = { version = "0.40", features = ["dates"] }
 chrono = { version = "0.4.40", default-features = false }
 csv = "1"
+# The hash of a host's name in a `known_hosts` file. `russh` builds both.
+hmac = "0.13"
 laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
 num-bigint = "0.5"
 # Only the Parquet reader, its codecs, and the text of its values. Without Arrow: a run reads rows,
@@ -94,6 +96,7 @@ russh = { version = "0.66", default-features = false, features = [
     "ring",
 ] }
 russh-sftp = "4"
+sha1 = "0.11"
 # A staged record, a rejected row's errors, and the text that a feed's input decodes from. A
 # record of a REST page keeps the order of its object's fields.
 serde_json = { version = "1", features = ["preserve_order"] }
