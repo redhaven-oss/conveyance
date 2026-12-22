@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Customer imports</title>
+<style nonce="{nonce}">
+:root {
+  color-scheme: light dark;
+  --page: light-dark(#fff, #16181c);
+  --text: light-dark(#1c1e21, #e6e7e9);
+  --quiet: light-dark(#5a6068, #a3a9b2);
+  --line: light-dark(#d9dce0, #353a42);
+  --field: #7c838c;
+  --running: light-dark(#0b5cad, #7db8f5);
+  --done: light-dark(#1a6b34, #6fce8b);
+  --failed: light-dark(#b3261e, #ff9a92);
+}
+body { margin: 0 auto; max-width: 80rem; padding: 1.5rem 1rem 3rem; background: var(--page); color: var(--text); font: 1rem/1.5 system-ui, sans-serif; }
+h1 { margin: 0 0 1rem; font-size: 1.5rem; }
+form { display: flex; flex-wrap: wrap; gap: 1rem; align-items: end; }
+label { display: block; margin-bottom: .25rem; font-size: .875rem; }
+input, select, button { box-sizing: border-box; max-width: 100%; min-height: 2.5rem; padding: .25rem .75rem; border: 1px solid var(--field); border-radius: .375rem; background: var(--page); color: inherit; font: inherit; }
+button { cursor: pointer; font-weight: 600; }
+:focus-visible { outline: 3px solid var(--running); outline-offset: 2px; }
+#message.error { color: var(--failed); font-weight: 600; }
+table { width: 100%; margin-bottom: 1.5rem; border-collapse: collapse; font-size: .875rem; font-variant-numeric: tabular-nums; }
+caption { padding-bottom: .5rem; color: var(--quiet); text-align: start; }
+th, td { padding: .5rem 1.25rem .5rem 0; border-bottom: 1px solid var(--line); text-align: start; vertical-align: top; }
+thead th { color: var(--quiet); }
+tbody th { font: .8125rem/1.6 ui-monospace, monospace; overflow-wrap: anywhere; }
+[data-kind=count] { text-align: end; }
+td[data-kind=state] { font-weight: 600; text-transform: capitalize; }
+[data-state=running] { color: var(--running); }
+[data-state=done] { color: var(--done); }
+[data-state=failed] { color: var(--failed); }
+@media (max-width: 48rem) {
+  form div, input, select, form button { width: 100%; }
+  table, caption, tbody { display: block; }
+  thead { display: block; position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  tbody tr { display: grid; grid-template-columns: repeat(3, 1fr); gap: .5rem; padding: .75rem 0; border-bottom: 1px solid var(--line); }
+  tbody :is(th, td) { padding: 0; border: 0; }
+  tbody [data-kind] { text-align: start; }
+  tbody th { grid-column: 1 / -1; }
+  td[data-kind=state] { grid-column: span 2; }
+  tbody td::before { display: block; color: var(--quiet); font-weight: 400; content: attr(data-label); content: attr(data-label) / ""; }
+}
+</style>
+</head>
+<body>
+<main>
+<h1>Customer imports</h1>
+<!-- The token has no name, so no form can put it in a URL. -->
+<form>
+  <div>
+    <label for="token">Imports token</label>
+    <input id="token" type="password" autocomplete="off" spellcheck="false" required>
+  </div>
+  <div>
+    <label for="filter">Show</label>
+    <select id="filter">
+      <option value="">All runs</option>
+      <option value="state=pending">Pending</option>
+      <option value="state=running">Running</option>
+      <option value="state=running&amp;unchanged_for=600">Maybe stuck: running, unchanged for 10 minutes</option>
+      <option value="state=failed">Failed</option>
+      <option value="state=done">Done</option>
+    </select>
+  </div>
+  <button>Refresh</button>
+</form>
+<p id="message" role="status" tabindex="-1">Enter the imports token, then refresh, to see the runs.</p>
+<!-- The phone's layout takes the display of a table away, and the roles keep its meaning. -->
+<table role="table" hidden>
+  <caption>Newest first. Times are in your time zone.</caption>
+  <thead role="rowgroup">
+    <tr role="row">
+      <th role="columnheader" scope="col">Run</th>
+      <th role="columnheader" scope="col" data-kind="state">State</th>
+      <th role="columnheader" scope="col" data-kind="count">Attempts</th>
+      <th role="columnheader" scope="col" data-kind="count">Read</th>
+      <th role="columnheader" scope="col" data-kind="count">Written</th>
+      <th role="columnheader" scope="col" data-kind="count">Rejected</th>
+      <th role="columnheader" scope="col">Started</th>
+      <th role="columnheader" scope="col">Last change</th>
+      <th role="columnheader" scope="col">Finished</th>
+    </tr>
+  </thead>
+  <tbody role="rowgroup"></tbody>
+</table>
+<button id="older" type="button" hidden>Show older runs</button>
+</main>
+<script nonce="{nonce}">
+const [form, table, token, filter, message, older] =
+  ['form', 'table', '#token', '#filter', '#message', '#older'].map((name) => document.querySelector(name));
+const headers = [...table.tHead.rows[0].cells];
+const rows = table.tBodies[0];
+let request, query, next;
+
+const time = (text) => new Date(text).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+
+function say(text, error = false) {
+  message.textContent = text;
+  message.classList.toggle('error', error);
+}
+
+// `append` and `textContent` take a string as text, so no value of a response is read as HTML.
+function row(run) {
+  const tr = document.createElement('tr');
+  tr.role = 'row';
+  [
+    run.run,
+    run.status,
+    ...[run.attempts, run.read, run.written, run.rejected].map((count) => count.toLocaleString()),
+    time(run.started_at),
+    time(run.updated_at),
+    run.finished_at ? time(run.finished_at) : 'Not finished',
+  ].forEach((value, index) => {
+    const cell = document.createElement(index ? 'td' : 'th');
+    cell.role = index ? 'cell' : 'rowheader';
+    cell.dataset.label = headers[index].textContent;
+    cell.dataset.kind = headers[index].dataset.kind ?? '';
+    cell.append(value);
+    tr.append(cell);
+  });
+  tr.cells[1].dataset.state = run.status;
+  return tr;
+}
+
+async function load(after) {
+  request?.abort();
+  const { signal } = (request = new AbortController());
+  if (!after) {
+    query = filter.value;
+    rows.replaceChildren();
+    table.hidden = older.hidden = true;
+  }
+  say('Loading…');
+  try {
+    const parameters = new URLSearchParams(query);
+    if (after) parameters.set('after', after);
+    const response = await fetch(`/api/imports/runs?${parameters}`, {
+      headers: { Accept: 'application/json', Authorization: `Bearer ${token.value}` },
+      cache: 'no-store',
+      signal,
+    });
+    if (response.status === 403) throw new Error('The server refused the token. Check it, then try again.');
+    if (!response.ok) throw new Error(`The server answered with an error, ${response.status}. Try again.`);
+    const page = await response.json();
+    rows.append(...page.runs.map(row));
+    next = page.next;
+    const shown = rows.rows.length;
+    table.hidden = !shown;
+    if (!next && document.activeElement === older) message.focus();
+    older.hidden = !next;
+    if (shown) {
+      say(`${shown} ${shown === 1 ? 'run' : 'runs'}, read at ${new Date().toLocaleTimeString()}. There are ${next ? 'older runs' : 'no older ones'}.`);
+    } else {
+      say(query ? 'No run matches this filter.' : 'There are no runs yet.');
+    }
+  } catch (error) {
+    if (!signal.aborted) say(`The runs couldn’t be read. ${error.message}`, true);
+  }
+}
+
+form.addEventListener('submit', (event) => {
+  event.preventDefault();
+  load();
+});
+filter.addEventListener('change', () => token.value && load());
+older.addEventListener('click', () => load(next));
+</script>
+</body>
+</html>
