@@ -233,6 +233,15 @@ pub trait Feed: Send + Sync + 'static {
 
     /// How many records a read takes, and how many rows a write gets at most. It is 500 by
     /// default, and 1 at least.
+    ///
+    /// A run applies a batch in one transaction, so that the batch is written whole or not at all.
+    /// The run reads the staged records and validates them before the transaction. The transaction
+    /// then holds [`check_batch`](Feed::check_batch), [`write`](Feed::write), and the insert into
+    /// the quarantine. The rows that `write` wrote stay locked until it commits.
+    ///
+    /// So a large batch holds its locks longer. Return a smaller number when other work waits for
+    /// those rows. Send no request to another service in `check_batch` or `write`, since the
+    /// transaction stays open while it waits.
     fn batch_size(&self) -> usize {
         BATCH
     }

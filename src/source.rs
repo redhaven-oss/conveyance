@@ -39,6 +39,61 @@ use crate::xlsx::{Error as XlsxError, Page as Sheet};
 /// A resume takes the feed's source once, and reads it for each batch.
 ///
 /// [`map`](Source::map) changes each record of a source before the run stages it.
+///
+/// # A source of your own
+///
+/// Give the records one order, the same at each read. A source whose order changes between reads
+/// gives some records twice and others never. A run can't see it: a record read twice looks like
+/// two records, and a record never read leaves no trace.
+///
+/// Order a query by a unique column, and read the rows after the last key, as [`Table`] does. A
+/// query without `order_by` has no order. An offset skips a row when a row before it goes away.
+///
+/// Test the source: read it one record at a time and all at once, and compare. Take a new source
+/// for each read, as a resume after a crash does.
+///
+/// ```
+/// use redhaven_conveyance::{Record, Records, Source};
+///
+/// struct Names(&'static [&'static str]);
+///
+/// impl Source for Names {
+///     async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
+///         let from: usize = cursor.unwrap_or("0").parse()?;
+///         let names = self.0.iter().skip(from).take(limit);
+///         let records: Vec<_> = names.map(|name| Record::new([("Name", *name)])).collect();
+///         let next = from + records.len();
+///         Ok(Records::new(records, next.to_string(), next == self.0.len()))
+///     }
+/// }
+///
+/// async fn all<S: Source>(source: impl Fn() -> S, limit: usize) -> laravel::Result<Vec<Record>> {
+///     let mut records = Vec::new();
+///     let mut cursor = None;
+///     for _ in 0..100 {
+///         let read = source().read(cursor.as_deref(), limit).await?;
+///         records.extend(read.records);
+///         if read.end {
+///             return Ok(records);
+///         }
+///         cursor = Some(read.cursor);
+///     }
+///     panic!("the source has no end after 100 reads: its cursor never comes to its last record")
+/// }
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> laravel::Result<()> {
+/// let source = || Names(&["Ada", "Grace", "Edsger"]);
+/// assert_eq!(all(source, 1).await?, all(source, 100).await?);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The test finds a cursor that skips or repeats a record, or that never comes to the end. Allow
+/// more reads than the source has records, so that a broken source fails and doesn't hang.
+///
+/// The test doesn't prove the order. A database can give a query without `order_by` one order in
+/// the test, and another in production.
 pub trait Source: Send + Sync {
     /// Reads at most `limit` records after `cursor`.
     ///
