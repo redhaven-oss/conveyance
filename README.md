@@ -394,10 +394,15 @@ A test without the tenancy package passes work that fails in production, such as
 - A batch can hold two records of one key. One upsert of both fails on PostgreSQL with "ON CONFLICT DO UPDATE command cannot affect row a second time". Give the feed a `key`, as the example does, and `write` gets the last record of each key. Across batches, the later batch wins.
 - Two runs that write the same rows at the same time can deadlock on MySQL and MariaDB. The database stops one, and its attempt fails. The next resume goes on from its checkpoint. A queued job retries by itself.
 - Each run's staged records stay in `conveyance_staging` after the run is done, until a `prune`, unless the feed's `KEEPS_STAGING` is `false`.
-- A run applies one batch in one transaction, with the feed's `write`. A large `batch_size` holds the transaction longer, and the locks of its rows.
 - `resume` of a run whose feed changed its `Input` or its `write` applies the rest of the source with the new code. The earlier batches keep what the old code wrote.
-- A source reads each page apart. A source whose order changes between reads, such as a query without `order_by`, gives some records twice and others never.
 - `laravel::db::using_connection` to another database inside a tenant writes the runs there. The tenancy package deletes a tenant's rows on the application's connection, or with the tenant's database. So the rows on the other database stay. Delete them yourself.
+
+### Limits by design
+
+These limits stay. Each one says why, and what the application does about it.
+
+- **The order of a source.** A source reads each page apart, and the run keeps only its cursor. So a source whose order changes between reads, such as a query without `order_by`, gives some records twice and others never. A run can't see it: a record read twice looks like two records, and a record never read leaves no trace. Order a query by a unique column, and read the rows after the last key, as `Table` does. Test a source of your own as the docs of `Source` show.
+- **The locks of a batch.** A run applies one batch in one transaction, so that the batch is written whole or not at all. The rows that `write` wrote stay locked until the transaction commits. So a large `batch_size` holds them longer. The run validates the records before the transaction, which holds only the feed's `check_batch` and `write` and Conveyance's own writes. Return a smaller `batch_size` when other work waits for those rows, and send no request to another service in `check_batch` or `write`.
 
 ### Framework limits
 
