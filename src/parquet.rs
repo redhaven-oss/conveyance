@@ -1,6 +1,5 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
@@ -17,6 +16,7 @@ use parquet::record::reader::RowIter;
 use parquet::record::{Field, Row};
 use parquet::schema::types::Type;
 use serde_json::{Map, Number, Value};
+use tokio::sync::mpsc::UnboundedReceiver as Receiver;
 use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,20 +42,24 @@ pub(crate) enum Error {
 
 pub(crate) type Request = (usize, oneshot::Sender<Result<Page, Error>>);
 
-pub(crate) fn serve_file(file: Result<File, Error>, from: Position, requests: &Receiver<Request>) {
-    serve(file.and_then(sized), from, requests);
+pub(crate) async fn serve_file(
+    file: Result<File, Error>,
+    from: Position,
+    requests: Receiver<Request>,
+) {
+    serve(file.and_then(sized), from, requests).await;
 }
 
-pub(crate) fn serve_seekable<R: Read + Seek + Send + 'static>(
+pub(crate) async fn serve_seekable<R: Read + Seek + Send + 'static>(
     file: R,
     from: Position,
-    requests: &Receiver<Request>,
+    requests: Receiver<Request>,
 ) {
-    serve(seekable(file), from, requests);
+    serve(seekable(file), from, requests).await;
 }
 
-pub(crate) fn serve_bytes(bytes: Arc<[u8]>, from: Position, requests: &Receiver<Request>) {
-    serve(Ok(in_memory(bytes)), from, requests);
+pub(crate) async fn serve_bytes(bytes: Arc<[u8]>, from: Position, requests: Receiver<Request>) {
+    serve(Ok(in_memory(bytes)), from, requests).await;
 }
 
 fn sized(file: File) -> Result<(File, u64), Error> {
@@ -77,10 +81,10 @@ fn in_memory(bytes: Arc<[u8]>) -> (Bytes, u64) {
     (Bytes::from_owner(bytes), length)
 }
 
-fn serve<R: ChunkReader + 'static>(
+async fn serve<R: ChunkReader + 'static>(
     file: Result<(R, u64), Error>,
     from: Position,
-    requests: &Receiver<Request>,
+    mut requests: Receiver<Request>,
 ) {
     let opened = file.and_then(|(file, length)| {
         let reader = SerializedFileReader::new(file).map_err(unreadable)?;
@@ -88,25 +92,25 @@ fn serve<R: ChunkReader + 'static>(
     });
     let (reader, length) = match opened {
         Ok(opened) => opened,
-        Err(error) => return refuse(requests, error),
+        Err(error) => return refuse(requests, error).await,
     };
     let groups = match row_groups(&reader) {
         Ok(groups) => groups,
-        Err(error) => return refuse(requests, error),
+        Err(error) => return refuse(requests, error).await,
     };
     let mut pages = match Pages::start(&reader, &groups, from, length) {
         Ok(pages) => pages,
-        Err(error) => return refuse(requests, error),
+        Err(error) => return refuse(requests, error).await,
     };
-    for (limit, reply) in requests {
+    while let Some((limit, reply)) = requests.recv().await {
         if reply.send(pages.page(limit)).is_err() {
             return;
         }
     }
 }
 
-fn refuse(requests: &Receiver<Request>, error: Error) {
-    if let Ok((_, reply)) = requests.recv() {
+async fn refuse(mut requests: Receiver<Request>, error: Error) {
+    if let Some((_, reply)) = requests.recv().await {
         reply.send(Err(error)).ok();
     }
 }
