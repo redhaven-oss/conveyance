@@ -1,5 +1,16 @@
 use laravel::errors::Status;
 
+/// Why [`forget_tenant`](crate::forget_tenant) deleted nothing: the work is in no tenant.
+///
+/// `downcast_ref::<redhaven_conveyance::NoTenant>()` reads it back from the [`laravel::Error`].
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the work is in no tenant, so there is no tenant whose runs `forget_tenant` can delete; call \
+     it in the tenant with the tenancy package, before the tenancy package deletes the tenant"
+)]
+#[non_exhaustive]
+pub struct NoTenant;
+
 /// Why Conveyance stopped some work.
 ///
 /// Each error reaches the caller in a [`laravel::Error`], so `?` returns it from a handler or a

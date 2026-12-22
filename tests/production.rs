@@ -7,9 +7,15 @@ mod common;
 use std::fmt::Write;
 
 use common::deployment::{Deployment, together};
-use common::{ImportCustomers, customers, quarantine, runs, staged};
+use common::{
+    CUSTOMERS, CustomerInput, ImportCustomers, conveyance, customers, quarantine, runs, staged,
+    tenant, within, write_customers,
+};
 use laravel::db;
-use redhaven_conveyance::{Report, resume, start};
+use redhaven_conveyance::{
+    Batch, Csv, Error, Feed, Record, Records, Report, Source, forget_tenant, resume, start,
+};
+use tokio::sync::Notify;
 
 /// A CSV of `rows` customers. Each seventh has an invalid email, and each customer's ID comes
 /// twice, so the second record of it wins.
@@ -132,6 +138,90 @@ async fn a_worker_that_stops_leaves_the_run_to_the_next_one() {
             let staged: Vec<i64> = staged().await?.into_iter().map(|row| row.1).collect();
             assert_eq!(staged, (1..=60).collect::<Vec<_>>());
             assert_eq!(customers().await?.len(), last_emails(rows).len());
+            Ok(())
+        })
+        .await;
+}
+
+/// The first write of the run has begun, and its transaction is open.
+static WRITING: Notify = Notify::const_new();
+/// The delete of the tenant's rows is done.
+static FORGOTTEN: Notify = Notify::const_new();
+
+/// The CSV of the customers. Its second read waits until the tenant is forgotten.
+struct UntilForgotten;
+
+impl Source for UntilForgotten {
+    async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
+        if cursor.is_some() {
+            FORGOTTEN.notified().await;
+        }
+        Csv::text(CUSTOMERS).read(cursor, limit).await
+    }
+}
+
+/// The customers in batches of three. Its write holds the transaction open for a while. Then the
+/// third record goes to the quarantine.
+struct SlowWrite;
+
+impl Feed for SlowWrite {
+    const NAME: &'static str = "customers";
+    type Source = UntilForgotten;
+    type Input = CustomerInput;
+
+    fn source(&self) -> UntilForgotten {
+        UntilForgotten
+    }
+
+    fn input(&self, record: &Record) -> serde_json::Value {
+        ImportCustomers::of(CUSTOMERS).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await?;
+        WRITING.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        Ok(())
+    }
+
+    fn batch_size(&self) -> usize {
+        3
+    }
+}
+
+#[laravel::test]
+async fn a_run_in_progress_of_a_forgotten_tenant_stops_and_leaves_no_row_behind() {
+    let deployment = Deployment::new("forgotten");
+    deployment
+        .run(deployment.configure().create(), async || {
+            let id = within(tenant("acme"), start(&SlowWrite)).await?;
+
+            let done = together([true, false].map(|worker| async move {
+                if worker {
+                    let report = Box::pin(within(tenant("acme"), resume(&SlowWrite, id))).await;
+                    return report.map(|report| report.read);
+                }
+                WRITING.notified().await;
+                let deleted = within(tenant("acme"), forget_tenant()).await;
+                FORGOTTEN.notify_one();
+                deleted
+            }))
+            .await;
+
+            let [resumed, forgotten] = &done[..] else {
+                panic!("the worker and the delete are done: {done:?}");
+            };
+            let error = resumed.as_ref().expect_err("the run is gone");
+            assert!(
+                matches!(conveyance(error), Error::UnknownRun { feed: "customers" }),
+                "{error}"
+            );
+            let deleted = *forgotten.as_ref().unwrap();
+            assert_eq!(deleted, 1 + 3 + 1, "the open transaction's rows go too");
+            assert_eq!(runs().await?, []);
+            assert_eq!(staged().await?, []);
+            assert_eq!(quarantine().await?, []);
+            assert_eq!(customers().await?.len(), 2, "the committed batch stays");
             Ok(())
         })
         .await;

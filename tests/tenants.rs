@@ -5,8 +5,9 @@
 mod common;
 
 use common::*;
+use laravel::db;
 use laravel::http::StatusCode;
-use redhaven_conveyance::{Error, resume, run, start, status};
+use redhaven_conveyance::{Error, NoTenant, forget_tenant, resume, run, start, status};
 use redhaven_tenant_contract::{Current, Tenancy};
 
 redhaven_tenant_contract::tenancy!(Tenancy::new("conveyance-tests"));
@@ -177,6 +178,97 @@ async fn a_feed_in_the_wrong_place_is_an_error_before_any_sql() -> laravel::Resu
     }
     assert_eq!(*attempts.lock().unwrap(), Vec::<String>::new());
     assert_eq!(runs().await?, []);
+    Ok(())
+}
+
+/// The tenants with rows in each of Conveyance's tables, on the work's connection.
+async fn holders() -> laravel::Result<[Vec<String>; 3]> {
+    let of = |mut tenants: Vec<String>| {
+        tenants.dedup();
+        tenants
+    };
+    Ok([
+        of(runs().await?.into_iter().map(|row| row.0).collect()),
+        of(staged().await?.into_iter().map(|row| row.0).collect()),
+        of(quarantine().await?.into_iter().map(|row| row.0).collect()),
+    ])
+}
+
+#[laravel::test(app = with_a_warehouse)]
+async fn a_forgotten_tenant_loses_its_rows_on_the_work_s_connection_alone() -> laravel::Result<()> {
+    Box::pin(db::using_connection("warehouse", db::migrate())).await?;
+    let import = async || {
+        for tenant_id in ["acme", "globex"] {
+            within(tenant(tenant_id), run(&ImportCustomers::of(CUSTOMERS))).await?;
+        }
+        within(tenant("acme"), start(&ImportCustomers::of(CUSTOMERS))).await?;
+        within(Current::Central, run(&ImportPlans { text: CUSTOMERS })).await?;
+        Ok::<_, laravel::Error>(())
+    };
+    import().await?;
+    Box::pin(db::using_connection("warehouse", import())).await?;
+    let every = ["", "acme", "globex"].map(str::to_owned).to_vec();
+    let others = ["", "globex"].map(str::to_owned).to_vec();
+
+    let deleted =
+        db::using_connection("warehouse", within(tenant("acme"), forget_tenant())).await?;
+
+    assert_eq!(
+        deleted,
+        2 + 6 + 3,
+        "the runs, the staging, and the quarantine"
+    );
+    let in_the_warehouse = db::using_connection("warehouse", holders()).await?;
+    assert_eq!(
+        in_the_warehouse,
+        [&others, &others, &others].map(Clone::clone)
+    );
+    assert_eq!(holders().await?, [&every, &every, &every].map(Clone::clone));
+    let written = db::using_connection("warehouse", customers()).await?;
+    assert_eq!(
+        of_the_tenant(&written, "acme", |row| &row.0),
+        expected_customers("acme"),
+        "the rows of a feed's write are the application's"
+    );
+
+    assert_eq!(within(tenant("acme"), forget_tenant()).await?, 11);
+    assert_eq!(
+        holders().await?,
+        [&others, &others, &others].map(Clone::clone)
+    );
+    assert_eq!(within(tenant("acme"), forget_tenant()).await?, 0);
+    assert_eq!(quarantine().await?.len(), 6);
+    assert_eq!(staged().await?.len(), 12);
+    Ok(())
+}
+
+/// The application of the tests, with a second database, `warehouse`.
+fn with_a_warehouse() -> laravel::Application {
+    configure()
+        .with_config(|config, _| {
+            config.database.add_connection("warehouse", memory());
+        })
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test(app = common::create)]
+async fn work_in_no_tenant_forgets_nothing_before_any_sql() -> laravel::Result<()> {
+    let attempts = attempts();
+
+    for scope in [Current::Central, Current::Outside, tenant("")] {
+        let error = within(scope, forget_tenant()).await.unwrap_err();
+
+        assert!(error.is::<NoTenant>(), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "the work is in no tenant, so there is no tenant whose runs `forget_tenant` can \
+             delete; call it in the tenant with the tenancy package, before the tenancy package \
+             deletes the tenant"
+        );
+    }
+
+    assert_eq!(*attempts.lock().unwrap(), Vec::<String>::new());
     Ok(())
 }
 
