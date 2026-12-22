@@ -180,14 +180,18 @@ async fn a_next_link_gets_the_query_parameters_of_the_request_that_it_lacks() ->
                     None => client::response()
                         .header(
                             "link",
-                            r#"<https://api.example.com/items?per_page=2&after=1>; rel="next""#,
+                            r#"<https://api.example.com/items?tag=a%20b&per_page=2&tag=c&after=1>; rel="next""#,
                         )
                         .json(json!([{ "id": "1" }])),
                     Some(_) => client::response().json(json!([{ "id": "2" }])),
                 }
             });
-    let source =
-        Rest::new(client::get(format!("{API}/items")).query([("per_page", "2"), ("fields", "id")]));
+    let source = Rest::new(client::get(format!("{API}/items")).query([
+        ("per_page", "2"),
+        ("tag", "a b"),
+        ("tag", "c"),
+        ("fields", "id"),
+    ]));
 
     let first = source.read(None, 2).await?;
     let second = source.read(Some(&first.cursor), 2).await?;
@@ -197,8 +201,51 @@ async fn a_next_link_gets_the_query_parameters_of_the_request_that_it_lacks() ->
     assert_eq!(
         urls,
         [
-            format!("{API}/items?per_page=2&fields=id"),
-            format!("{API}/items?after=1&per_page=2&fields=id"),
+            format!("{API}/items?per_page=2&tag=a+b&tag=c&fields=id"),
+            format!("{API}/items?after=1&per_page=2&tag=a+b&tag=c&fields=id"),
+        ]
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_next_link_changes_a_parameter_of_the_url_and_not_of_the_query() -> laravel::Result<()> {
+    let http =
+        client::fake()
+            .prevent_stray_requests()
+            .with("api.example.com/*", |request: &Request| {
+                match query(request, "offset") {
+                    Some("0") => client::response()
+                        .header("link", r#"</items?limit=1&offset=1>; rel="next""#)
+                        .json(json!([{ "id": "1" }])),
+                    _ => client::response().json(json!([{ "id": "2" }])),
+                }
+            });
+    let in_the_query =
+        Rest::new(client::get(format!("{API}/items")).query([("limit", 1), ("offset", 0)]));
+    let in_the_url = Rest::new(client::get(format!("{API}/items?offset=0")).query([("limit", 1)]));
+
+    let first = in_the_query.read(None, 2).await?;
+    let error = in_the_query
+        .read(Some(&first.cursor), 2)
+        .await
+        .expect_err("the request would send two offsets");
+    let second = in_the_url.read(Some(&first.cursor), 2).await?;
+
+    assert!(
+        matches!(conveyance(&error), Error::Unreadable { record: 0, message } if message == "the \
+            `Link` header names a next page of https://api.example.com/items with other values of \
+            the query parameter `offset` than the request's `query`; give `offset` in the URL of \
+            the request, not in its `query`"),
+        "{error}"
+    );
+    assert_eq!(second.records[0].get("id"), Some("2"));
+    let urls: Vec<String> = http.sent().iter().map(|r| r.url().to_owned()).collect();
+    assert_eq!(
+        urls,
+        [
+            format!("{API}/items?limit=1&offset=0"),
+            format!("{API}/items?offset=1&limit=1"),
         ]
     );
     Ok(())
@@ -293,12 +340,54 @@ async fn a_page_that_lost_records_read_before_stops_the_read() -> laravel::Resul
     Ok(())
 }
 
+/// An API of `total` records, one on a page, whose page 3 is empty.
+fn counted(total: &Arc<AtomicUsize>) -> HttpFake {
+    let total = Arc::clone(total);
+    client::fake().with("api.example.com/*", move |request: &Request| {
+        let records = match query(request, "page") {
+            Some("3") => json!([]),
+            page => json!([{ "id": page.unwrap_or("1") }]),
+        };
+        client::response().json(json!({ "data": records, "total": total.load(Ordering::Relaxed) }))
+    })
+}
+
+#[laravel::test(app = common::create)]
+async fn a_page_with_another_total_stops_the_read() -> laravel::Result<()> {
+    let total = Arc::new(AtomicUsize::new(2));
+    let _http = counted(&total);
+    let source = numbered().total("/total");
+
+    let first = source.read(None, 2).await?;
+    let second = source.read(Some(&first.cursor), 2).await?;
+    let end = source.clone().read(Some(&second.cursor), 2).await?;
+    total.store(3, Ordering::Relaxed);
+    let error = source
+        .read(Some(&first.cursor), 2)
+        .await
+        .expect_err("the API counts another record");
+    let of_an_older_run = source.read(Some("0 2"), 2).await?;
+    let without_a_total = numbered().read(Some(&first.cursor), 2).await?;
+
+    assert_eq!(first.cursor, "0/2 2");
+    assert_eq!(second.cursor, "0/2 3");
+    assert_eq!((end.cursor.as_str(), end.end), ("0/2 3", true));
+    assert!(
+        matches!(conveyance(&error), Error::SourceChanged { change } if change == "its API counted 2 records, and counts 3 now"),
+        "{error}"
+    );
+    assert_eq!(of_an_older_run.cursor, "0/3 3");
+    assert_eq!(without_a_total.cursor, "0 3");
+    Ok(())
+}
+
 #[laravel::test(app = common::create)]
 async fn a_response_without_records_stops_the_read_and_names_the_url() -> laravel::Result<()> {
     let _http = client::fake()
         .with("api.example.com/html*", "<html>")
         .with("api.example.com/empty*", json!({ "items": [] }))
         .with("api.example.com/numbers*", json!({ "data": [1] }))
+        .with("api.example.com/uncounted*", json!({ "data": [] }))
         .with(
             "api.example.com/broken*",
             client::response()
@@ -307,10 +396,10 @@ async fn a_response_without_records_stops_the_read_and_names_the_url() -> larave
         );
     let read = async |path: &str| {
         let source = Rest::new(client::get(format!("{API}/{path}?key=secret"))).records("/data");
-        let source = if path == "broken" {
-            source.records("")
-        } else {
-            source
+        let source = match path {
+            "broken" => source.records(""),
+            "uncounted" => source.total("/total"),
+            _ => source,
         };
         match source.read(None, 2).await {
             Ok(records) => panic!("{path}: {records:?}"),
@@ -334,6 +423,12 @@ async fn a_response_without_records_stops_the_read_and_names_the_url() -> larave
         read("numbers").await,
         format!("the record 1 of the response of {API}/numbers isn't a JSON object")
     );
+    assert_eq!(
+        read("uncounted").await,
+        format!(
+            r#"the response of {API}/uncounted has no whole number at "/total", its total of records"#
+        )
+    );
     assert!(read("broken").await.starts_with(&format!(
         r#"the `Link` header of {API}/broken names the next page "http://[::1", which isn't a URL: "#
     )));
@@ -347,6 +442,7 @@ async fn a_cursor_that_the_source_did_not_write_stops_the_read() -> laravel::Res
     for (source, cursor) in [
         (linked(), "2"),
         (linked(), "x page"),
+        (linked(), "0/x page"),
         (numbered(), "0 two"),
         (numbered(), "0 18446744073709551615"),
     ] {
@@ -360,6 +456,23 @@ async fn a_cursor_that_the_source_did_not_write_stops_the_read() -> laravel::Res
             "{cursor}: {error}"
         );
     }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_read_from_a_record_read_before_fetches_the_page_again() -> laravel::Result<()> {
+    let failures = Arc::new(AtomicUsize::new(0));
+    let http = api(&failures);
+    let source = numbered();
+
+    let first = source.read(None, 2).await?;
+    let again = source.read(None, 2).await?;
+    let skipped = source.read(Some("3 "), 2).await?;
+
+    assert_eq!(first.records[0].get("Customer ID"), Some("C-1"));
+    assert_eq!(again.records[0].get("Customer ID"), Some("C-1"));
+    assert_eq!(skipped.records[0].get("Customer ID"), Some("C-4"));
+    assert_eq!(http.sent().len(), 2);
     Ok(())
 }
 
