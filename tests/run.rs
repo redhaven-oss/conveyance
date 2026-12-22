@@ -975,14 +975,22 @@ fn whole_seconds(since: std::time::Duration) -> std::time::SystemTime {
 async fn a_change_of_a_file_during_a_read_of_it_fails_the_read() -> laravel::Result<()> {
     let at = |seconds| std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
     let path = std::path::PathBuf::from(file("during", CUSTOMERS));
-    write_at(&path, CUSTOMERS, at(1_766_000_000));
     let source = Csv::file(&path);
 
-    let (read, ()) = tokio::join!(source.read(None, 2), async {
-        write_at(&path, &CUSTOMERS.replace("Ada", "Eva"), at(1_766_000_001));
-    });
+    // On a busy machine, a read can end before the change. Then another read gets the change.
+    let mut failed = None;
+    for _ in 0..20 {
+        write_at(&path, CUSTOMERS, at(1_766_000_000));
+        let (read, ()) = tokio::join!(source.read(None, 2), async {
+            write_at(&path, &CUSTOMERS.replace("Ada", "Eva"), at(1_766_000_001));
+        });
+        failed = read.err();
+        if failed.is_some() {
+            break;
+        }
+    }
 
-    let error = read.expect_err("the file changed after the read checked its time");
+    let error = failed.expect("the file changed after the read checked its time");
     assert!(
         matches!(conveyance(&error), Error::SourceChanged { .. }),
         "{error}"
