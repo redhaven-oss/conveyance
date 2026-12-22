@@ -1153,7 +1153,9 @@ fn without_query(url: &str) -> &str {
     url.split_once('?').map_or(url, |(url, _)| url)
 }
 
-/// A table of a database connection of the application, read in the order of its key.
+/// A table of a database of the application, read in the order of its key.
+///
+/// [`Table::new`] reads the default connection of the work, and [`Table::on`] a named one.
 ///
 /// Each record is a row, and names its values by the row's columns. Each value is the text of its
 /// column's value: a number as its decimal, a boolean as `true` or `false`, a date, a time, and a
@@ -1163,29 +1165,52 @@ fn without_query(url: &str) -> &str {
 ///
 /// The key is a column of unique, non-null integers or texts, such as the table's primary key. A
 /// row whose key is before the cursor waits for the next run: a row that changes, or a new row
-/// with a key before the cursor.
+/// with a key before the cursor. [`changed_at`](Table::changed_at) reads such a row in the same
+/// run.
 ///
 /// ```
 /// use redhaven_conveyance::Table;
 ///
-/// let table = Table::on("legacy", "customers");
+/// let table = Table::new("legacy_customers");
+/// let legacy = Table::on("legacy", "customers");
 /// let by_code = Table::on("legacy", "customers").by("code");
+/// let live = Table::on("legacy", "customers").changed_at("updated_at");
 /// ```
 #[derive(Clone, Debug)]
 pub struct Table {
-    connection: Arc<str>,
+    connection: Option<Arc<str>>,
     name: Arc<str>,
     key: Arc<str>,
+    changed_at: Option<Arc<str>>,
 }
 
 impl Table {
-    /// The table `table` of the connection `connection` of the application's database config,
-    /// read in the order of its column `id`.
-    pub fn on(connection: impl Into<Arc<str>>, table: impl Into<Arc<str>>) -> Self {
+    /// The table `table` of the default connection of the work, read in the order of its column
+    /// `id`.
+    ///
+    /// Each read finds the connection again, as `laravel::db::table` does. Inside
+    /// `laravel::db::using_connection`, it is the connection that the call names. So a tenancy
+    /// package that gives each tenant a database, and makes it the default connection of the
+    /// tenant's work, has each tenant read its own table.
+    pub fn new(table: impl Into<Arc<str>>) -> Self {
         Self {
-            connection: connection.into(),
+            connection: None,
             name: table.into(),
             key: Arc::from("id"),
+            changed_at: None,
+        }
+    }
+
+    /// The table `table` of the connection `connection` of the application's database config,
+    /// read in the order of its column `id`.
+    ///
+    /// It reads that connection whatever the default connection of the work is.
+    pub fn on(connection: impl Into<Arc<str>>, table: impl Into<Arc<str>>) -> Self {
+        Self {
+            connection: Some(connection.into()),
+            name: table.into(),
+            key: Arc::from("id"),
+            changed_at: None,
         }
     }
 
@@ -1195,73 +1220,296 @@ impl Table {
         self.key = key.into();
         self
     }
+
+    /// The column `column` holds the time of each row's last change, such as `updated_at`. A run
+    /// then reads the rows that changed while it read the table once more, before it ends.
+    ///
+    /// The run notes the latest time of the table at its start. It reads each row in the order of
+    /// the key. Then it notes the latest time again, and reads the rows whose time is after the
+    /// first and not after the second, in the order of the time, then of the key. So a row that
+    /// changed behind the cursor, and a new row with a key before the cursor, are in the run.
+    ///
+    /// - A run can read a row twice. The later record has the later values, so the feed's
+    ///   [`write`](crate::Feed::write) must replace the row that it wrote before, as an upsert
+    ///   does. The counts of the run's [`Report`](crate::Report) count both records.
+    /// - The second pass ends at the second time, so a table that always changes doesn't hold a
+    ///   run. A row that changes in the second pass waits for the next run.
+    /// - A change moves the row's time after each time that the table had. A row that changes
+    ///   without that waits for the next run: a change in the same tick of the column as the
+    ///   latest time, or a transaction that commits after the run read past its time.
+    /// - A row whose time is null is read once, in the order of the key.
+    ///
+    /// The column holds timestamps, or integers or texts that grow with each change, such as a
+    /// version. A SQLite time is a text, so give each the same format. An index of the column
+    /// and the key serves the second pass.
+    ///
+    /// ```
+    /// use redhaven_conveyance::Table;
+    ///
+    /// let live = Table::on("legacy", "customers").changed_at("updated_at");
+    /// ```
+    #[must_use]
+    pub fn changed_at(mut self, column: impl Into<Arc<str>>) -> Self {
+        self.changed_at = Some(column.into());
+        self
+    }
 }
 
 impl Source for Table {
     async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
-        let after = cursor.map(key_of).transpose()?;
-        let rows = db::table(&*self.name)
-            .connection(&*self.connection)
-            .order_by(&*self.key)
-            .limit(u64::try_from(limit).unwrap_or(u64::MAX));
-        let rows = match after {
-            Some(Key::Number(after)) => rows.filter(col(&*self.key).gt(after)),
-            Some(Key::Text(after)) => rows.filter(col(&*self.key).gt(after)),
-            None => rows,
+        let Some(time) = self.changed_at.as_deref() else {
+            let after = cursor.map(key_of).transpose()?;
+            let (rows, last) = self.after(after, limit).await?;
+            let end = rows.len() < limit;
+            let cursor = last.map_or_default(|key| key.to_string());
+            return Ok(records_of(rows, cursor, end));
         };
-        let rows: Vec<Fields> = rows.get().await?;
-        let end = rows.len() < limit;
-        let last = rows.last().map(|row| self.key_in(row)).transpose()?;
-        let cursor = match last {
-            Some(Key::Number(key)) => format!("n{key}"),
-            Some(Key::Text(key)) => format!("t{key}"),
-            None => cursor.unwrap_or_default().to_owned(),
+        let (rows, pass, end) = match self.pass(time, cursor).await? {
+            Pass::Keys { mark, after } => {
+                let (rows, after) = self.after(after, limit).await?;
+                if rows.len() == limit {
+                    (rows, Pass::Keys { mark, after }, false)
+                } else {
+                    match self.latest(time).await? {
+                        Some(until) if mark.as_ref() != Some(&until) => {
+                            let changes = Pass::Changes {
+                                until,
+                                time: mark,
+                                after: None,
+                            };
+                            (rows, changes, false)
+                        }
+                        _ => (rows, Pass::Keys { mark, after }, true),
+                    }
+                }
+            }
+            Pass::Changes {
+                until,
+                time: at,
+                after,
+            } => {
+                let rows = self.changes(time, &until, at.as_ref(), after.as_ref(), limit);
+                let rows = rows.await?;
+                let end = rows.len() < limit;
+                let (at, after) = match rows.last() {
+                    Some(row) => (Some(self.time_in(row, time)?), Some(self.key_in(row)?)),
+                    None => (at, after),
+                };
+                let changes = Pass::Changes {
+                    until,
+                    time: at,
+                    after,
+                };
+                (rows, changes, end)
+            }
         };
-        let records = rows
-            .into_iter()
-            .map(|row| Record::new(row.0.into_iter().map(|(name, value)| (name, value.text))))
-            .collect();
-
-        Ok(Records::new(records, cursor, end))
+        Ok(records_of(rows, pass.cursor(), end))
     }
 }
 
 impl Table {
-    fn key_in(&self, row: &Fields) -> Result<Key, Error> {
-        let value = row
-            .0
-            .iter()
-            .find(|(name, _)| **name == *self.key)
-            .map(|(_, value)| value);
-        match value {
-            Some(Value {
-                kind: Kind::Number,
-                text,
-            }) => text.parse().map(Key::Number).map_err(|_| self.no_key()),
-            Some(Value {
-                kind: Kind::Text,
-                text,
-            }) => Ok(Key::Text(text.clone())),
-            Some(_) | None => Err(self.no_key()),
+    fn rows(&self) -> db::Builder {
+        db::table(&*self.name).when_some(self.connection.as_deref(), |rows, connection| {
+            rows.connection(connection)
+        })
+    }
+
+    async fn after(
+        &self,
+        after: Option<Key>,
+        limit: usize,
+    ) -> laravel::Result<(Vec<Fields>, Option<Key>)> {
+        let rows: Vec<Fields> = self
+            .rows()
+            .when_some(after.as_ref(), |rows, after| {
+                rows.filter(col(&*self.key).gt(after.value()))
+            })
+            .order_by(&*self.key)
+            .limit(rows_of(limit))
+            .get()
+            .await?;
+        let last = rows.last().map(|row| self.key_in(row)).transpose()?;
+
+        Ok((rows, last.or(after)))
+    }
+
+    async fn latest(&self, time: &str) -> laravel::Result<Option<Key>> {
+        let latest: Option<Fields> = self
+            .rows()
+            .select([col(time).max().alias(time)])
+            .first()
+            .await?;
+        match latest.and_then(|row| row.0.into_iter().next()) {
+            Some((_, value)) if !matches!(value.kind, Kind::Null) => {
+                Ok(Some(value.time().ok_or_else(|| self.no_time(time))?))
+            }
+            _ => Ok(None),
         }
     }
 
-    fn no_key(&self) -> Error {
+    async fn changes(
+        &self,
+        time: &str,
+        until: &Key,
+        at: Option<&Key>,
+        after: Option<&Key>,
+        limit: usize,
+    ) -> laravel::Result<Vec<Fields>> {
+        let mut rows: Vec<Fields> = Vec::new();
+        if let (Some(at), Some(after)) = (at, after) {
+            rows = self
+                .rows()
+                .filter(col(time).eq(at.value()) & col(&*self.key).gt(after.value()))
+                .order_by(&*self.key)
+                .limit(rows_of(limit))
+                .get()
+                .await?;
+        }
+        if rows.len() < limit {
+            let later: Vec<Fields> = self
+                .rows()
+                .filter(col(time).le(until.value()))
+                .when_some(at, |rows, at| rows.filter(col(time).gt(at.value())))
+                .order_by(time)
+                .order_by(&*self.key)
+                .limit(rows_of(limit - rows.len()))
+                .get()
+                .await?;
+            rows.extend(later);
+        }
+        Ok(rows)
+    }
+
+    async fn pass(&self, time: &str, cursor: Option<&str>) -> laravel::Result<Pass> {
+        let Some(cursor) = cursor.filter(|cursor| cursor.starts_with('[')) else {
+            let after = cursor.map(key_of).transpose()?;
+            let mark = self.latest(time).await?;
+            return Ok(Pass::Keys { mark, after });
+        };
+        Ok(Pass::of(cursor).ok_or_else(|| Error::InvalidCursor {
+            cursor: cursor.to_owned(),
+        })?)
+    }
+
+    fn key_in(&self, row: &Fields) -> Result<Key, Error> {
+        row.named(&self.key)
+            .and_then(Value::key)
+            .ok_or_else(|| Error::Unreadable {
+                record: 0,
+                message: format!(
+                    "the key \"{}\" of {} is a column of neither integers nor texts, or a row's \
+                     key is null; give the source a key of unique, non-null integers or texts \
+                     with `by`",
+                    self.key,
+                    self.shown()
+                ),
+            })
+    }
+
+    fn time_in(&self, row: &Fields, time: &str) -> Result<Key, Error> {
+        row.named(time)
+            .and_then(Value::time)
+            .ok_or_else(|| self.no_time(time))
+    }
+
+    fn no_time(&self, time: &str) -> Error {
         Error::Unreadable {
             record: 0,
             message: format!(
-                "the key \"{}\" of the table \"{}\" of the connection \"{}\" is a column of \
-                 neither integers nor texts, or a row's key is null; give the source a key of \
-                 unique, non-null integers or texts with `by`",
-                self.key, self.name, self.connection
+                "the column \"{time}\" of {} holds a value that is no timestamp, integer, or \
+                 text; name a column that holds the time of each row's last change with \
+                 `changed_at`",
+                self.shown()
             ),
+        }
+    }
+
+    fn shown(&self) -> String {
+        match &self.connection {
+            Some(connection) => {
+                format!(
+                    "the table \"{}\" of the connection \"{connection}\"",
+                    self.name
+                )
+            }
+            None => format!("the table \"{}\" of the default connection", self.name),
         }
     }
 }
 
+fn rows_of(limit: usize) -> u64 {
+    u64::try_from(limit).unwrap_or(u64::MAX)
+}
+
+fn records_of(rows: Vec<Fields>, cursor: String, end: bool) -> Records {
+    let records = rows
+        .into_iter()
+        .map(|row| Record::new(row.0.into_iter().map(|(name, value)| (name, value.text))))
+        .collect();
+    Records::new(records, cursor, end)
+}
+
+enum Pass {
+    Keys {
+        mark: Option<Key>,
+        after: Option<Key>,
+    },
+    Changes {
+        until: Key,
+        time: Option<Key>,
+        after: Option<Key>,
+    },
+}
+
+impl Pass {
+    fn cursor(&self) -> String {
+        let shown = |key: &Option<Key>| key.as_ref().map(Key::to_string);
+        match self {
+            Self::Keys { mark, after } => serde_json::json!([shown(mark), shown(after)]),
+            Self::Changes { until, time, after } => {
+                serde_json::json!([until.to_string(), shown(time), shown(after)])
+            }
+        }
+        .to_string()
+    }
+
+    fn of(cursor: &str) -> Option<Self> {
+        let parts: Vec<Option<String>> = serde_json::from_str(cursor).ok()?;
+        let keys: Result<Vec<Option<Key>>, Error> = parts
+            .iter()
+            .map(|part| part.as_deref().map(key_of).transpose())
+            .collect();
+        let mut keys = keys.ok()?.into_iter();
+        match (keys.next()?, keys.next()?, keys.next(), keys.next()) {
+            (mark, after, None, None) => Some(Self::Keys { mark, after }),
+            (Some(until), time, Some(after), None) => Some(Self::Changes { until, time, after }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(PartialEq)]
 enum Key {
     Number(i64),
     Text(String),
+}
+
+impl Key {
+    fn value(&self) -> db::Value<'_> {
+        match self {
+            Self::Number(key) => key.into(),
+            Self::Text(key) => key.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Number(key) => write!(formatter, "n{key}"),
+            Self::Text(key) => write!(formatter, "t{key}"),
+        }
+    }
 }
 
 fn key_of(cursor: &str) -> Result<Key, Error> {
@@ -1279,14 +1527,41 @@ fn key_of(cursor: &str) -> Result<Key, Error> {
 
 struct Fields(Vec<(String, Value)>);
 
+impl Fields {
+    fn named(&self, column: &str) -> Option<&Value> {
+        let mut fields = self.0.iter();
+        fields
+            .find(|(name, _)| name == column)
+            .map(|(_, value)| value)
+    }
+}
+
 struct Value {
     kind: Kind,
     text: String,
 }
 
+impl Value {
+    fn key(&self) -> Option<Key> {
+        match self.kind {
+            Kind::Number => self.text.parse().ok().map(Key::Number),
+            Kind::Text => Some(Key::Text(self.text.clone())),
+            Kind::Time | Kind::Other | Kind::Null => None,
+        }
+    }
+
+    fn time(&self) -> Option<Key> {
+        match self.kind {
+            Kind::Time => Some(Key::Text(self.text.trim_end_matches('Z').to_owned())),
+            _ => self.key(),
+        }
+    }
+}
+
 enum Kind {
     Text,
     Number,
+    Time,
     Other,
     Null,
 }
@@ -1304,23 +1579,16 @@ impl FromRow for Fields {
 
 fn value(row: &Row, at: usize, name: &str) -> laravel::Result<Value> {
     let Ok(text) = row.try_get::<Option<String>>(at) else {
-        let number = row.try_get::<i64>(at).ok().map(|number| number.to_string());
-        if let Some(text) = number {
-            return Ok(Value {
-                kind: Kind::Number,
-                text,
-            });
-        }
-        let text = None
-            .or_else(|| shown::<f64>(row, at))
-            .or_else(|| shown::<bool>(row, at))
-            .or_else(|| shown::<Decimal>(row, at))
-            .or_else(|| shown::<Timestamp>(row, at))
-            .or_else(|| shown::<DateTime>(row, at))
-            .or_else(|| shown::<Date>(row, at))
-            .or_else(|| shown::<Time>(row, at))
-            .or_else(|| shown::<Uuid>(row, at))
-            .or_else(|| shown::<serde_json::Value>(row, at))
+        let value = shown::<i64>(row, at, Kind::Number)
+            .or_else(|| shown::<f64>(row, at, Kind::Other))
+            .or_else(|| shown::<bool>(row, at, Kind::Other))
+            .or_else(|| shown::<Decimal>(row, at, Kind::Other))
+            .or_else(|| shown::<Timestamp>(row, at, Kind::Time))
+            .or_else(|| shown::<DateTime>(row, at, Kind::Other))
+            .or_else(|| shown::<Date>(row, at, Kind::Other))
+            .or_else(|| shown::<Time>(row, at, Kind::Other))
+            .or_else(|| shown::<Uuid>(row, at, Kind::Other))
+            .or_else(|| shown::<serde_json::Value>(row, at, Kind::Other))
             .ok_or_else(|| Error::Unreadable {
                 record: 0,
                 message: format!(
@@ -1328,10 +1596,7 @@ fn value(row: &Row, at: usize, name: &str) -> laravel::Result<Value> {
                      as bytes; select the table's columns in a view, and cast this one to text"
                 ),
             })?;
-        return Ok(Value {
-            kind: Kind::Other,
-            text,
-        });
+        return Ok(value);
     };
     Ok(match text {
         Some(text) => Value {
@@ -1345,8 +1610,12 @@ fn value(row: &Row, at: usize, name: &str) -> laravel::Result<Value> {
     })
 }
 
-fn shown<T: Decode + std::fmt::Display>(row: &Row, at: usize) -> Option<String> {
-    row.try_get::<T>(at).ok().map(|value| value.to_string())
+fn shown<T: Decode + std::fmt::Display>(row: &Row, at: usize, kind: Kind) -> Option<Value> {
+    let value = row.try_get::<T>(at).ok()?;
+    Some(Value {
+        kind,
+        text: value.to_string(),
+    })
 }
 
 #[derive(Clone, Debug)]

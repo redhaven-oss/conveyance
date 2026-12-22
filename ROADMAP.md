@@ -73,7 +73,8 @@ G-12 to G-15 come from watching a run. They are in the order of their use, the m
 
 - **Before.** No database source.
 - **Done.** `Table::on(connection, table)` reads the rows of a table of any connection of the application's database config, in the order of its key: `id`, or the column of `.by(key)`, of unique, non-null integers or texts. The cursor is the last key read, as `n42` or `tC-1`, so a read takes the rows after it, and reads each row once. A record names its values by the row's columns, each the text of its column's value. `tests/table.rs` reads a table by an integer key and by a text key, crashes a run and resumes it after the last key, with a row added before the cursor and one after it, and checks the text of each kind of column. `tests/oracle/` reads 40% of its imports from a table of random rows, with outages on the reads too.
-- **Stays.** Changes after the run read past them. A database source reads in key order, so a row that changes behind the cursor waits for the next run. A column of bytes: a view casts it to text.
+- **Done later.** `Table::new(table)` names no connection, and reads the work's default one, such as the tenant's database. `.changed_at(column)` reads the rows that changed during the pass by the key once more, up to the latest time at that pass's end. `tests/table.rs` changes rows between the reads, with ties of a time across them, on each kind of time, and from a fixed random sequence. `with-tenantry/tests/tenantry.rs` reads a table of each tenant's database.
+- **Stays.** A change in the second pass, or one that the row's time doesn't show: it waits for the next run. A column of bytes: a view casts it to text. A run that starts at the last run's latest time, and not with the whole table.
 - **Was done when.** `Table::on(connection, table).by("id")` reads rows in key order, with the last key as the cursor. `tests/oracle/` runs it against random rows.
 
 ### G-7: A queued job of Conveyance's own
