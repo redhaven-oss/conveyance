@@ -7,7 +7,7 @@ mod common;
 use common::*;
 use laravel::db;
 use laravel::http::StatusCode;
-use redhaven_conveyance::{Error, NoTenant, forget_tenant, resume, run, start, status};
+use redhaven_conveyance::{Error, NoTenant, RunsQuery, forget_tenant, resume, run, start, status};
 use redhaven_tenant_contract::{Current, Tenancy};
 
 redhaven_tenant_contract::tenancy!(Tenancy::new("conveyance-tests"));
@@ -71,6 +71,18 @@ async fn two_tenants_run_one_feed_and_each_has_its_own_rows() -> laravel::Result
 }
 
 #[laravel::test(app = common::create)]
+async fn a_feeds_after_batch_runs_in_the_tenant_of_its_run() -> laravel::Result<()> {
+    for tenant_id in ["acme", "globex"] {
+        let feed = Watched::of(CUSTOMERS);
+
+        within(tenant(tenant_id), run(&feed)).await?;
+
+        assert_eq!(feed.heard(), heard_of_customers(), "`Watched` checks it");
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
 async fn a_tenant_resumes_only_its_own_runs() -> laravel::Result<()> {
     let feed = ImportCustomers::of(CUSTOMERS);
     let id = within(tenant("acme"), start(&feed)).await?;
@@ -117,6 +129,41 @@ async fn a_status_read_outside_a_tenant_is_an_error_before_any_sql() -> laravel:
     let error = within(Current::Outside, status::<ImportCustomers>(id))
         .await
         .unwrap_err();
+
+    assert!(
+        matches!(conveyance(&error), Error::Outside { feed: "customers" }),
+        "{error}"
+    );
+    assert_eq!(*attempts.lock().unwrap(), Vec::<String>::new());
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_tenant_lists_its_own_runs_alone() -> laravel::Result<()> {
+    let feed = ImportCustomers::of(CUSTOMERS);
+    let acme = within(tenant("acme"), start(&feed)).await?;
+    let globex = within(tenant("globex"), start(&feed)).await?;
+
+    for (id, own) in [
+        ("acme", vec![acme]),
+        ("globex", vec![globex]),
+        ("initech", vec![]),
+    ] {
+        let list = redhaven_conveyance::runs::<ImportCustomers>(RunsQuery::default());
+        let page = within(tenant(id), list).await?;
+
+        let found: Vec<_> = page.runs.iter().map(|status| status.report.run).collect();
+        assert_eq!(found, own, "{id}");
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_list_of_runs_outside_a_tenant_is_an_error_before_any_sql() -> laravel::Result<()> {
+    let attempts = attempts();
+
+    let list = redhaven_conveyance::runs::<ImportCustomers>(RunsQuery::default());
+    let error = within(Current::Outside, list).await.unwrap_err();
 
     assert!(
         matches!(conveyance(&error), Error::Outside { feed: "customers" }),

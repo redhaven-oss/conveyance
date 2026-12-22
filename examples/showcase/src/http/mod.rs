@@ -1,11 +1,13 @@
 //! The handlers of the imports: one starts a run, and one reads its quarantine. The status of a
-//! run answers at the route of Conveyance's `StatusRoute`, behind `ensure_imports_token`.
+//! run answers at the route of Conveyance's `StatusRoute`, behind `ensure_imports_token`. The
+//! dashboard is a page that reads the runs from that route.
 
 use laravel::config::Section;
 use laravel::db::{self, col};
 use laravel::http::{Next, StatusCode, middleware};
 use laravel::prelude::*;
 use laravel::str::Uuid;
+use laravel::view::Html;
 use redhaven_conveyance::start as start_run;
 use serde_json::{Value, json};
 
@@ -65,6 +67,21 @@ pub async fn ensure_imports_token(
         403,
     )?;
     Ok(next.run(request).await)
+}
+
+/// The page of the runs. It holds no run, so it needs no token: its script asks for the token, and
+/// reads the runs with it. The policy lets only the page's own script and style run.
+pub async fn dashboard() -> Response {
+    let nonce = laravel::str::random(32);
+    Html::raw(include_str!("dashboard.html").replace("{nonce}", &nonce))
+        .into_response()
+        .with_header(
+            "content-security-policy",
+            format!(
+                "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; \
+                 connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            ),
+        )
 }
 
 /// The records of a run that their input rejected, with their errors.

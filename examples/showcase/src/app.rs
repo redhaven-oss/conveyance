@@ -20,7 +20,7 @@ pub fn configure() -> ApplicationBuilder {
             commands.add::<console::ImportCustomers>();
         })
         .with_routing(|routing, _| {
-            routing.api(routes::api).health("/up");
+            routing.routes(routes::pages).api(routes::api).health("/up");
         })
 }
 
