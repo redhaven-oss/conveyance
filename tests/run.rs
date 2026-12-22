@@ -11,8 +11,8 @@ use laravel::http::client::{self, Request};
 use laravel::time::SignedDuration;
 use laravel::validation::InvalidInput;
 use redhaven_conveyance::{
-    Batch, Csv, Error, Feed, Mapped, OtherVersion, Parquet, Record, Records, Source, State, Xlsx,
-    forget_tenant, prune, resume, run, start, status,
+    Batch, Csv, Error, Feed, Mapped, OtherVersion, Parquet, Record, Records, RunsPage, RunsQuery,
+    Source, State, Xlsx, forget_tenant, prune, resume, run, start, status,
 };
 
 #[laravel::test(app = common::create)]
@@ -575,6 +575,206 @@ async fn a_status_read_of_another_feed_or_an_unknown_id_is_no_run() -> laravel::
         None
     );
     assert!(status::<ImportCustomers>(id).await?.is_some());
+    Ok(())
+}
+
+/// The IDs of the runs of a page, in its order.
+fn ids(page: &RunsPage) -> Vec<laravel::str::Uuid> {
+    page.runs.iter().map(|status| status.report.run).collect()
+}
+
+/// The page of the customers' runs that `query` asks for.
+async fn listed(query: RunsQuery) -> laravel::Result<RunsPage> {
+    redhaven_conveyance::runs::<ImportCustomers>(query).await
+}
+
+#[laravel::test(app = common::create)]
+async fn the_pages_of_the_runs_have_each_run_once_from_the_newest_also_when_many_start_at_once(
+    app: laravel::Application,
+) -> laravel::Result<()> {
+    let feed = ImportCustomers::of(CUSTOMERS);
+    app.freeze_time();
+    let mut started = Vec::new();
+    for _ in 0..3 {
+        let mut at_once = Vec::new();
+        for _ in 0..35 {
+            at_once.push(start(&feed).await?);
+        }
+        at_once.sort_unstable();
+        started.extend(at_once);
+        app.travel(std::time::Duration::from_secs(1));
+    }
+    started.reverse();
+
+    let first = listed(RunsQuery::default()).await?;
+    let between = start(&feed).await?;
+    let second = listed(RunsQuery::default().after(first.next.clone().unwrap())).await?;
+    let third = listed(RunsQuery::default().after(second.next.clone().unwrap())).await?;
+
+    assert_eq!(ids(&first), started[..50]);
+    assert_eq!(ids(&second), started[50..100]);
+    assert_eq!(ids(&third), started[100..]);
+    assert_eq!(third.next, None);
+    assert_eq!(ids(&listed(RunsQuery::default()).await?)[0], between);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_full_last_page_of_runs_has_no_next_and_no_run_is_an_empty_page() -> laravel::Result<()> {
+    let empty = listed(RunsQuery::default()).await?;
+    for _ in 0..50 {
+        start(&ImportCustomers::of(CUSTOMERS)).await?;
+    }
+
+    let full = listed(RunsQuery::default()).await?;
+
+    assert_eq!((empty.runs.len(), empty.next), (0, None));
+    assert_eq!((full.runs.len(), full.next), (50, None));
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_list_of_runs_filters_by_the_state_that_a_status_has() -> laravel::Result<()> {
+    let feed = ImportCustomers::of(CUSTOMERS);
+    let pending = start(&feed).await?;
+    let done = run(&feed).await?.run;
+    let failed = start(&FailsFrom { from: 1 }).await?;
+    let _ = resume(&FailsFrom { from: 1 }, failed)
+        .await
+        .expect_err("the write fails");
+    let running = start(&feed).await?;
+    let unknown = start(&feed).await?;
+    for (id, status) in [(running, "running"), (unknown, "paused")] {
+        db::table("conveyance_runs")
+            .filter(col("id").eq(id))
+            .update(values! { status: status })
+            .await?;
+    }
+
+    for (state, mut expected) in [
+        (State::Pending, vec![pending]),
+        (State::Running, vec![running, unknown]),
+        (State::Failed, vec![failed]),
+        (State::Done, vec![done]),
+    ] {
+        let page = listed(RunsQuery::default().state(state)).await?;
+
+        let mut found = ids(&page);
+        found.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(found, expected, "{state:?}");
+        for listed in page.runs {
+            assert_eq!(listed.state, state);
+            let read = status::<ImportCustomers>(listed.report.run).await?;
+            assert_eq!(read, Some(listed));
+        }
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_list_of_runs_finds_the_runs_that_nothing_changed_for_a_time(
+    app: laravel::Application,
+) -> laravel::Result<()> {
+    use std::time::Duration;
+
+    let feed = ImportCustomers::of(CUSTOMERS);
+    app.freeze_time();
+    let crashed = start(&feed).await?;
+    let outages = outage(8, true);
+    let _ = resume(&feed, crashed)
+        .await
+        .expect_err("the outage stops the attempt");
+    outages.end();
+    let old = start(&feed).await?;
+    app.travel(Duration::from_hours(1));
+    let resumed = start(&feed).await?;
+    app.travel(Duration::from_hours(1));
+    let _ = resume(&FailsFrom { from: 1 }, resumed)
+        .await
+        .expect_err("the write fails");
+    let unchanged = |time| RunsQuery::default().unchanged_for(time);
+
+    let running = listed(unchanged(Duration::from_hours(2)).state(State::Running)).await?;
+    let mut both = ids(&listed(unchanged(Duration::from_hours(2))).await?);
+    both.sort_unstable();
+    let mut expected = [crashed, old];
+    expected.sort_unstable();
+
+    assert_eq!(ids(&running), [crashed]);
+    assert_eq!(both, expected);
+    assert_eq!(ids(&listed(unchanged(Duration::ZERO)).await?).len(), 3);
+    for longer in [
+        Duration::from_secs(2 * 3_600 + 1),
+        Duration::from_hours(24 * 365 * 3_000),
+        Duration::MAX,
+    ] {
+        let page = listed(unchanged(longer)).await?;
+        assert_eq!((page.runs, page.next), (Vec::new(), None), "{longer:?}");
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_list_has_the_runs_of_its_feed_and_tenant_alone_and_a_position_reaches_no_other()
+-> laravel::Result<()> {
+    let feed = ImportCustomers::of(CUSTOMERS);
+    let own = start(&Versioned::<1> { fails: false }).await?;
+    let acme = within(tenant("acme"), start(&feed)).await?;
+    let plans = start(&ImportPlans { text: CUSTOMERS }).await?;
+    let newest = RunsQuery::default().after(format!("253402000000000000-{own}"));
+
+    for query in [RunsQuery::default(), newest] {
+        assert_eq!(ids(&listed(query.clone()).await?), [own], "of each version");
+        let theirs = within(tenant("acme"), listed(query.clone())).await?;
+        assert_eq!(ids(&theirs), [acme]);
+        let other = redhaven_conveyance::runs::<ImportPlans>(query).await?;
+        assert_eq!(ids(&other), [plans]);
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_position_that_no_page_gave_is_a_422_before_any_sql() -> laravel::Result<()> {
+    let id = laravel::str::uuid7();
+    let attempts = attempts();
+
+    for broken in [
+        String::new(),
+        "1".to_owned(),
+        id.to_string(),
+        format!("-1-{id}"),
+        format!("soon-{id}"),
+        format!("{}-{id}", i64::MAX),
+        "1-not-an-id".to_owned(),
+        format!("1-{id}' or 1=1"),
+    ] {
+        let error = listed(RunsQuery::default().after(broken.as_str()))
+            .await
+            .expect_err(&broken);
+        assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY, "{broken}");
+    }
+
+    assert_eq!(*attempts.lock().unwrap(), Vec::<String>::new());
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_list_of_runs_is_one_read_and_leaves_each_run_as_it_is() -> laravel::Result<()> {
+    let feed = FailsFrom { from: 5 };
+    let id = start(&feed).await?;
+    let _ = resume(&feed, id).await.expect_err("the write fails");
+    let before = row_of(id).await?;
+    let attempts = attempts();
+
+    let page = listed(RunsQuery::default()).await?;
+
+    let statements = attempts.lock().unwrap().clone();
+    assert_eq!(ids(&page), [id]);
+    assert_eq!(statements.len(), 1, "{statements:?}");
+    assert!(statements[0].starts_with("select "), "{statements:?}");
+    assert!(!statements[0].contains(" for "), "{statements:?}");
+    assert_eq!(row_of(id).await?, before);
     Ok(())
 }
 
