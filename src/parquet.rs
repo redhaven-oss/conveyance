@@ -8,11 +8,15 @@ use bytes::Bytes;
 use chrono::{DateTime, NaiveTime};
 use num_bigint::{BigInt, Sign};
 use parquet::basic::{ConvertedType, LogicalType};
+use parquet::bloom_filter::Sbbf;
+use parquet::column::page::PageReader;
+use parquet::column::reader::ColumnReader;
 use parquet::data_type::Decimal;
+use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::reader::{
     ChunkReader, FileReader, Length, RowGroupReader, SerializedFileReader,
 };
-use parquet::record::reader::RowIter;
+use parquet::record::reader::{ReaderIter, RowIter, TreeBuilder};
 use parquet::record::{Field, Row};
 use parquet::schema::types::{Type, TypePtr};
 use serde_json::{Number, Value};
@@ -162,12 +166,59 @@ impl<R: Read + Seek> Read for Window<R> {
             .file
             .lock()
             .map_err(|_| io::Error::other("an earlier read of the file panicked"))?;
-        if file.stream_position()? != self.at {
-            file.seek(SeekFrom::Start(self.at))?;
+        let position = file.stream_position()?;
+        if position != self.at {
+            let ahead = self.at.cast_signed().wrapping_sub(position.cast_signed());
+            file.seek_relative(ahead)?;
         }
         let read = file.read(buf)?;
         self.at += read as u64;
         Ok(read)
+    }
+}
+
+struct Remaining<'a> {
+    group: &'a dyn RowGroupReader,
+    from: usize,
+}
+
+impl RowGroupReader for Remaining<'_> {
+    fn metadata(&self) -> &RowGroupMetaData {
+        self.group.metadata()
+    }
+
+    fn num_columns(&self) -> usize {
+        self.group.num_columns()
+    }
+
+    fn get_column_page_reader(
+        &self,
+        column: usize,
+    ) -> parquet::errors::Result<Box<dyn PageReader>> {
+        self.group.get_column_page_reader(column)
+    }
+
+    fn get_column_reader(&self, column: usize) -> parquet::errors::Result<ColumnReader> {
+        let mut reader = self.group.get_column_reader(column)?;
+        match &mut reader {
+            ColumnReader::BoolColumnReader(values) => values.skip_records(self.from),
+            ColumnReader::Int32ColumnReader(values) => values.skip_records(self.from),
+            ColumnReader::Int64ColumnReader(values) => values.skip_records(self.from),
+            ColumnReader::Int96ColumnReader(values) => values.skip_records(self.from),
+            ColumnReader::FloatColumnReader(values) => values.skip_records(self.from),
+            ColumnReader::DoubleColumnReader(values) => values.skip_records(self.from),
+            ColumnReader::ByteArrayColumnReader(values) => values.skip_records(self.from),
+            ColumnReader::FixedLenByteArrayColumnReader(values) => values.skip_records(self.from),
+        }?;
+        Ok(reader)
+    }
+
+    fn get_column_bloom_filter(&self, _column: usize) -> Option<&Sbbf> {
+        None
+    }
+
+    fn get_row_iter(&self, projection: Option<Type>) -> parquet::errors::Result<RowIter<'_>> {
+        RowIter::from_row_group(projection, self)
     }
 }
 
@@ -177,7 +228,7 @@ struct Pages<'a> {
     headers: Vec<String>,
     columns: Vec<TypePtr>,
     at: Position,
-    rows: Option<RowIter<'a>>,
+    rows: Option<ReaderIter>,
     length: u64,
 }
 
@@ -229,14 +280,17 @@ impl<'a> Pages<'a> {
                 break;
             }
             if self.rows.is_none() {
-                let mut rows = group.get_row_iter(None).map_err(unreadable)?;
-                for _ in 0..self.at.row {
-                    if rows.next().is_none() {
-                        break;
-                    }
-                }
+                let remaining = Remaining {
+                    group: group.as_ref(),
+                    from: self.at.row,
+                };
+                let rows = TreeBuilder::new()
+                    .as_iter(group.metadata().schema_descr_ptr(), &remaining)
+                    .map_err(unreadable)?;
                 self.rows = Some(rows);
             }
+            let rows_of_the_group = self.rows_of.get(self.at.group).copied().unwrap_or(0);
+            let wanted = wanted.min(rows_of_the_group.saturating_sub(self.at.row));
             let Some(rows) = self.rows.as_mut() else {
                 break;
             };
@@ -244,7 +298,7 @@ impl<'a> Pages<'a> {
                 records.push(values(&row.map_err(unreadable)?, &self.columns));
                 self.at.row = self.at.row.saturating_add(1);
             }
-            if self.at.row < self.rows_of.get(self.at.group).copied().unwrap_or(0) {
+            if self.at.row < rows_of_the_group {
                 break;
             }
             self.at = Position {
@@ -508,9 +562,9 @@ mod tests {
     };
     use arrow_schema::{DataType, Field as Column, TimeUnit};
     use parquet::arrow::ArrowWriter;
-    use parquet::basic::Type as Physical;
+    use parquet::basic::{Compression, Type as Physical};
     use parquet::data_type::{Int64Type, Int96, Int96Type};
-    use parquet::file::properties::WriterProperties;
+    use parquet::file::properties::{WriterProperties, WriterVersion};
     use parquet::file::writer::SerializedFileWriter;
     use parquet::schema::parser::parse_message_type;
 
@@ -768,6 +822,167 @@ mod tests {
             read.iter()
                 .all(|byte| first.iter().all(|range| !range.contains(byte))),
             "the read read bytes of the first row group: {first:?}"
+        );
+    }
+
+    fn orders(rows: i64, version: WriterVersion, dictionary: bool) -> Arc<[u8]> {
+        let mut tags = ListBuilder::new(StringBuilder::new());
+        let mut visits = ListBuilder::new(ListBuilder::new(Int64Builder::new()));
+        let mut limits = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+        for row in 0..rows {
+            for tag in 0..row % 4 {
+                tags.values()
+                    .append_option((tag != 1).then(|| format!("tag-{row}-{tag}")));
+                limits.keys().append_value(format!("limit-{tag}"));
+                limits.values().append_option((row % 5 != 0).then_some(row));
+                for visit in 0..tag {
+                    visits.values().values().append_value(row * visit);
+                }
+                visits.values().append(tag != 2);
+            }
+            tags.append(row % 7 != 0);
+            limits.append(true).unwrap();
+            visits.append(true);
+        }
+        let numbers = || (0..rows).map(|row| (row % 3 != 0).then_some(row));
+        let note = StructArray::from(vec![(
+            Arc::new(Column::new("number", DataType::Int64, true)),
+            Arc::new(Int64Array::from_iter(numbers())) as ArrayRef,
+        )]);
+        let batch = RecordBatch::try_from_iter::<_, &str>(vec![
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(0..rows)) as ArrayRef,
+            ),
+            (
+                "name",
+                Arc::new(StringArray::from_iter(
+                    numbers().map(|row| row.map(|row| format!("name {row}"))),
+                )),
+            ),
+            (
+                "flag",
+                Arc::new(BooleanArray::from_iter(
+                    numbers().map(|row| row.map(|row| row % 2 == 0)),
+                )),
+            ),
+            (
+                "byte",
+                Arc::new(Int8Array::from_iter(
+                    numbers().map(|row| row.map(|row| i8::try_from(row % 100).unwrap())),
+                )),
+            ),
+            (
+                "ratio",
+                Arc::new(Float32Array::from_iter(numbers().map(|row| {
+                    row.map(|row| f32::from(i16::try_from(row).unwrap()))
+                }))),
+            ),
+            (
+                "score",
+                Arc::new(Float64Array::from_iter(numbers().map(|row| {
+                    row.map(|row| f64::from(i16::try_from(row).unwrap()))
+                }))),
+            ),
+            (
+                "amount",
+                Arc::new(
+                    Decimal128Array::from_iter(numbers().map(|row| row.map(i128::from)))
+                        .with_precision_and_scale(30, 2)
+                        .unwrap(),
+                ),
+            ),
+            ("tags", Arc::new(tags.finish())),
+            ("visits", Arc::new(visits.finish())),
+            ("limits", Arc::new(limits.finish())),
+            ("note", Arc::new(note)),
+        ])
+        .unwrap();
+        let properties = WriterProperties::builder()
+            .set_writer_version(version)
+            .set_dictionary_enabled(dictionary)
+            .set_compression(Compression::SNAPPY)
+            .set_write_batch_size(7)
+            .set_data_page_row_count_limit(7)
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut bytes, batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        bytes.into()
+    }
+
+    #[test]
+    fn a_read_from_a_row_of_a_row_group_gives_the_records_from_that_row() {
+        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+            for dictionary in [false, true] {
+                let bytes = orders(60, version, dictionary);
+                let all = page(&bytes, at(0, 0), 60).records;
+                assert_eq!(all.len(), 60);
+                for row in 0..60 {
+                    for limit in [1, 9, 60] {
+                        let expected: Vec<_> = all.iter().skip(row).take(limit).cloned().collect();
+
+                        let read = page(&bytes, at(0, row), limit);
+
+                        assert_eq!(
+                            read.records, expected,
+                            "{limit} rows from {row}, {version:?}, a dictionary: {dictionary}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_near_the_end_of_a_row_group_asks_for_few_bytes_of_the_pages_before() {
+        let bytes = file(
+            vec![(
+                "name",
+                Arc::new(StringArray::from_iter_values(
+                    (0..200_000).map(|row| format!("name {row}")),
+                )),
+            )],
+            200_000,
+        );
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let counted = Counted {
+            file: std::io::Cursor::new(bytes.to_vec()),
+            read: Arc::clone(&read),
+        };
+
+        let page = read_seekable(counted, at(0, 199_999), 1).unwrap();
+
+        assert_eq!(page.records, [["name 199999"]]);
+        assert!(page.end);
+        let read = read.lock().unwrap().len();
+        assert!(
+            read < bytes.len() / 2,
+            "the read read {read} of {} bytes",
+            bytes.len()
+        );
+    }
+
+    #[test]
+    fn a_buffered_file_keeps_its_buffer_when_a_read_passes_over_pages() {
+        let bytes = orders(600, WriterVersion::PARQUET_2_0, false);
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let counted = Counted {
+            file: std::io::Cursor::new(bytes.to_vec()),
+            read: Arc::clone(&read),
+        };
+        let buffered = std::io::BufReader::with_capacity(4_096, counted);
+
+        let page = read_seekable(buffered, at(0, 590), 1).unwrap();
+
+        assert_eq!(page.records[0][0], "590");
+        let read = read.lock().unwrap().len();
+        assert!(
+            read < bytes.len() * 2,
+            "the read read {read} bytes of a file of {}",
+            bytes.len()
         );
     }
 
