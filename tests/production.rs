@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use common::deployment::{Deployment, driver, together};
 use common::{
     Cancels, CustomerInput, ImportCustomers, counts, customers, expected_customers,
-    expected_quarantine, quarantine, runs, staged, write_customers,
+    expected_quarantine, quarantine, runs, staged,
 };
-use laravel::db::{self, Driver, ErrorKind};
+use laravel::db::{self, Driver, ErrorKind, col, values};
 use redhaven_conveyance::{Batch, Csv, Feed, Record, Report, resume, run, start};
 use serde_json::Value;
 use tokio::sync::Barrier;
@@ -116,8 +116,9 @@ async fn many_workers_of_one_run_apply_each_record_once() {
         .await;
 }
 
-/// Two customers of a CSV text, whose write upserts one at a time. Between the two, the first write
-/// of each run waits until the other run wrote its first customer.
+/// Two customers of a CSV text, whose write updates one at a time. Between the two, the first write
+/// of each run waits until the other run wrote its first customer. An upsert would hang here: on
+/// MySQL, it also locks the end of the table, so the other run could never write its first one.
 struct Crossed {
     text: &'static str,
     met: Arc<Barrier>,
@@ -140,7 +141,11 @@ impl Feed for Crossed {
     async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
         let write = self.writes.fetch_add(1, Ordering::SeqCst);
         for (at, row) in rows.into_iter().enumerate() {
-            write_customers(vec![row], batch).await?;
+            db::table("customers")
+                .filter(col("external_id").eq(row.external_id))
+                .filter(col("tenant_id").eq(batch.tenant().unwrap_or_default()))
+                .update(values! { name: row.name })
+                .await?;
             // SQLite runs one transaction at a time, so there the other run would never come.
             if at == 0 && write < 2 && driver() != Driver::Sqlite {
                 self.met.wait().await;
