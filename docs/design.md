@@ -24,7 +24,7 @@ Conveyance 0.2 does:
 
 Conveyance 0.2 doesn't:
 
-- Queue a run of its own. `resume_job!` writes the application's job for one feed, in the application's crate, as the showcase's `ResumeImport` shows. Its `handle` calls `resume`. The framework has no job that a package can give with a generic feed, so there is no `Resume<F>`. The job's middleware is the application's, so Conveyance never names a tenancy package.
+- Queue a run of its own. `resume_job!` writes the application's job for one feed, in the application's crate, as the showcase's `ResumeImport` shows. Its `handle` calls `resume`. The framework's public API has no job that a package can give with a generic feed, so there is no `Resume<F>`: the README's framework limits name the items. The job's middleware is the application's, so Conveyance never names a tenancy package.
 - Schedule a run or a prune. The application's scheduler starts each.
 - Transform across records, such as a join or a sum. A feed's `check_batch` and `write` get a batch, and can do what they like with it.
 - Decide which rows a sync deletes. The feed's `finish` names them.
@@ -69,7 +69,7 @@ Conveyance 0.2 doesn't:
 | `forget_tenant`, `struct NoTenant` | `forget_tenant` deletes each run, staged record, and quarantined record of the work's tenant on the work's connection, for a tenant whose runs are on a connection that its tenancy package doesn't know. It deletes the runs first: that waits for a step in progress, and stops the next one. Then it deletes the records, a batch at a time. Work in no tenant is `NoTenant`, before any SQL. |
 | `Feed::key` | The key of a valid input. Of the rows of a batch with one key, `write` gets only the last. |
 | `create_tables!` | Writes the migration of the three tables. |
-| `resume_job!` | Writes the application's queued job that resumes a run of one feed. |
+| `resume_job!` | Writes the application's queued job that resumes a run of one feed, with the application's middleware, `unique_id`, `debounce_id`, and `failed`. |
 | `enum Error` | Each reason why Conveyance stopped work. Each message names its fix. |
 
 The code lives in one crate, `redhaven-conveyance`, in nine modules, in this order of use: `record`, `error`, `source`, `input`, `feed`, `tenant`, `run`, `job`, `route`. Below them are the parsers: the CSV parser is `src/csv.rs`, the XLSX reader is `src/xlsx.rs`, the Parquet reader is `src/parquet.rs`, the SSH client is `src/sftp.rs`, and the JSON reader of a page is `src/rest.rs`. None uses the framework or another module, and `src/source.rs` is the way in to each. `tests/architecture.rs` holds the order and both rules.

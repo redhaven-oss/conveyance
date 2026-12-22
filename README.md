@@ -140,6 +140,19 @@ ResumeImport { feed, run, tenant_id: redhaven_tenantry::id()? }.dispatch().await
 
 `middleware` names the job, and gives what its `middleware` method returns. Conveyance never names a tenancy package, and never enters a tenant: the package's middleware puts the job in its tenant, and `resume` reads it there. A job without it fails with `Error::Outside`.
 
+After the middleware, the macro takes the job's `unique_id`, `debounce_id`, and `failed`, in this order, each optional:
+
+```rust
+redhaven_conveyance::resume_job! {
+    pub struct ResumeImport(ImportCustomers);
+    job(tries = 3, unique_for = 1.hours());
+    unique_id = |job| job.run;
+    failed = |job, error| tell_the_team(job.run, error.to_string()).await;
+}
+```
+
+`unique_id` needs `unique` or `unique_for` in `job(..)`, and `debounce_id` needs `debounce_for`. `failed` runs once the job failed for good, and gives a `laravel::Result<()>`. The framework runs it outside the job's middleware, so outside each tenant.
+
 A job that fails goes back on the queue, as its `tries` allow, and its next attempt resumes the run. Two workers can resume one run at the same time. Each batch moves the checkpoint with a compare-and-set, so the second worker finds it moved and goes on from there. Neither stages nor applies a batch twice.
 
 A failed attempt keeps its error in the run's `error` column, and the status `failed`. The next resume claims the run again. A done run clears the error.
@@ -423,8 +436,8 @@ Conveyance can't close these gaps. Each one needs a change in the framework.
 | What is missing in the framework | Result |
 | --- | --- |
 | A `database` feature that compiles without a driver. | Conveyance alone builds only with one of its driver features. In an application, the application's `laravel-rust` gives the driver. |
-| A job that a package can give for any type, and a hook around every job. | No `Resume<F>` job. `resume_job!` writes a job for one feed in the application's crate. Its middleware is the application's, such as the tenancy package's. |
-| A `#[job]` that reads a method that another crate's `macro_rules!` passes on to it. The method's local names don't resolve across the two crates' hygiene. | `resume_job!` writes the job's `middleware` method itself, and takes only what it returns. It takes no `failed`, `unique_id`, or `debounce_id`. A job that needs one is written by hand, with `#[job]`, and its `handle` calls `resume`. |
+| A public way to write and register a job for any type, and a hook around every job. | No `Resume<F>` job. `#[derive(Queueable)]` and `#[job]` refuse a generic type. An `impl` by hand needs `Queueable`'s methods `__store`, `__assemble`, and `__restore`, and a worker finds only a job that a `laravel::queue::__Registration` names, each of one concrete type. All four are outside the framework's public API. So `resume_job!` writes a job for one feed in the application's crate. Its middleware is the application's, such as the tenancy package's. |
+| A `#[job]` that reads a method that another crate's `macro_rules!` passes on to it. The method's local names don't resolve across the two crates' hygiene. | `resume_job!` writes the job's methods itself, and takes what each one gives: `middleware`, `unique_id`, `debounce_id`, and `failed`. None gets the framework's `Attempt` or a service. A job that needs one is written by hand, with `#[job]`, and its `handle` calls `resume`. |
 | A context value that belongs to one task. | A spawned task starts outside the tenant. `clippy.toml` bans each spawn in Conveyance's code. |
 | Model hooks on `upsert`. | `write` sets the tenant column itself, from `Batch::tenant`. |
 | A public, generic upsert of a model. The framework's `__query::<M>()` is outside its public API. | No builder that upserts a model for you. A feed's `write` names its table, as `docs/design.md` says. |

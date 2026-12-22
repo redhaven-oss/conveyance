@@ -4,10 +4,14 @@
 
 mod common;
 
+use std::sync::Mutex;
+
 use common::*;
 use laravel::queue::{self, Job, Next};
+use laravel::str::Uuid;
 use laravel::testing::prelude::*;
 use redhaven_conveyance::{Batch, Csv, Error, Feed, Record, start};
+use redhaven_tenant_contract::Current;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -100,6 +104,74 @@ async fn the_job_has_the_name_of_its_module_and_the_options_it_gives() -> larave
     assert_eq!(<ResumeText as Job>::NAME, "job::ResumeText");
     assert_eq!(<ResumeInTenant as Job>::NAME, "job::ResumeInTenant");
     queue.assert_pushed_where::<ResumeInTenant>(|job| job.queue() == "imports");
+    Ok(())
+}
+
+/// The run, the error, and the scope of each job that failed for good, and how many runs the
+/// database had.
+static FAILED: Mutex<Vec<(Uuid, String, Current, usize)>> = Mutex::new(Vec::new());
+
+async fn keep_failure(run: Uuid, error: String) -> laravel::Result<()> {
+    let scope = redhaven_tenant_contract::current();
+    let count = runs().await?.len();
+    FAILED.lock().unwrap().push((run, error, scope, count));
+    Ok(())
+}
+
+redhaven_conveyance::resume_job! {
+    struct ResumeOnce(ImportText);
+    job(unique);
+    unique_id = |job| job.run;
+}
+
+redhaven_conveyance::resume_job! {
+    struct ResumeLatest(ImportText) {
+        wave: u32,
+    }
+    job(tries = 1, debounce_for = 1.minutes());
+    middleware = |job| in_scope(format!("tenant-{}", job.wave));
+    debounce_id = |job| format!("wave-{}", job.wave);
+    failed = |job, error| keep_failure(job.run, error.to_string()).await;
+}
+
+#[laravel::test(app = common::create)]
+async fn a_unique_job_is_queued_once_for_each_unique_id() -> laravel::Result<()> {
+    let queue = queue::fake();
+    let mut ids = [laravel::str::uuid7(), laravel::str::uuid7()];
+    ids.sort_unstable();
+    let [first, second] = ids;
+
+    for run in [first, second, first] {
+        ResumeOnce { feed: feed(), run }.dispatch().await?;
+    }
+
+    let mut queued: Vec<_> = queue
+        .pushed::<ResumeOnce>()
+        .iter()
+        .map(|job| job.run)
+        .collect();
+    queued.sort_unstable();
+    assert_eq!(queued, [first, second]);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_job_that_failed_for_good_runs_its_failed_part_outside_its_middleware()
+-> laravel::Result<()> {
+    let run = laravel::str::uuid7();
+    let job = || ResumeLatest {
+        feed: feed(),
+        run,
+        wave: 7,
+    };
+
+    let error = job().dispatch().await.expect_err("no run has the ID");
+
+    assert_eq!(<ResumeLatest as Job>::debounce_id(&job()), "wave-7");
+    assert_eq!(
+        *FAILED.lock().unwrap(),
+        [(run, error.to_string(), Current::Outside, 0)]
+    );
     Ok(())
 }
 
