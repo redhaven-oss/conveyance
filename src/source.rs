@@ -24,7 +24,9 @@ use crate::error::Error;
 use crate::parquet::{Error as ParquetError, Page as Groups, Position};
 use crate::record::Record;
 use crate::rest::{Error as RestError, Page as RestPage};
-use crate::sftp::{Connection, Error as SftpError, File as RemoteFile, Login, Server as SftpLogin};
+use crate::sftp::{
+    Connection, Error as SftpError, File as RemoteFile, HostKey, Login, Server as SftpLogin,
+};
 use crate::xlsx::{Error as XlsxError, Page as Sheet};
 
 /// Where the records of a feed come from.
@@ -2083,18 +2085,34 @@ impl Sftp {
         SftpServer {
             host: host.into(),
             port: 22,
-            host_key: host_key.into(),
+            host_key: HostKey::Key(host_key.into()),
+        }
+    }
+
+    /// The SFTP server at `host`, on the port 22, with its host keys from the file `known_hosts`,
+    /// such as `/home/app/.ssh/known_hosts`. Each connection reads the file.
+    ///
+    /// A line of the file names the host in any form that OpenSSH writes: as it is, hashed, or
+    /// with `*`, `?`, and `!`. It names a host on another port than 22 as `[host]:port`. The
+    /// server may have any of its keys in the file. A key on a `@revoked` line stops the run. A
+    /// `@cert-authority` line gives no host key, since Conveyance checks no host certificate. A
+    /// host without a key in the file stops the run before the connection, and nothing adds it.
+    pub fn known_server(host: impl Into<String>, known_hosts: impl Into<PathBuf>) -> SftpServer {
+        SftpServer {
+            host: host.into(),
+            port: 22,
+            host_key: HostKey::KnownHosts(known_hosts.into()),
         }
     }
 }
 
-/// An SFTP server and its host key, before the login of its user. [`Sftp::server`] makes one, and
-/// its login makes the [`Sftp`] that a source reads from.
+/// An SFTP server and its host key, before the login of its user. [`Sftp::server`] or
+/// [`Sftp::known_server`] makes one, and its login makes the [`Sftp`] that a source reads from.
 #[derive(Clone, Debug)]
 pub struct SftpServer {
     host: String,
     port: u16,
-    host_key: String,
+    host_key: HostKey,
 }
 
 impl SftpServer {
@@ -2109,6 +2127,10 @@ impl SftpServer {
     }
 
     /// The login of `user` with `password`.
+    ///
+    /// A server that takes no password by itself can ask for it, by a keyboard-interactive login.
+    /// Then the password answers its one hidden prompt. A server that asks for more, such as a
+    /// one-time code, stops the run. The password never answers a prompt that shows its answer.
     pub fn password(self, user: impl Into<String>, password: impl Into<String>) -> Sftp {
         self.login(user.into(), Login::Password(password.into()))
     }
@@ -2120,6 +2142,7 @@ impl SftpServer {
             Login::Key {
                 key: key.into(),
                 passphrase: None,
+                certificate: None,
             },
         )
     }
@@ -2137,8 +2160,40 @@ impl SftpServer {
             Login::Key {
                 key: key.into(),
                 passphrase: Some(passphrase.into()),
+                certificate: None,
             },
         )
+    }
+
+    /// The login of `user` with `certificate`, the user certificate of the private key `key`, both
+    /// in the OpenSSH format. The certificate is the text of a file such as `id_ed25519-cert.pub`.
+    /// The `passphrase` is that of an encrypted key.
+    pub fn certificate(
+        self,
+        user: impl Into<String>,
+        key: impl Into<String>,
+        passphrase: Option<String>,
+        certificate: impl Into<String>,
+    ) -> Sftp {
+        self.login(
+            user.into(),
+            Login::Key {
+                key: key.into(),
+                passphrase,
+                certificate: Some(certificate.into()),
+            },
+        )
+    }
+
+    /// The login of `user` with a key of the SSH agent at `socket`, the path in the environment
+    /// variable `SSH_AUTH_SOCK`.
+    ///
+    /// The server gets the agent's keys and certificates in the agent's order, and at most six of
+    /// them, since a server ends a connection after a few refusals. The agent keeps its keys, and
+    /// signs each login. The agent is reached by a Unix socket, so on Windows the login stops the
+    /// run.
+    pub fn agent(self, user: impl Into<String>, socket: impl Into<PathBuf>) -> Sftp {
+        self.login(user.into(), Login::Agent(socket.into()))
     }
 
     fn login(self, user: String, login: Login) -> Sftp {
@@ -2217,6 +2272,13 @@ impl Remote {
             ..
         } = &*self.server.login;
         let server = format!("the SFTP server \"{host}:{port}\"");
+        let host_key = match host_key {
+            HostKey::Key(key) => format!("\"{key}\""),
+            HostKey::KnownHosts(file) => format!(
+                "an unrevoked key in the known_hosts file \"{}\"",
+                file.display()
+            ),
+        };
         let message = match error {
             SftpError::InvalidHostKey { message } => {
                 format!("the host key of {server} isn't an OpenSSH public key: {message}")
@@ -2225,12 +2287,29 @@ impl Remote {
                 "the private key of the user \"{user}\" of {server} isn't an OpenSSH private \
                  key, or its passphrase is wrong: {message}"
             ),
+            SftpError::InvalidCertificate { message } => format!(
+                "the certificate of the user \"{user}\" of {server} isn't an OpenSSH certificate: \
+                 {message}"
+            ),
+            SftpError::InvalidKnownHosts { message } => format!(
+                "the source expects {host_key} for {server}, and can't read the file: {message}"
+            ),
+            SftpError::UnknownHost { name } => format!(
+                "the source expects {host_key} for {server}, and the file has none for \"{name}\", \
+                 where a @cert-authority line gives none"
+            ),
+            SftpError::Agent { message } => {
+                format!("the SSH agent gave the user \"{user}\" no login to {server}: {message}")
+            }
             SftpError::Unreachable { message } => format!("{server} can't be reached: {message}"),
             SftpError::OtherHostKey { presented } => format!(
-                "{server} presented the host key \"{presented}\", and the source expects \
-                 \"{host_key}\""
+                "{server} presented the host key \"{presented}\", and the source expects {host_key}"
             ),
             SftpError::Refused => format!("{server} refused the login of the user \"{user}\""),
+            SftpError::AskedForMore => format!(
+                "{server} asked the user \"{user}\" for more than one password, such as a one-time \
+                 code"
+            ),
             SftpError::NoFile => format!("{server} has no file \"{}\"", self.path),
             SftpError::Failed { message } => {
                 format!("{server} failed the open of \"{}\": {message}", self.path)
