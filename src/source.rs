@@ -1794,6 +1794,14 @@ mod tests {
     }
 
     #[test]
+    fn the_debug_text_of_a_parked_reader_names_it_and_leaves_its_file_out() {
+        let parked = Parked::<u32, Sheet, XlsxError>::default();
+        parked.park(2, Reader::new(|_| std::future::ready(())));
+
+        assert_eq!(format!("{parked:?}"), "Parked { .. }");
+    }
+
+    #[test]
     fn a_position_past_the_end_of_a_parquet_file_is_a_change_of_the_source() {
         let error = not_parquet(ParquetError::PastTheEnd {
             position: Position { group: 3, row: 1 },
