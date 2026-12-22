@@ -10,7 +10,7 @@ use tracing::Span;
 use tracing::field::Empty;
 
 use crate::error::{Error, OtherVersion};
-use crate::feed::{Batch, Feed, Run};
+use crate::feed::{Batch, BatchCounts, Feed, Run};
 use crate::input::{self, Checked, InvalidInput};
 use crate::record::Record;
 use crate::source::Source;
@@ -373,6 +373,10 @@ pub async fn start<F: Feed>(_: &F) -> laravel::Result<Uuid> {
 ///   errors, after a comma.
 /// - `conveyance.batch`, `first`, `records`, `written`, `rejected`: the run committed a batch.
 ///   `first` is the number of its first record, and the counts are the batch's.
+/// - `conveyance.after_batch_failed`, at the `warn` level, `feed`, `run`, `tenant`, `first`: the
+///   feed's [`after_batch`](Feed::after_batch) failed for the batch whose first record is `first`,
+///   and the run goes on. The event has the fields of the span too, for a subscriber that keeps
+///   only warnings.
 /// - `conveyance.done`, `read`, `written`, `rejected`: the call ended the run.
 #[tracing::instrument(
     name = "conveyance.run",
@@ -952,7 +956,41 @@ async fn apply<F: Feed>(
     })
     .await?;
 
-    Ok(applied.map(|(moved, fields)| committed(progress, moved, fields)))
+    let Some((moved, fields)) = applied else {
+        return Ok(None);
+    };
+    let moved = committed(progress, moved, fields);
+    notify(feed, &batch, progress, &moved).await;
+    Ok(Some(moved))
+}
+
+async fn notify<F: Feed>(feed: &F, batch: &Batch, before: &Progress, after: &Progress) {
+    if !matches!(db::in_transaction(), Ok(false)) {
+        return;
+    }
+    let run = Run::of(
+        batch.tenant().map(str::to_owned),
+        batch.run(),
+        after.fetched,
+        after.written,
+        after.rejected,
+    );
+    let counts = BatchCounts::of(
+        after.applied - before.applied,
+        after.written - before.written,
+        after.rejected - before.rejected,
+        run,
+    );
+    if Box::pin(feed.after_batch(batch, &counts)).await.is_err() {
+        tracing::warn!(
+            name: "conveyance.after_batch_failed",
+            feed = F::NAME,
+            run = %batch.run(),
+            tenant = batch.tenant(),
+            first = batch.first(),
+            "a feed's `after_batch` failed, and the run goes on"
+        );
+    }
 }
 
 fn committed(before: &Progress, after: Progress, fields: Vec<(i64, String)>) -> Progress {

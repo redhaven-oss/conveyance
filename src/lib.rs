@@ -129,7 +129,7 @@ mod tenant;
 mod xlsx;
 
 pub use self::error::{Error, NoTenant, OtherVersion};
-pub use self::feed::{Batch, Feed, Run};
+pub use self::feed::{Batch, BatchCounts, Feed, Run};
 pub use self::input::Input;
 pub use self::record::Record;
 pub use self::route::{StatusRoute, show_status};

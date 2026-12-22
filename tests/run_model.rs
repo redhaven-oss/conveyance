@@ -62,6 +62,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "update",
             "write",
             "insert",
+            "notify",
         ],
     ),
     ("run::claim", &["first", "update", "reread"]),
@@ -71,6 +72,7 @@ const AWAITS: &[(&str, &[&str])] = &[
         &["read", "transaction(Ok)", "update", "insert"],
     ),
     ("run::finish", &["transaction(Ok)", "update", "finish"]),
+    ("run::notify", &["after_batch"]),
     ("run::reread", &["first"]),
     (
         "run::resume",
@@ -141,6 +143,9 @@ enum Step {
     /// the counts of the rows that it rejected, writes the valid records, and puts the others in
     /// the quarantine.
     Apply { numbers: Vec<usize> },
+    /// `run::notify`: the feed's `after_batch`, after the batch of these numbers committed. An error
+    /// of it stops nothing.
+    Notify { numbers: Vec<usize> },
     /// `run::finish`: the transaction that moves the row to `done`, and runs the feed's `finish`
     /// when it did.
     Finish,
@@ -180,6 +185,8 @@ struct State {
     writes: [u8; 4],
     /// How many times the quarantine got each record, by its ID.
     quarantined: [u8; 4],
+    /// How many times the feed's `after_batch` ran for the batch of each staged number, from 1.
+    heard: Vec<u8>,
     /// How many times the feed's `finish` ran.
     finished: u8,
     workers: Vec<Worker>,
@@ -276,6 +283,7 @@ impl Model for Run {
             staging: Vec::new(),
             writes: [0; 4],
             quarantined: [0; 4],
+            heard: Vec::new(),
             finished: 0,
             workers: vec![worker; self.workers],
             faults: 0,
@@ -320,6 +328,10 @@ impl Model for Run {
                 let worker = &mut state.workers[index];
                 worker.step = Step::Idle;
                 worker.progress = None;
+                state.faults += 1;
+            }
+            Action::Error(index) if matches!(last.workers[index].step, Step::Notify { .. }) => {
+                self.step(&mut state, index);
                 state.faults += 1;
             }
             Action::Error(index) => {
@@ -379,6 +391,22 @@ impl Model for Run {
                             let id = usize::from(id);
                             state.writes[id] + state.quarantined[id] == 1
                         })
+                },
+            ),
+            Property::<Self>::always(
+                "a feed's after_batch never runs before its batch is committed",
+                |_, state| state.heard.len() <= state.row.applied,
+            ),
+            Property::<Self>::always(
+                "a feed's after_batch runs at most once for a batch",
+                |_, state| state.heard.iter().all(|&times| times <= 1),
+            ),
+            Property::<Self>::always(
+                "a feed's after_batch runs for each batch when no worker stops",
+                |_, state| {
+                    state.faults > 0
+                        || !state.workers.iter().all(Worker::is_finished)
+                        || state.heard == vec![1; state.row.applied]
                 },
             ),
             Property::<Self>::always(
@@ -483,7 +511,7 @@ impl Run {
                 let progress = worker.progress.as_mut().expect("a read progress");
                 if state.row.applied == progress.applied && state.row.status != Status::Done {
                     let last = numbers.last().copied().unwrap_or(progress.applied);
-                    for number in numbers {
+                    for &number in &numbers {
                         let id = state.staging[number - 1];
                         if valid(usize::from(id)) {
                             state.writes[usize::from(id)] += 1;
@@ -497,11 +525,12 @@ impl Run {
                     state.row.applied = last;
                     state.row.written = progress.written;
                     state.row.rejected = progress.rejected;
-                    progress.next()
+                    Step::Notify { numbers }
                 } else {
                     Step::Reread
                 }
             }
+            Step::Notify { numbers } => notify(state, &worker, numbers),
             Step::Finish => {
                 let progress = worker.progress.as_mut().expect("a read progress");
                 let row = state.row;
@@ -565,6 +594,15 @@ impl Run {
             },
         }
     }
+}
+
+/// The call of the feed's `after_batch` for the batch of the staged `numbers`.
+fn notify(state: &mut State, worker: &Worker, numbers: Vec<usize>) -> Step {
+    for number in numbers {
+        state.heard.resize(state.heard.len().max(number), 0);
+        state.heard[number - 1] += 1;
+    }
+    worker.progress.expect("a read progress").next()
 }
 
 fn check(run: Run) {

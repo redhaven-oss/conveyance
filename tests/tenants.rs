@@ -71,6 +71,18 @@ async fn two_tenants_run_one_feed_and_each_has_its_own_rows() -> laravel::Result
 }
 
 #[laravel::test(app = common::create)]
+async fn a_feeds_after_batch_runs_in_the_tenant_of_its_run() -> laravel::Result<()> {
+    for tenant_id in ["acme", "globex"] {
+        let feed = Watched::of(CUSTOMERS);
+
+        within(tenant(tenant_id), run(&feed)).await?;
+
+        assert_eq!(feed.heard(), heard_of_customers(), "`Watched` checks it");
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
 async fn a_tenant_resumes_only_its_own_runs() -> laravel::Result<()> {
     let feed = ImportCustomers::of(CUSTOMERS);
     let id = within(tenant("acme"), start(&feed)).await?;

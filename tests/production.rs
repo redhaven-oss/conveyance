@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::deployment::{Deployment, driver, together};
 use common::{
-    CUSTOMERS, Cancels, CustomerInput, ImportCustomers, conveyance, counts, customers,
-    expected_customers, expected_quarantine, quarantine, runs, staged, tenant, within,
+    CUSTOMERS, Cancels, CustomerInput, Heard, ImportCustomers, Watched, conveyance, counts,
+    customers, expected_customers, expected_quarantine, quarantine, runs, staged, tenant, within,
     write_customers,
 };
 use laravel::db::{self, Driver, ErrorKind, col, values};
@@ -114,6 +114,50 @@ async fn many_workers_of_one_run_apply_each_record_once() {
             // Each worker that found the run not done claimed it once. A worker that came after the
             // end found it done, and claimed nothing.
             assert!((1..=8).contains(&attempts), "{attempts} attempts");
+            Ok(())
+        })
+        .await;
+}
+
+#[laravel::test]
+async fn many_workers_of_one_run_hear_of_each_batch_once() {
+    let deployment = Deployment::new("heard");
+    deployment
+        .run(deployment.configure().create(), async || {
+            let feed = Watched {
+                batch: 7,
+                ..Watched::of(many(240))
+            };
+            let id = start(&feed).await?;
+
+            let reports = together((0..8).map(|_| {
+                let feed = Watched {
+                    batch: 7,
+                    heard: Arc::clone(&feed.heard),
+                    ..Watched::of(feed.text)
+                };
+                async move { resume(&feed, id).await }
+            }))
+            .await;
+
+            for report in reports {
+                report?;
+            }
+            let mut batches: Vec<_> = feed
+                .heard()
+                .into_iter()
+                .filter_map(|heard| match heard {
+                    Heard::Batch(first, (records, ..), _) => Some((first, records)),
+                    Heard::Finish => None,
+                })
+                .collect();
+            batches.sort_unstable();
+            let mut next = 1;
+            for (first, records) in batches {
+                assert_eq!(first, next, "one call for each batch");
+                next += records;
+            }
+            assert_eq!(next, 241);
             Ok(())
         })
         .await;

@@ -333,7 +333,7 @@ A feed that needs no audit trail of its records sets `const KEEPS_STAGING: bool 
 
 ## Watching a run
 
-An application watches a run in five ways: its status, the route of its status, its quarantine, its traces, and its feed's `finish`.
+An application watches a run in six ways: its status, the route of its status, its quarantine, its traces, its feed's `after_batch`, and its feed's `finish`.
 
 `status::<F>(run)` reads the run's row in the work's tenant, and returns its `Status`, or `None` for a run of another tenant, another feed, or an unknown ID. It reads the tenant as `resume` does, before any SQL. It writes nothing, takes no lock, and never claims or resumes the run, so a request can poll a run that a queued job resumes:
 
@@ -354,7 +354,7 @@ A `Status` has the run's `state`, the `Report` of its committed batches, its att
 
 The quarantine holds each record that the run rejected, with its errors, in `conveyance_quarantine`, as [the audit trail and the quarantine](#the-audit-trail-and-the-quarantine) says. Read it with a filter on `tenant_id` and `run_id`.
 
-Each `resume` is a `tracing` span, `conveyance.run`, with the run's `feed`, `run`, and `tenant`. At its end, the span has the run's `attempt`, `read`, `written`, `rejected`, and `status`: `done`, or `failed` with `otel.status_code` set to `error`. In it, the run emits an event for each committed batch, `conveyance.batch`, with the number of its first record and its counts; one for each record that went to the quarantine, `conveyance.quarantine`, at the `debug` level, with its number and the names of the fields with errors; one for the end of the run, `conveyance.done`; and one when the call goes on after a failed attempt, `conveyance.retry`, or after an attempt that never ended the run, as in a crash, `conveyance.resume`. When the database cancels a transaction of the run, as in a deadlock, and the run does it again, it emits `conveyance.cancelled`, with the checkpoint and the number of the retry. A batch that ran twice still has one `conveyance.batch`. No span or event holds a value of a record or an error's message, since both can quote tenant data. The doc of `resume` lists each field.
+Each `resume` is a `tracing` span, `conveyance.run`, with the run's `feed`, `run`, and `tenant`. At its end, the span has the run's `attempt`, `read`, `written`, `rejected`, and `status`: `done`, or `failed` with `otel.status_code` set to `error`. In it, the run emits an event for each committed batch, `conveyance.batch`, with the number of its first record and its counts; one for each record that went to the quarantine, `conveyance.quarantine`, at the `debug` level, with its number and the names of the fields with errors; one for the end of the run, `conveyance.done`; and one when the call goes on after a failed attempt, `conveyance.retry`, or after an attempt that never ended the run, as in a crash, `conveyance.resume`. When the database cancels a transaction of the run, as in a deadlock, and the run does it again, it emits `conveyance.cancelled`, with the checkpoint and the number of the retry. A batch that ran twice still has one `conveyance.batch`. An `after_batch` that fails is `conveyance.after_batch_failed`, at the `warn` level, with the feed, the run, the tenant, and the number of the batch's first record. No span or event holds a value of a record or an error's message, since both can quote tenant data. The doc of `resume` lists each field.
 
 Laravel for Rust sets up `tracing` itself, and its `opentelemetry` feature exports the spans, as its [tracing guide](https://laravel.com/rust/docs/tracing) says. Conveyance depends on no OpenTelemetry crate. The span of a run is a child of the span around it, such as the queued job's, and the framework's spans of the run's queries are its children. Laravel exports each span with its fields, so the totals of a run reach OpenTelemetry on the span. It exports the events of the application's own code, but not those of a crate from crates.io, such as Conveyance's: they go to the application's log channels, and not to OpenTelemetry. A subscriber of the application's own with a `tracing-opentelemetry` layer, in place of Laravel's exporter, gets them too.
 
@@ -373,6 +373,17 @@ It registers `GET {prefix}/runs/{run}` in the `api` group, so `/api/imports/runs
 ```json
 {"status": "failed", "run": "019b4f3e-7a10-7c3e-9d2a-5b6c7d8e9f01", "read": 6, "written": 2, "rejected": 2, "attempts": 1, "started_at": "2026-12-21T09:30:00Z", "updated_at": "2026-12-21T09:30:02Z", "finished_at": null}
 ```
+
+`Feed::after_batch` runs after each batch commits, outside its transaction. A feed that pushes its progress, such as to a websocket, does it there. It gets the `Batch` and its `BatchCounts`: the batch's records, written, and rejected, and the `Run` with its counts so far. It gets no record:
+
+```rust
+async fn after_batch(&self, batch: &Batch, counts: &BatchCounts) -> laravel::Result<()> {
+    let run = counts.run();
+    self.progress.push(batch.run(), run.written(), run.rejected()).await
+}
+```
+
+It runs in the run's tenant, and at most once for a batch. A crash between the commit and the call skips it, and no resume makes up for it, so `status` and `finish` are the source of truth. Its failure stops nothing: the run goes on, and emits an event without the error. A panic isn't caught, and ends the call of `resume`. The run waits for each call, so a slow one slows the run: queue slow work. The call of the last batch comes before the same worker's `finish`. With two workers of one run, calls can come out of order, and after `finish`. A run inside a transaction of the caller calls it for no batch, since none is committed yet.
 
 `Feed::finish` runs once, at the end of the run, in the transaction that marks it done, with the run's counts in its `Run`. A feed that tells the application of the end, such as with an event or a notification, does it there. It runs only when the run is done, so a `finish` that fails rolls the end back, and a resume runs it again.
 

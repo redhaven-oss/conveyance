@@ -26,7 +26,7 @@ Three rules hold for each gap:
 | G-12 | A list of a feed's runs. | Open. |
 | G-13 | Metrics of runs. | Open. |
 | G-14 | A dashboard of runs. | Open. |
-| G-15 | A callback per batch. | Open. |
+| G-15 | A callback per batch. | Done, at most once for a batch. |
 
 G-12 to G-15 come from watching a run. They are in the order of their use, the most useful first.
 
@@ -133,6 +133,7 @@ Closed by the macro. What it can't do stays a limit of Conveyance.
 
 ### G-15: A callback per batch
 
-- **What it has now.** `Feed::write` runs once for each batch, in the batch's transaction, with its `Batch`: the tenant, the run, and the number of its first record. `status` reads the counts of the committed batches, and `Feed::finish` runs at the end of the run.
-- **Stays.** Progress by polling, which `status` gives. A callback in the batch's transaction would slow or fail the batch when it is slow or fails.
-- **Done when.** An application needs each batch's progress pushed, such as to a websocket, where polling isn't enough. Then a callback runs after the batch commits, outside its transaction, with the batch's counts, and its failure doesn't fail the run. A crash between the commit and the callback skips it.
+- **Before.** `Feed::write` runs once for each batch, in the batch's transaction, with its `Batch`: the tenant, the run, and the number of its first record. `status` reads the counts of the committed batches, and `Feed::finish` runs at the end of the run.
+- **Done.** `Feed::after_batch(&Batch, &BatchCounts)` runs after each batch commits, outside its transaction and in the run's tenant. `BatchCounts` gives the batch's counts, and the `Run` with its counts so far. By default, it does nothing. Its failure is the event `conveyance.after_batch_failed`, without the error, and the run goes on. `tests/run.rs` checks each call and its counts, a write that fails, a retry, a deadlock, a callback that fails, and the order with `finish`. `tests/run_model.rs` checks that no call comes before its commit, or twice for one batch.
+- **Stays.** A second call after a crash. `status` and `finish` are the source of truth. The run waits for the callback, so an application queues slow work. A run inside a transaction of the caller has no call.
+- **Was done when.** A callback runs after the batch commits, outside its transaction, with the batch's counts, and its failure doesn't fail the run. A crash between the commit and the callback skips it.

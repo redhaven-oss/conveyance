@@ -422,6 +422,11 @@ async fn a_transaction_that_the_database_cancels_runs_again_in_the_same_attempt(
             [call(1, &["C-1", "C-2"]), call(5, &["C-1"]), call(0, &[])].concat(),
             "each write gets the same rows again"
         );
+        assert_eq!(
+            *feed.after.lock().unwrap(),
+            [1, 3, 5],
+            "once for each batch"
+        );
     }
     Ok(())
 }
@@ -2604,6 +2609,72 @@ async fn a_worker_that_finds_its_run_done_does_not_finish_it_again() -> laravel:
         3,
         "the worker that ended the run deleted nothing"
     );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_feed_hears_of_each_batch_after_its_commit_and_before_its_finish() -> laravel::Result<()>
+{
+    let feed = Watched::of(CUSTOMERS);
+
+    let report = run(&feed).await?;
+
+    assert_eq!(feed.heard(), heard_of_customers());
+    let _ = resume(&feed, report.run).await?;
+    assert_eq!(
+        feed.heard(),
+        heard_of_customers(),
+        "a done run has no batch"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_feed_hears_only_of_the_batches_that_its_attempt_committed() -> laravel::Result<()> {
+    let stopped = |stops_at| Watched {
+        stops_at: Some(stops_at),
+        ..Watched::of(CUSTOMERS)
+    };
+    let heard = heard_of_customers();
+    let (first, second, last) = (stopped(5), stopped(0), Watched::of(CUSTOMERS));
+    let id = start(&first).await?;
+
+    let _ = resume(&first, id).await.expect_err("the write fails");
+    let _ = resume(&second, id).await.expect_err("the finish fails");
+    let report = resume(&last, id).await?;
+
+    assert_eq!(first.heard(), heard[..2], "the third batch rolled back");
+    assert_eq!(second.heard(), heard[2..]);
+    assert_eq!(last.heard(), heard[3..]);
+    assert_eq!(counts(&report), (6, 3, 3));
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_feed_whose_after_batch_fails_has_its_run_done_in_one_attempt() -> laravel::Result<()> {
+    let feed = Watched {
+        fails: true,
+        ..Watched::of(CUSTOMERS)
+    };
+
+    let report = run(&feed).await?;
+
+    assert_eq!((counts(&report), report.attempts), ((6, 3, 3), 1));
+    assert_eq!(feed.heard(), heard_of_customers());
+    assert_eq!(customers().await?, expected_customers(""));
+    let done = status::<Watched>(report.run).await?.expect("the run");
+    assert_eq!((done.state, done.error), (State::Done, None));
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_inside_a_transaction_of_the_caller_has_no_batch_to_hear_of() -> laravel::Result<()> {
+    let feed = Watched::of(CUSTOMERS);
+
+    let report = Box::pin(db::transaction(async |_| run(&feed).await)).await?;
+
+    assert_eq!(counts(&report), (6, 3, 3));
+    assert_eq!(feed.heard(), [Heard::Finish]);
     Ok(())
 }
 

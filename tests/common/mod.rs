@@ -12,7 +12,7 @@ use laravel::config::database::ConnectionConfig;
 use laravel::db::{self, DatabaseError, ErrorKind, ServerError, Values, col, values};
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
-use redhaven_conveyance::{Batch, Csv, Feed, Record, Report};
+use redhaven_conveyance::{Batch, BatchCounts, Csv, Feed, Record, Report, status};
 use redhaven_tenant_contract::{Current, Id};
 use serde_json::{Value, json};
 
@@ -335,6 +335,8 @@ pub struct Cancels {
     pub errno: Option<u16>,
     /// The number of the first record, and the external IDs, of each write, and 0 for `finish`.
     pub calls: Mutex<Vec<(u64, Vec<String>)>>,
+    /// The number of the first record of each batch that `after_batch` got.
+    pub after: Mutex<Vec<u64>>,
 }
 
 impl Cancels {
@@ -344,6 +346,7 @@ impl Cancels {
             kind,
             errno,
             calls: Mutex::default(),
+            after: Mutex::default(),
         }
     }
 
@@ -379,6 +382,15 @@ impl Feed for Cancels {
         self.call(batch.first(), ids).await
     }
 
+    fn after_batch(
+        &self,
+        batch: &Batch,
+        _: &BatchCounts,
+    ) -> impl Future<Output = laravel::Result<()>> {
+        self.after.lock().unwrap().push(batch.first());
+        std::future::ready(Ok(()))
+    }
+
     async fn finish(&self, _: &redhaven_conveyance::Run) -> laravel::Result<()> {
         self.call(0, Vec::new()).await
     }
@@ -386,6 +398,115 @@ impl Feed for Cancels {
     fn batch_size(&self) -> usize {
         2
     }
+}
+
+/// What a [`Watched`] heard of its run. Counts are read, written, and rejected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Heard {
+    /// A call of `after_batch`: the number of the batch's first record, the batch's counts, and
+    /// the run's.
+    Batch(u64, (u64, u64, u64), (u64, u64, u64)),
+    /// A call of `finish`.
+    Finish,
+}
+
+/// The customers of a CSV text, whose feed keeps each call of `after_batch` and `finish`.
+pub struct Watched {
+    pub text: &'static str,
+    pub batch: usize,
+    pub heard: Arc<Mutex<Vec<Heard>>>,
+    /// The number of the first record of the batch whose write fails, and 0 for `finish`.
+    pub stops_at: Option<u64>,
+    /// Whether `after_batch` fails, with an error that quotes the tenant's data.
+    pub fails: bool,
+}
+
+/// The error of a [`Watched`] whose `after_batch` fails.
+pub const QUOTES: &str = "no websocket for ada@example.com";
+
+impl Watched {
+    pub fn of(text: &'static str) -> Self {
+        Self {
+            text,
+            batch: 2,
+            heard: Arc::default(),
+            stops_at: None,
+            fails: false,
+        }
+    }
+
+    pub fn heard(&self) -> Vec<Heard> {
+        self.heard.lock().unwrap().clone()
+    }
+}
+
+impl Feed for Watched {
+    const NAME: &'static str = "customers";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::text(self.text)
+    }
+
+    fn input(&self, record: &Record) -> Value {
+        ImportCustomers::of(self.text).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await?;
+        if self.stops_at == Some(batch.first()) {
+            return Err(Outage.into());
+        }
+        Ok(())
+    }
+
+    async fn after_batch(&self, batch: &Batch, counts: &BatchCounts) -> laravel::Result<()> {
+        let run = counts.run();
+        let tenant = match redhaven_tenant_contract::current() {
+            Current::Tenant(id) => Some(id.as_str().to_owned()),
+            _ => None,
+        };
+        assert_eq!(batch.tenant(), tenant.as_deref(), "it runs in the tenant");
+        assert_eq!((run.tenant(), run.id()), (batch.tenant(), batch.run()));
+        assert!(!db::in_transaction()?, "the batch's transaction is over");
+        let status = status::<Self>(batch.run()).await?.expect("the run");
+        assert!(status.report.written >= run.written(), "it is committed");
+        assert!(status.report.rejected >= run.rejected(), "it is committed");
+        self.heard.lock().unwrap().push(Heard::Batch(
+            batch.first(),
+            (counts.records(), counts.written(), counts.rejected()),
+            (run.read(), run.written(), run.rejected()),
+        ));
+        if self.fails {
+            return Err(laravel::Error::msg(QUOTES));
+        }
+        Ok(())
+    }
+
+    fn finish(&self, _: &redhaven_conveyance::Run) -> impl Future<Output = laravel::Result<()>> {
+        self.heard.lock().unwrap().push(Heard::Finish);
+        std::future::ready(if self.stops_at == Some(0) {
+            Err(Outage.into())
+        } else {
+            Ok(())
+        })
+    }
+
+    fn batch_size(&self) -> usize {
+        self.batch
+    }
+}
+
+/// What a [`Watched`] of [`CUSTOMERS`] hears of a run that nothing stops. The records of the second
+/// batch are all rejected.
+pub fn heard_of_customers() -> Vec<Heard> {
+    vec![
+        Heard::Batch(1, (2, 2, 0), (2, 2, 0)),
+        Heard::Batch(3, (2, 0, 2), (4, 2, 2)),
+        Heard::Batch(5, (2, 1, 1), (6, 3, 3)),
+        Heard::Finish,
+    ]
 }
 
 /// The Conveyance error in `error`.

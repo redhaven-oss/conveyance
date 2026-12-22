@@ -17,6 +17,7 @@ Conveyance 0.2 does:
 - Put each rejected record in the quarantine, with its errors.
 - Keep each run in the database: its status, its counts, its checkpoint, and its last error.
 - Resume a run after any stop, from its last committed batch. Each record is applied once.
+- Tell the feed of each committed batch, with its `after_batch`, such as to push the run's progress.
 - End a run with the feed's `finish`, which can delete the rows that no batch of the run wrote.
 - Prune the staging of old done runs, with `prune`.
 - Delete a tenant's runs on a connection that its tenancy package doesn't know, with `forget_tenant`.
@@ -45,7 +46,7 @@ Conveyance 0.2 doesn't:
 
 | Item | What it is |
 | --- | --- |
-| `trait Feed` | `NAME`, `CENTRAL`, `type Source`, `type Input`, `source()`, `input(&Record) -> Value`, `check_batch(Vec<Input>, &Batch) -> Vec<Result<Input, InvalidInput>>`, `write(Vec<Input>, &Batch)`, `batch_size()`. |
+| `trait Feed` | `NAME`, `CENTRAL`, `type Source`, `type Input`, `source()`, `input(&Record) -> Value`, `check_batch(Vec<Input>, &Batch) -> Vec<Result<Input, InvalidInput>>`, `write(Vec<Input>, &Batch)`, `after_batch(&Batch, &BatchCounts)`, `finish(&Run)`, `batch_size()`. |
 | `trait Source` | `read(cursor, limit) -> Records`. A source is stateless: the cursor is the whole state, and the run stores it. |
 | `Source::map`, `struct Mapped` | A source whose records another source gives, each changed by a function before the run stages it. Its cursor is the other source's. A feed names it as `Mapped<Csv>`, whatever the function. |
 | `struct Records` | A page: the records, the next cursor, and whether the source ended. |
@@ -60,11 +61,12 @@ Conveyance 0.2 doesn't:
 | `struct Record` | The fields of one record. `text`, `number`, and `number_in` give the JSON of a field, and `to_json` all of them. `number_in` takes the format of the number, since `1,200` is 1200 in one country and 1.2 in another. It refuses a value of another format with a string that no number decodes from. |
 | `trait Input` | A `#[laravel::input]` struct: `Validate + DeserializeOwned`. Each one implements it. |
 | `struct Batch` | What `write` knows of its batch: the tenant, the run, and the number of its first record. |
+| `Feed::after_batch`, `struct BatchCounts` | A call after each batch commits, outside its transaction and in the run's tenant: the `Batch`, its counts, and the `Run` with its counts so far. It comes at most once for a batch, and a crash after the commit skips it. The run waits for it. Its error stops nothing, and is an event without the error's text. |
 | `Feed::finish`, `struct Run` | The end of a run, in the transaction that marks it done: the tenant, the run, and its counts. A sync deletes there the rows that no batch of the run wrote. |
 | `struct Report` | What a run did: `read`, `written`, `rejected`, `attempts`. |
 | `start`, `resume`, `run` | `start` makes a run in the work's tenant and returns its ID. `resume` runs it to its end. `run` is both. |
 | `status`, `struct Status`, `enum State` | `status::<F>(id)` reads a run's row in the work's tenant: its `State`, the `Report` of its committed batches, its last error, and its times. It writes nothing and takes no lock. A run of another tenant or feed is `None`, as an unknown ID is. |
-| The spans and events of `tracing` | Each `resume` is a span, `conveyance.run`, with the feed, the run, the tenant, and at its end the attempt, the counts, and the status. Its events are `conveyance.batch`, `conveyance.quarantine`, `conveyance.done`, `conveyance.retry`, `conveyance.resume`, and `conveyance.cancelled`. None holds a value of a record. `claim` reads the run's status before it claims the run, so an event tells a retry from a resume after a crash. |
+| The spans and events of `tracing` | Each `resume` is a span, `conveyance.run`, with the feed, the run, the tenant, and at its end the attempt, the counts, and the status. Its events are `conveyance.batch`, `conveyance.quarantine`, `conveyance.done`, `conveyance.retry`, `conveyance.resume`, `conveyance.cancelled`, and `conveyance.after_batch_failed`. None holds a value of a record. `claim` reads the run's status before it claims the run, so an event tells a retry from a resume after a crash. |
 | `struct StatusRoute`, `show_status` | `StatusRoute::<F>::at(prefix, middleware)` is a service provider that registers `GET {prefix}/runs/{run}` in the `api` group, behind the application's middleware. It is off until the application adds it. `show_status::<F>` is its controller: the JSON of `status`, or a 404. The JSON of a `Status` leaves its error out. |
 | `prune`, `Feed::KEEPS_STAGING` | `prune` deletes the staged records of the feed's done runs in the work's tenant, past an age, a batch at a time. A feed whose `KEEPS_STAGING` is `false` has the resume that ends a run delete its staging. |
 | `forget_tenant`, `struct NoTenant` | `forget_tenant` deletes each run, staged record, and quarantined record of the work's tenant on the work's connection, for a tenant whose runs are on a connection that its tenancy package doesn't know. It deletes the runs first: that waits for a step in progress, and stops the next one. Then it deletes the records, a batch at a time. Work in no tenant is `NoTenant`, before any SQL. |
@@ -86,6 +88,8 @@ A run has two phases for each batch, and each phase is one transaction:
 1. **Fetch.** Read a page from the source at the checkpoint's cursor. Insert its records into staging, and move the checkpoint past them, with the new cursor.
 2. **Apply.** Read the staged records past the applied count. Validate each with the input. Move the applied count past them. Call the feed's `check_batch` with the valid ones, then its `write` with the ones that the check accepted, and insert the others into the quarantine.
 
+After the commit, the worker that applied the batch calls the feed's `after_batch`, and waits for it. The call has no record of its own in the database, so a worker that stops before it skips it. A call that must come again would need a table and a second checkpoint, and `status` and `finish` already tell the truth. Conveyance doesn't spawn the call, since a spawned task loses the tenant. It doesn't catch a panic either: a panic ends the attempt, as one in `write` does, and the batch stays committed. Inside a transaction of the caller, there is no call: the batch isn't committed yet, and a failed statement of the call could abort that transaction.
+
 After the last page, one transaction marks the run done and calls the feed's `finish`. A `finish` that fails rolls back, and the run stays undone.
 
 Each transaction moves the checkpoint with a compare-and-set as its first statement: an update of the run's row whose filter names the counts that the worker read. When the update moves no row, another worker moved the checkpoint first. The worker rolls back, reads the checkpoint again, and goes on from there. So two workers of one run never stage or apply a batch twice, and each sees the other's work.
@@ -98,7 +102,7 @@ A source that changes before the checkpoint is the one case that the checkpoint 
 
 A `Table` with `changed_at` reads by the key first, and not by the time alone. In the order of the time, a row that changes moves ahead of the cursor. So a table that changes faster than the run reads would hold the run, and a run that stopped at a time would leave out rows that it never read. A null time has no place in that order either. The pass by the key reads each row, whatever changes, and the second pass reads a closed span of times, so both end. The second pass takes the rest of the cursor's time in one statement, and the later times in another. An index of the time and the key serves each, also when one statement of the application changed many rows at one time. The cursor holds a time as the text of its clock in UTC, with each digit that the column has, and the database reads it as the column's type.
 
-`tests/run_model.rs` is a Stateright model of a run, with one to three workers, crashes, and errors at each step. It checks that no record is staged twice, that each is applied once, and that a done run applied each record of its source. Its `AWAITS` lists the `.await`s of each function of `src/run.rs` that it models, and `tests/architecture.rs` fails when the code differs. `tests/oracle/` runs random imports, from a CSV text or a table, with crashes on a real database and checks the same rules, across five scopes.
+`tests/run_model.rs` is a Stateright model of a run, with one to three workers, crashes, and errors at each step. It checks that no record is staged twice, that each is applied once, and that a done run applied each record of its source. It also checks that `after_batch` never comes before its batch is committed, or twice for one batch. Its `AWAITS` lists the `.await`s of each function of `src/run.rs` that it models, and `tests/architecture.rs` fails when the code differs. `tests/oracle/` runs random imports, from a CSV text or a table, with crashes on a real database and checks the same rules, across five scopes.
 
 ## The tenant
 

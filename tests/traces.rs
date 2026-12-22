@@ -318,6 +318,37 @@ async fn a_cancelled_transaction_is_an_event_and_its_batch_is_one() -> laravel::
 }
 
 #[laravel::test(app = common::create)]
+async fn an_after_batch_that_fails_is_an_event_without_its_error() -> laravel::Result<()> {
+    let feed = Watched {
+        fails: true,
+        ..Watched::of(CUSTOMERS)
+    };
+
+    let (report, seen) = Box::pin(Kept::of(within(tenant("acme"), run(&feed)))).await;
+
+    let id = report?.run.to_string();
+    let failed = |first: &str| {
+        fields(&[
+            ("feed", "customers"),
+            ("run", &id),
+            ("tenant", "acme"),
+            ("first", first),
+        ])
+    };
+    assert_eq!(
+        events(&seen, "conveyance.after_batch_failed"),
+        [failed("1"), failed("3"), failed("5")]
+    );
+    assert_eq!(events(&seen, "conveyance.done").len(), 1);
+    let texts = || seen.iter().flat_map(|seen| seen.fields.values());
+    assert!(
+        texts().all(|text| !text.contains("ada@example.com")),
+        "{seen:?}"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
 async fn a_resume_of_a_done_run_ends_nothing() -> laravel::Result<()> {
     let feed = ImportCustomers::of(CUSTOMERS);
     let id = start(&feed).await?;
