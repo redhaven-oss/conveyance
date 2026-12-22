@@ -8,6 +8,7 @@ use laravel::config::filesystems::LaravelCloudDisk;
 use laravel::db::{self, col, values};
 use laravel::http::StatusCode;
 use laravel::http::client::{self, Request};
+use laravel::time::SignedDuration;
 use laravel::validation::InvalidInput;
 use redhaven_conveyance::{
     Batch, Csv, Error, Feed, Mapped, Parquet, Record, Records, Source, State, Xlsx, prune, resume,
@@ -753,6 +754,76 @@ async fn a_read_of_a_workbook_from_an_earlier_cursor_reads_from_its_row() -> lar
     assert_eq!(ids(&third), ["C-5", "C-1"]);
     assert!(third.end);
     Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_duration_of_a_workbook_is_a_duration_of_an_input() -> laravel::Result<()> {
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    let format = rust_xlsxwriter::Format::new().set_num_format("[h]:mm:ss.000");
+    let sheet = workbook.add_worksheet();
+    sheet.write(0, 0, "Length")?;
+    sheet.write_with_format(1, 0, 90.0 / 86_400.0, &format)?;
+    sheet.write_with_format(2, 0, 90.125 / 86_400.0, &format)?;
+    let source = Xlsx::bytes(workbook.save_to_buffer()?);
+
+    let read = source.read(None, 2).await?;
+
+    let lengths = read
+        .records
+        .iter()
+        .map(|record| serde_json::from_value(record.text("Length")))
+        .collect::<Result<Vec<SignedDuration>, _>>()?;
+    assert_eq!(
+        lengths,
+        [
+            SignedDuration::from_secs(90),
+            SignedDuration::from_millis(90_125)
+        ]
+    );
+    Ok(())
+}
+
+/// The pool of the runtime has one thread. A resume that held it between its reads would keep it
+/// from each other resume.
+#[test]
+fn a_resume_holds_no_thread_between_its_reads() -> laravel::Result<()> {
+    async fn read_in_turns<S: Source>(sources: &[S]) -> laravel::Result<()> {
+        let mut cursors = vec![None; sources.len()];
+        for expected in [["C-1", "C-2"], ["C-3", "C-4"], ["C-5", "C-1"]] {
+            for (source, cursor) in sources.iter().zip(&mut cursors) {
+                let read = source.read(cursor.as_deref(), 2).await?;
+                let ids: Vec<_> = read
+                    .records
+                    .iter()
+                    .filter_map(|record| record.get("Customer ID"))
+                    .collect();
+                assert_eq!(ids, expected);
+                *cursor = Some(read.cursor);
+            }
+        }
+        Ok(())
+    }
+
+    let workbooks: Vec<_> = (0..4)
+        .map(|_| Xlsx::bytes(workbook(CUSTOMERS)).sheet("Customers"))
+        .collect();
+    let files: Vec<_> = (0..4)
+        .map(|_| Parquet::bytes(parquet_in_groups(CUSTOMERS, 6)))
+        .collect();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?;
+    runtime.block_on(async {
+        let app = common::create();
+        let reads = app.scope(async || {
+            read_in_turns(&workbooks).await?;
+            read_in_turns(&files).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), reads)
+            .await
+            .expect("a resume holds the one thread of the pool between its reads")
+    })
 }
 
 #[laravel::test(app = common::create)]

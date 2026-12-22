@@ -137,8 +137,8 @@ serde = { version = "1", features = ["derive"] }
 stateright = "0.31"
 syn = { version = "2", features = ["full", "visit"] }
 # `tests/production.rs` starts workers at the same moment with Tokio's barrier. The framework
-# already runs on Tokio.
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+# already runs on Tokio. `tests/run.rs` stops a read that waits for a thread.
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 # Each target: the library and the tests. The rules for the library alone are at the top of
 # `src/lib.rs`. `clippy.toml` holds what a test may do, and the banned functions and types.

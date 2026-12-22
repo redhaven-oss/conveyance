@@ -1,6 +1,8 @@
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use laravel::config::filesystems::LocalDisk;
@@ -14,7 +16,7 @@ use laravel::stream::{BoxStream, StreamExt};
 use laravel::time::Timestamp;
 use laravel::time::civil::{Date, DateTime, Time};
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::csv::{Error as CsvError, Headers, Page};
 use crate::error::Error;
@@ -303,9 +305,9 @@ fn refused(error: CsvError) -> Error {
 ///
 /// Each record names its values by the header row: the first row of the sheet with a value. A row
 /// without a value is no record. Each value is the text of its cell: a number as its shortest
-/// decimal, a date as ISO 8601, a formula as the value that the file stores for it. Its cursor is
-/// the row after the last record read, the length of the file, and its time of last change. A
-/// file whose length or time differs from the cursor's fails the read with
+/// decimal, a date or a duration as ISO 8601, a formula as the value that the file stores for
+/// it. Its cursor is the row after the last record read, the length of the file, and its time of
+/// last change. A file whose length or time differs from the cursor's fails the read with
 /// [`Error::SourceChanged`].
 ///
 /// ```
@@ -398,17 +400,10 @@ impl Source for Xlsx {
         let (workbook, cursor, mark) = self.workbook.local(cursor).await?;
         let from = cursor.map(row).transpose()?;
         let next = from.map_or(0, |(row, _)| row);
-        let (page, requests) = self
+        let (page, reader) = self
             .parked
-            .ask(
-                next,
-                limit,
-                || self.serve(workbook, next),
-                || XlsxError::Unreadable {
-                    message: STOPPED.to_owned(),
-                },
-            )
-            .await;
+            .ask(next, limit, || self.reader(workbook, next))
+            .await?;
         let page = page.map_err(unreadable)?;
         if let Some((_, length)) = from
             && length != page.length
@@ -422,7 +417,7 @@ impl Source for Xlsx {
             .into());
         }
         if !page.end {
-            self.parked.park(page.next, requests);
+            self.parked.park(page.next, reader);
         }
 
         Ok(marked(sheet_records(page), mark))
@@ -430,45 +425,54 @@ impl Source for Xlsx {
 }
 
 impl Xlsx {
-    fn serve(
-        &self,
-        workbook: Local<Arc<[u8]>>,
-        from: u32,
-    ) -> mpsc::Sender<Asked<Sheet, XlsxError>> {
-        let (requests, served) = mpsc::channel();
+    fn reader(&self, workbook: Local<Arc<[u8]>>, from: u32) -> Reader<Sheet, XlsxError> {
         let sheet = self.sheet.clone();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the reader needs no tenant: the run read it before, and the thread gets only \
-                      the workbook, the sheet and the row"
-        )]
-        let _reader = laravel::task::spawn_blocking(move || {
+        Reader::new(|requests| async move {
             let sheet = sheet.as_deref();
             match workbook {
                 Local::Memory(bytes) => {
-                    crate::xlsx::serve(Ok(Cursor::new(bytes)), sheet, from, &served);
+                    crate::xlsx::serve(Ok(Cursor::new(bytes)), sheet, from, requests).await;
                 }
                 Local::File(path) => {
                     let file = std::fs::File::open(&path).map_err(|error| XlsxError::Unreadable {
                         message: format!("{}: {error}", path.display()),
                     });
-                    crate::xlsx::serve(file, sheet, from, &served);
+                    crate::xlsx::serve(file, sheet, from, requests).await;
                 }
-                Local::Remote(file) => crate::xlsx::serve(Ok(buffered(file)), sheet, from, &served),
+                Local::Remote(file) => {
+                    crate::xlsx::serve(Ok(buffered(file)), sheet, from, requests).await;
+                }
             }
-        });
-        requests
+        })
     }
 }
 
-const STOPPED: &str = "the reader of the file stopped";
-
 type Asked<P, E> = (usize, oneshot::Sender<Result<P, E>>);
 
-type Reader<K, P, E> = Option<(K, mpsc::Sender<Asked<P, E>>)>;
+struct Reader<P, E> {
+    requests: mpsc::UnboundedSender<Asked<P, E>>,
+    pages: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
 
-#[derive(Debug)]
-struct Parked<K, P, E>(Mutex<Reader<K, P, E>>);
+impl<P, E> Reader<P, E> {
+    fn new<F: Future<Output = ()> + Send + 'static>(
+        serve: impl FnOnce(mpsc::UnboundedReceiver<Asked<P, E>>) -> F,
+    ) -> Self {
+        let (requests, served) = mpsc::unbounded_channel();
+        Self {
+            requests,
+            pages: Box::pin(serve(served)),
+        }
+    }
+}
+
+struct Parked<K, P, E>(Mutex<Option<(K, Reader<P, E>)>>);
+
+impl<K, P, E> std::fmt::Debug for Parked<K, P, E> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Parked").finish_non_exhaustive()
+    }
+}
 
 impl<K, P, E> Default for Parked<K, P, E> {
     fn default() -> Self {
@@ -476,34 +480,47 @@ impl<K, P, E> Default for Parked<K, P, E> {
     }
 }
 
-impl<K: std::marker::Copy + PartialEq, P, E> Parked<K, P, E> {
+impl<K, P, E> Parked<K, P, E>
+where
+    K: std::marker::Copy + PartialEq,
+    P: Send + 'static,
+    E: Send + 'static,
+{
     async fn ask(
         &self,
         from: K,
         limit: usize,
-        start: impl FnOnce() -> mpsc::Sender<Asked<P, E>>,
-        stopped: impl Fn() -> E,
-    ) -> (Result<P, E>, mpsc::Sender<Asked<P, E>>) {
-        let requests = self.take(from).unwrap_or_else(start);
-        let (reply, page) = oneshot::channel();
-        let page = match requests.send((limit, reply)) {
-            Ok(()) => page.await.unwrap_or_else(|_| Err(stopped())),
-            Err(_) => Err(stopped()),
-        };
-        (page, requests)
+        start: impl FnOnce() -> Reader<P, E>,
+    ) -> laravel::Result<(Result<P, E>, Reader<P, E>)> {
+        let mut reader = self.take(from).unwrap_or_else(start);
+        let (reply, mut page) = oneshot::channel();
+        reader.requests.send((limit, reply)).ok();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the reader needs no tenant: the run read it before, and the thread gets only \
+                      the reader of the file"
+        )]
+        let read = laravel::task::spawn_blocking(move || {
+            let mut thread = Context::from_waker(Waker::noop());
+            let _waits = reader.pages.as_mut().poll(&mut thread);
+            reader
+        });
+        let reader = read.await?;
+
+        Ok((page.try_recv()?, reader))
     }
 
-    fn take(&self, from: K) -> Option<mpsc::Sender<Asked<P, E>>> {
+    fn take(&self, from: K) -> Option<Reader<P, E>> {
         let mut parked = self.0.lock().ok()?;
         match parked.take() {
-            Some((next, requests)) if next == from => Some(requests),
+            Some((next, reader)) if next == from => Some(reader),
             _ => None,
         }
     }
 
-    fn park(&self, next: K, requests: mpsc::Sender<Asked<P, E>>) {
+    fn park(&self, next: K, reader: Reader<P, E>) {
         if let Ok(mut parked) = self.0.lock() {
-            *parked = Some((next, requests));
+            *parked = Some((next, reader));
         }
     }
 }
@@ -635,17 +652,10 @@ impl Source for Parquet {
         let (file, cursor, mark) = self.file.local(cursor).await?;
         let from = cursor.map(group).transpose()?;
         let position = from.map_or_else(Position::default, |(position, _)| position);
-        let (page, requests) = self
+        let (page, reader) = self
             .parked
-            .ask(
-                position,
-                limit,
-                || serve_parquet(file, position),
-                || ParquetError::Unreadable {
-                    message: STOPPED.to_owned(),
-                },
-            )
-            .await;
+            .ask(position, limit, || parquet_reader(file, position))
+            .await?;
         let page = page.map_err(not_parquet)?;
         if let Some((_, length)) = from
             && length != page.length
@@ -660,34 +670,28 @@ impl Source for Parquet {
         }
 
         if !page.end {
-            self.parked.park(page.next, requests);
+            self.parked.park(page.next, reader);
         }
 
         Ok(marked(group_records(page), mark))
     }
 }
 
-fn serve_parquet(
-    file: Local<Arc<[u8]>>,
-    from: Position,
-) -> mpsc::Sender<Asked<Groups, ParquetError>> {
-    let (requests, served) = mpsc::channel();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the reader needs no tenant: the run read it before, and the thread gets only \
-                  the file and the position"
-    )]
-    let _reader = laravel::task::spawn_blocking(move || match file {
-        Local::Memory(bytes) => crate::parquet::serve_bytes(bytes, from, &served),
-        Local::File(path) => {
-            let file = std::fs::File::open(&path).map_err(|error| ParquetError::Unreadable {
-                message: format!("{}: {error}", path.display()),
-            });
-            crate::parquet::serve_file(file, from, &served);
+fn parquet_reader(file: Local<Arc<[u8]>>, from: Position) -> Reader<Groups, ParquetError> {
+    Reader::new(|requests| async move {
+        match file {
+            Local::Memory(bytes) => crate::parquet::serve_bytes(bytes, from, requests).await,
+            Local::File(path) => {
+                let file = std::fs::File::open(&path).map_err(|error| ParquetError::Unreadable {
+                    message: format!("{}: {error}", path.display()),
+                });
+                crate::parquet::serve_file(file, from, requests).await;
+            }
+            Local::Remote(file) => {
+                crate::parquet::serve_seekable(buffered(file), from, requests).await;
+            }
         }
-        Local::Remote(file) => crate::parquet::serve_seekable(buffered(file), from, &served),
-    });
-    requests
+    })
 }
 
 fn group(cursor: &str) -> Result<(Position, u64), Error> {
