@@ -784,7 +784,7 @@ async fn a_duration_of_a_workbook_is_a_duration_of_an_input() -> laravel::Result
 }
 
 /// The pool of the runtime has one thread. A resume that held it between its reads would keep it
-/// from each other resume.
+/// from each other resume. The sources drop before the runtime, which waits for its threads.
 #[test]
 fn a_resume_holds_no_thread_between_its_reads() -> laravel::Result<()> {
     async fn read_in_turns<S: Source>(sources: &[S]) -> laravel::Result<()> {
@@ -804,16 +804,16 @@ fn a_resume_holds_no_thread_between_its_reads() -> laravel::Result<()> {
         Ok(())
     }
 
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?;
     let workbooks: Vec<_> = (0..4)
         .map(|_| Xlsx::bytes(workbook(CUSTOMERS)).sheet("Customers"))
         .collect();
     let files: Vec<_> = (0..4)
         .map(|_| Parquet::bytes(parquet_in_groups(CUSTOMERS, 6)))
         .collect();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(1)
-        .build()?;
     runtime.block_on(async {
         let app = common::create();
         let reads = app.scope(async || {
