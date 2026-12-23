@@ -17,6 +17,11 @@
 //! A `fault!` scenario breaks its properties: a fault that the code still has. It fails when the
 //! model no longer breaks them.
 //!
+//! A scenario can have a newer run of the feed, which supersedes the run of the model. The newer run
+//! claims its row, then supersedes the older runs, then reads and writes. The model has those two
+//! steps of it, and starts with the newer run before, between, or after them: the insert of the
+//! older run's row can come at each point.
+//!
 //! The source has three records. The second is invalid, so its input rejects it. The feed's
 //! `check_batch` rejects the third. A record keeps
 //! its ID when the source changes, so a property can follow it.
@@ -65,7 +70,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "notify",
         ],
     ),
-    ("run::claim", &["first", "update", "reread"]),
+    ("run::claim", &["first", "update", "supersede", "reread"]),
     ("run::fail", &["update"]),
     (
         "run::fetch",
@@ -79,6 +84,7 @@ const AWAITS: &[(&str, &[&str])] = &[
         &["allow_version", "claim", "advance", "unstage", "fail"],
     ),
     ("run::start", &["insert"]),
+    ("run::supersede", &["first", "update"]),
 ];
 
 /// The status of the run's row.
@@ -88,6 +94,25 @@ enum Status {
     Running,
     Failed,
     Done,
+    Superseded,
+}
+
+impl Status {
+    /// Whether a step of the run can still move its row, as `goes_on` in src/run.rs says it.
+    fn goes_on(self) -> bool {
+        !matches!(self, Status::Done | Status::Superseded)
+    }
+}
+
+/// Where the newer run of the feed is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Newer {
+    /// No call resumed it, or there is none.
+    Pending,
+    /// `run::claim` moved its row to `running`.
+    Claimed,
+    /// `run::supersede` marked each older run that it saw. The newer run now reads and writes.
+    Superseded,
 }
 
 /// A cursor of the source: the position after the last record that the run staged, and the
@@ -121,8 +146,13 @@ enum Step {
     /// `run::claim`: the read of the row's status, which says whether the attempt goes on after a
     /// failed one, or after one that never ended the run. Only an event of `tracing` reads it.
     Look,
-    /// `run::claim`: the update of the row to `running`, unless it is `done`.
+    /// `run::claim`: the update of the row to `running`, unless it is `done` or `superseded`.
     Claim,
+    /// `run::supersede` in `run::claim`: the read of the newest run that a call claimed.
+    Newest,
+    /// `run::supersede` in `run::claim`: the update of each older run to `superseded`. `older` says
+    /// whether the worker's own run is one of them.
+    Supersede { older: bool },
     /// `run::reread` in `run::claim`. An error here returns before `run::fail`.
     ReadClaim,
     /// `run::reread` in `run::advance`: the worker reads the progress again, after it found the
@@ -149,7 +179,7 @@ enum Step {
     /// `run::finish`: the transaction that moves the row to `done`, and runs the feed's `finish`
     /// when it did.
     Finish,
-    /// `run::fail`: the update of the row to `failed`, unless it is `done`.
+    /// `run::fail`: the update of the row to `failed`, unless it is `done` or `superseded`.
     Fail,
     /// `run::resume` returned the report.
     Returned,
@@ -191,6 +221,26 @@ struct State {
     finished: u8,
     workers: Vec<Worker>,
     faults: usize,
+    newer: Newer,
+    /// What the run had written when the newer run began to read.
+    frozen: Option<Written>,
+}
+
+/// What a run changes: its counts, its staging, its writes, its quarantine, and the calls of its
+/// `finish`.
+type Written = (usize, usize, Vec<u8>, [u8; 4], [u8; 4], u8);
+
+impl State {
+    fn written(&self) -> Written {
+        (
+            self.row.fetched,
+            self.row.applied,
+            self.staging.clone(),
+            self.writes,
+            self.quarantined,
+            self.finished,
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -201,6 +251,8 @@ enum Action {
     /// The database cancels the transaction of a `Stage`, `Apply`, or `Finish` step.
     Cancel(usize),
     Change(Change),
+    /// The next step of the newer run.
+    Newer,
 }
 
 /// The record of ID 2 is invalid.
@@ -224,6 +276,8 @@ struct Run {
     tells: bool,
     /// The first worker's feed has another version than the feed that started the run.
     other_version: bool,
+    /// The feed has `SUPERSEDES`, and there is a newer run.
+    newer: bool,
 }
 
 impl Progress {
@@ -231,6 +285,8 @@ impl Progress {
     fn next(&self) -> Step {
         if self.status == Status::Done {
             Step::Returned
+        } else if self.status == Status::Superseded {
+            Step::Fail
         } else if self.applied < self.fetched {
             Step::Load
         } else if self.exhausted {
@@ -266,7 +322,7 @@ impl Model for Run {
             attempts: self.attempts,
             progress: None,
         };
-        vec![State {
+        let state = State {
             source: vec![1, 2, 3],
             changed: false,
             read_from: None,
@@ -287,7 +343,22 @@ impl Model for Run {
             finished: 0,
             workers: vec![worker; self.workers],
             faults: 0,
-        }]
+            newer: Newer::Pending,
+            frozen: None,
+        };
+        if !self.newer {
+            return vec![state];
+        }
+        let claimed = State {
+            newer: Newer::Claimed,
+            ..state.clone()
+        };
+        let superseded = State {
+            newer: Newer::Superseded,
+            frozen: Some(state.written()),
+            ..state.clone()
+        };
+        vec![state, claimed, superseded]
     }
 
     fn actions(&self, state: &State, actions: &mut Vec<Action>) {
@@ -310,11 +381,22 @@ impl Model for Run {
         if !state.changed && state.workers.iter().any(|worker| !worker.is_finished()) {
             actions.extend(self.changes.iter().copied().map(Action::Change));
         }
+        if self.newer && state.newer != Newer::Superseded {
+            actions.push(Action::Newer);
+        }
     }
 
     fn next_state(&self, last: &State, action: Action) -> Option<State> {
         let mut state = last.clone();
         match action {
+            Action::Newer if state.newer == Newer::Pending => state.newer = Newer::Claimed,
+            Action::Newer => {
+                if state.row.status.goes_on() {
+                    state.row.status = Status::Superseded;
+                }
+                state.newer = Newer::Superseded;
+                state.frozen = Some(state.written());
+            }
             Action::Change(change) => {
                 match change {
                     Change::Prepend => state.source.insert(0, 0),
@@ -337,7 +419,12 @@ impl Model for Run {
             Action::Error(index) => {
                 let worker = &mut state.workers[index];
                 worker.step = match worker.step {
-                    Step::Look | Step::Claim | Step::ReadClaim | Step::Fail => Step::Idle,
+                    Step::Look
+                    | Step::Claim
+                    | Step::Newest
+                    | Step::Supersede { .. }
+                    | Step::ReadClaim
+                    | Step::Fail => Step::Idle,
                     _ => Step::Fail,
                 };
                 worker.progress = None;
@@ -444,6 +531,7 @@ impl Model for Run {
                 state.row.status == Status::Done
             }),
         ];
+        properties.extend(self.newer.then(superseded).into_iter().flatten());
         if self.faults > 0 {
             properties.push(Property::<Self>::sometimes(
                 "a run is done after a fault",
@@ -466,8 +554,22 @@ impl Run {
             Step::Version => self.version(state, index),
             Step::Look => Step::Claim,
             Step::Claim => {
-                if state.row.status != Status::Done {
+                let claimed = state.row.status.goes_on();
+                if claimed {
                     state.row.status = Status::Running;
+                }
+                if claimed && self.newer {
+                    Step::Newest
+                } else {
+                    Step::ReadClaim
+                }
+            }
+            Step::Newest => Step::Supersede {
+                older: state.newer != Newer::Pending,
+            },
+            Step::Supersede { older } => {
+                if older && state.row.status.goes_on() {
+                    state.row.status = Status::Superseded;
                 }
                 Step::ReadClaim
             }
@@ -484,7 +586,7 @@ impl Run {
                 source,
             } => {
                 let progress = worker.progress.as_mut().expect("a read progress");
-                if state.row.fetched == progress.fetched && state.row.status != Status::Done {
+                if state.row.fetched == progress.fetched && state.row.status.goes_on() {
                     if state.row.fetched == 0 {
                         state.read_from = Some(source);
                     }
@@ -509,7 +611,7 @@ impl Run {
             }
             Step::Apply { numbers } => {
                 let progress = worker.progress.as_mut().expect("a read progress");
-                if state.row.applied == progress.applied && state.row.status != Status::Done {
+                if state.row.applied == progress.applied && state.row.status.goes_on() {
                     let last = numbers.last().copied().unwrap_or(progress.applied);
                     for &number in &numbers {
                         let id = state.staging[number - 1];
@@ -531,23 +633,9 @@ impl Run {
                 }
             }
             Step::Notify { numbers } => notify(state, &worker, numbers),
-            Step::Finish => {
-                let progress = worker.progress.as_mut().expect("a read progress");
-                let row = state.row;
-                if row.applied == progress.applied
-                    && row.fetched == progress.fetched
-                    && row.exhausted
-                    && row.status != Status::Done
-                {
-                    state.row.status = Status::Done;
-                    state.was_done = true;
-                    state.finished += 1;
-                }
-                // `finish` returns no progress, so `advance` reads the row again, done or not.
-                Step::Reread
-            }
+            Step::Finish => finish(state, &worker),
             Step::Fail => {
-                if state.row.status != Status::Done {
+                if state.row.status.goes_on() {
                     state.row.status = Status::Failed;
                 }
                 worker.progress = None;
@@ -559,7 +647,7 @@ impl Run {
     }
 
     fn version(&self, state: &State, index: usize) -> Step {
-        if self.other_version && index == 0 && state.row.status != Status::Done {
+        if self.other_version && index == 0 && state.row.status.goes_on() {
             Step::Fail
         } else {
             Step::Look
@@ -594,6 +682,42 @@ impl Run {
             },
         }
     }
+}
+
+/// The transaction that ends the run. `finish` returns no progress, so `advance` reads the row
+/// again, done or not.
+fn finish(state: &mut State, worker: &Worker) -> Step {
+    let progress = worker.progress.expect("a read progress");
+    let row = state.row;
+    if row.applied == progress.applied
+        && row.fetched == progress.fetched
+        && row.exhausted
+        && row.status.goes_on()
+    {
+        state.row.status = Status::Done;
+        state.was_done = true;
+        state.finished += 1;
+    }
+    Step::Reread
+}
+
+/// The properties of a run that a newer run supersedes.
+fn superseded() -> [Property<Run>; 2] {
+    [
+        Property::always(
+            "a run writes nothing once a newer run began to read",
+            |_, state: &State| {
+                state
+                    .frozen
+                    .as_ref()
+                    .is_none_or(|frozen| *frozen == state.written())
+            },
+        ),
+        Property::sometimes(
+            "a newer run supersedes a run that wrote",
+            |_, state: &State| state.row.status == Status::Superseded && state.row.written > 0,
+        ),
+    ]
 }
 
 /// The call of the feed's `after_batch` for the batch of the staged `numbers`.
@@ -646,6 +770,7 @@ macro_rules! scenario {
                     changes: $changes,
                     tells: true,
                     other_version: false,
+                    newer: false,
                 });
             }
 
@@ -659,6 +784,7 @@ macro_rules! scenario {
                     changes: $changes,
                     tells: true,
                     other_version: false,
+                    newer: false,
                 });
             }
         }
@@ -682,6 +808,7 @@ macro_rules! fault {
                     changes: $changes,
                     tells: false,
                     other_version: false,
+                    newer: false,
                 };
                 check_fault(run, &$faults);
             }
@@ -696,6 +823,7 @@ macro_rules! fault {
                     changes: $changes,
                     tells: false,
                     other_version: false,
+                    newer: false,
                 };
                 check_fault(run, &$faults);
             }
@@ -726,7 +854,26 @@ fn a_worker_of_another_version_leaves_the_run_to_the_others() {
             changes: &[],
             tells: true,
             other_version: true,
+            newer: false,
         });
+    }
+}
+
+#[test]
+fn a_newer_run_supersedes_a_run_at_any_step() {
+    for (workers, attempts) in [(1, 3), (2, 2)] {
+        for batch in [1, 2] {
+            check(Run {
+                workers,
+                attempts,
+                batch,
+                faults: 2,
+                changes: &[],
+                tells: true,
+                other_version: false,
+                newer: true,
+            });
+        }
     }
 }
 

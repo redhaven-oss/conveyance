@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.1
+
+The changes since 0.5.0. Migrations: none.
+
+### Check your feeds
+
+- **A feed whose `finish` deletes the rows that its run didn't write needs `const SUPERSEDES: bool = true;`.** Without it, an older run that a late retry resumes after a newer run is done deletes the rows of the newer run. The README's example had this fault. Leave it out for a feed that imports many files, each in a run of its own. Set it once each worker has 0.5.1.
+
+### New
+
+- `Feed::SUPERSEDES`: the first `resume` of a run takes over from the older runs of the feed in its tenant. An older run writes nothing more, its status is `superseded`, and a `resume` of it returns `Superseded`.
+- `prune` deletes the staging of superseded runs too.
+
+**All changes:** https://github.com/redhaven-oss/conveyance/compare/v0.5.0...v0.5.1
+
 ## 0.5.0
 
 The changes since 0.4.1. It needs Laravel for Rust 0.5, as 0.4 does. Migrations: none.

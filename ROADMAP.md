@@ -27,6 +27,7 @@ Three rules hold for each gap:
 | G-13 | Metrics of runs. | Done, with counters on events of `tracing`. |
 | G-14 | A dashboard of runs. | Done, in the showcase. |
 | G-15 | A callback per batch. | Done, at most once for a batch. |
+| G-16 | A guard between two runs of a feed. | Done, for a feed that asks for it. |
 
 G-12 to G-15 come from watching a run. They are in the order of their use, the most useful first.
 
@@ -140,3 +141,10 @@ Closed by the macro. What it can't do stays a limit of Conveyance.
 - **Done.** `Feed::after_batch(&Batch, &BatchCounts)` runs after each batch commits, outside its transaction and in the run's tenant. `BatchCounts` gives the batch's counts, and the `Run` with its counts so far. By default, it does nothing. Its failure is the event `conveyance.after_batch_failed`, without the error, and the run goes on. `tests/run.rs` checks each call and its counts, a write that fails, a retry, a deadlock, a callback that fails, and the order with `finish`. `tests/run_model.rs` checks that no call comes before its commit, or twice for one batch.
 - **Stays.** A second call after a crash. `status` and `finish` are the source of truth. The run waits for the callback, so an application queues slow work. A run inside a transaction of the caller has no call.
 - **Was done when.** A callback runs after the batch commits, outside its transaction, with the batch's counts, and its failure doesn't fail the run. A crash between the commit and the callback skips it.
+
+### G-16: A guard between two runs of a feed
+
+- **Before.** Two runs of a feed didn't know of each other. An older run that a late retry resumed after a newer one was done wrote its older rows over the newer ones, and a `finish` that deletes what its run didn't write deleted the rows of the newer run.
+- **Done.** A feed with `SUPERSEDES` has the first `resume` of a run mark each older run that isn't done as `superseded`. A step of an older run that is in progress commits first, and no later one does. `resume` of a superseded run returns `Superseded`, and `prune` deletes its staging. `tests/run_model.rs` checks each order of the steps, `tests/run.rs` resumes an older run after a newer one and stops one in progress, and `tests/production.rs` runs eight runs of a feed at once.
+- **Stays.** The default, `false`: the runs of one feed can read different files. A guard between two feeds that write the same rows. A cancel of a run by the application.
+- **Was done when.** An older run of a feed that asks for the guard writes nothing once a newer one began to read, and the model of a run checks it.

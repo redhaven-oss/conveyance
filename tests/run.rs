@@ -12,7 +12,7 @@ use laravel::time::SignedDuration;
 use laravel::validation::InvalidInput;
 use redhaven_conveyance::{
     Batch, Csv, Error, Feed, Mapped, OtherVersion, Parquet, Record, Records, RunsPage, RunsQuery,
-    Source, State, Xlsx, forget_tenant, prune, resume, run, start, status,
+    Source, State, Superseded, Xlsx, forget_tenant, prune, resume, run, start, status,
 };
 
 #[laravel::test(app = common::create)]
@@ -3074,6 +3074,233 @@ async fn a_forgotten_tenant_s_records_go_500_at_a_time_and_a_later_call_deletes_
 
     assert_eq!(left, [700, 200]);
     assert_eq!(deleted, 200);
+    assert_eq!(staged().await?, []);
+    Ok(())
+}
+
+/// The customers of a CSV text, as the sync of `SyncCustomers`, in batches of one, with a feed that
+/// supersedes its older runs. With `newer`, a newer run of the feed goes to its end after the first
+/// batch. With `fails`, its first `finish` fails.
+struct LatestCustomers {
+    sync: SyncCustomers,
+    newer: bool,
+}
+
+impl LatestCustomers {
+    fn of(text: &'static str) -> Self {
+        Self {
+            sync: SyncCustomers::of(text),
+            newer: false,
+        }
+    }
+
+    fn failing(text: &'static str) -> Self {
+        let mut feed = Self::of(text);
+        feed.sync.fails = true;
+        feed
+    }
+}
+
+impl Feed for LatestCustomers {
+    const NAME: &'static str = "latest_customers";
+    const SUPERSEDES: bool = true;
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        self.sync.source()
+    }
+
+    fn input(&self, record: &Record) -> serde_json::Value {
+        self.sync.input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        self.sync.write(rows, batch).await
+    }
+
+    async fn after_batch(
+        &self,
+        batch: &Batch,
+        _: &redhaven_conveyance::BatchCounts,
+    ) -> laravel::Result<()> {
+        if self.newer && batch.first() == 1 {
+            newer_run().await?;
+        }
+        Ok(())
+    }
+
+    async fn finish(&self, run: &redhaven_conveyance::Run) -> laravel::Result<()> {
+        self.sync.finish(run).await
+    }
+
+    fn batch_size(&self) -> usize {
+        1
+    }
+}
+
+/// The type breaks the cycle of a feed whose callback runs the feed.
+fn newer_run() -> std::pin::Pin<Box<dyn Future<Output = laravel::Result<()>> + Send>> {
+    Box::pin(async { run(&LatestCustomers::of(NEWER)).await.map(drop) })
+}
+
+const NEWER: &str = "\
+Customer ID,Email,Name,Seats
+C-1,ada@analytical.example,Ada Lovelace,12
+C-2,grace@navy.example,Grace Hopper,3
+C-3,edsger@example.com,Edsger Dijkstra,1
+";
+
+fn newer_customers() -> Vec<(String, String)> {
+    [
+        ("C-1", "ada@analytical.example"),
+        ("C-2", "grace@navy.example"),
+        ("C-3", "edsger@example.com"),
+    ]
+    .map(|(id, email)| (id.to_owned(), email.to_owned()))
+    .to_vec()
+}
+
+async fn state_of<F: Feed>(run: laravel::str::Uuid) -> laravel::Result<(State, u64)> {
+    let status = status::<F>(run).await?.expect("the run");
+    Ok((status.state, status.report.attempts))
+}
+
+#[laravel::test(app = common::create)]
+async fn an_older_run_that_resumes_after_a_newer_one_is_refused_and_deletes_nothing()
+-> laravel::Result<()> {
+    let old = LatestCustomers::failing(VALID);
+    let failed = start(&old).await?;
+    let waiting = start(&old).await?;
+    let _ = resume(&old, failed).await.expect_err("the finish fails");
+
+    let new = run(&LatestCustomers::of(NEWER)).await?;
+
+    for run in [failed, waiting, failed] {
+        let error = resume(&old, run).await.expect_err("a newer run took over");
+        let superseded = error.downcast_ref::<Superseded>().expect("superseded");
+        assert_eq!(superseded.feed, "latest_customers");
+    }
+    assert_eq!(
+        old.sync.finished().len(),
+        1,
+        "no finish after the newer run"
+    );
+    assert_eq!(synced().await?, newer_customers());
+    let superseded = State::Superseded;
+    assert_eq!(state_of::<LatestCustomers>(failed).await?, (superseded, 1));
+    assert_eq!(state_of::<LatestCustomers>(waiting).await?, (superseded, 0));
+    let again = resume(&LatestCustomers::of(NEWER), new.run).await?;
+    assert_eq!(again, new, "the newer run stays done");
+    let list = async |state| -> laravel::Result<Vec<_>> {
+        let page = redhaven_conveyance::runs::<LatestCustomers>(RunsQuery::default().state(state));
+        Ok(page.await?.runs.iter().map(|run| run.report.run).collect())
+    };
+    assert_eq!(list(superseded).await?, [waiting, failed]);
+    assert_eq!(list(State::Running).await?, [] as [laravel::str::Uuid; 0]);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_in_progress_stops_when_a_newer_one_takes_over() -> laravel::Result<()> {
+    let old = LatestCustomers {
+        newer: true,
+        ..LatestCustomers::of(VALID)
+    };
+    let id = start(&old).await?;
+
+    let error = resume(&old, id).await.expect_err("a newer run took over");
+
+    assert!(error.is::<Superseded>(), "{error}");
+    assert_eq!(old.sync.finished(), []);
+    assert_eq!(synced().await?, newer_customers());
+    let status = status::<LatestCustomers>(id).await?.expect("the run");
+    assert_eq!(
+        (status.state, status.report.written),
+        (State::Superseded, 1)
+    );
+    Ok(())
+}
+
+/// The row of a `start` can reach the database after the first resume of a newer run.
+#[laravel::test(app = common::create)]
+async fn a_run_that_a_newer_one_did_not_see_supersedes_itself() -> laravel::Result<()> {
+    let feed = LatestCustomers::of(NEWER);
+    let new = run(&feed).await?;
+    let old = LatestCustomers::of(VALID);
+    let id = start(&old).await?;
+    let earlier = laravel::now().timestamp() - SignedDuration::from_mins(1);
+    db::table("conveyance_runs")
+        .filter(col("id").eq(id))
+        .update(values! { started_at: earlier })
+        .await?;
+
+    let error = resume(&old, id).await.expect_err("a newer run took over");
+
+    assert!(error.is::<Superseded>(), "{error}");
+    assert_eq!(synced().await?, newer_customers());
+    assert_eq!(
+        state_of::<LatestCustomers>(id).await?,
+        (State::Superseded, 1)
+    );
+    assert_eq!(state_of::<LatestCustomers>(new.run).await?.0, State::Done);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_newer_run_supersedes_only_older_runs_of_its_feed_and_tenant() -> laravel::Result<()> {
+    let feed = LatestCustomers::of(VALID);
+    let other_feed = start(&SyncCustomers::of(VALID)).await?;
+    let other_tenant = within(tenant("acme"), start(&feed)).await?;
+    let old = start(&feed).await?;
+    let pending = start(&feed).await?;
+
+    resume(&feed, old).await?;
+
+    assert_eq!(state_of::<LatestCustomers>(old).await?, (State::Done, 1));
+    assert_eq!(
+        state_of::<LatestCustomers>(pending).await?,
+        (State::Pending, 0),
+        "a run that no call resumed takes over from none, and a newer one stays"
+    );
+    resume(&feed, pending).await?;
+    assert_eq!(state_of::<LatestCustomers>(old).await?, (State::Done, 1));
+    assert_eq!(
+        state_of::<SyncCustomers>(other_feed).await?,
+        (State::Pending, 0)
+    );
+    let in_acme = within(tenant("acme"), state_of::<LatestCustomers>(other_tenant)).await?;
+    assert_eq!(in_acme, (State::Pending, 0));
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_feed_that_does_not_supersede_runs_each_run_to_its_end() -> laravel::Result<()> {
+    let feed = SyncCustomers::of(VALID);
+    let old = start(&feed).await?;
+    run(&feed).await?;
+
+    resume(&feed, old).await?;
+
+    assert_eq!(state_of::<SyncCustomers>(old).await?, (State::Done, 1));
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_prune_deletes_the_staging_of_a_superseded_run_past_its_age(
+    app: laravel::Application,
+) -> laravel::Result<()> {
+    let old = LatestCustomers::failing(VALID);
+    let id = start(&old).await?;
+    let _ = resume(&old, id).await.expect_err("the finish fails");
+    let before_a_newer_run = prune(&old, std::time::Duration::ZERO).await?;
+    run(&LatestCustomers::of(NEWER)).await?;
+    app.travel(std::time::Duration::from_hours(1));
+
+    let young = prune(&old, std::time::Duration::from_hours(2)).await?;
+    let pruned = prune(&old, std::time::Duration::from_mins(30)).await?;
+
+    assert_eq!((before_a_newer_run, young, pruned), (0, 0, 2 + 3));
     assert_eq!(staged().await?, []);
     Ok(())
 }
