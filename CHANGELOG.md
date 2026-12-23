@@ -1,0 +1,59 @@
+# Changelog
+
+## 0.3.0
+
+The changes since 0.2.7.
+
+### Before you upgrade
+
+- **Tenantry: use 0.12.1 or later.** Conveyance no longer looks for an older Tenantry, and `Error::OldTenantry` is gone. With an older one, the tenants share each run, with no error. Conveyance is tested with Tenantry 0.14.0. Remove `Error::OldTenantry` from your code if you match on it.
+- **Finish the runs in progress of each feed that reads Parquet, or durations from a workbook.** Some of their texts change, as below. A run that goes on after the upgrade can hold both forms.
+- **Don't let workers of 0.2.7 and 0.3.0 share a run.** 0.3.0 resumes the runs of 0.2.7. 0.2.7 refuses the new cursor of a file on S3 or Laravel Cloud, and of a source in memory.
+- **Migrations:** none, unless a feed declares the new `Feed::VERSION`. Then add this in a migration after the one of `create_tables!`:
+
+  ```rust
+  redhaven_conveyance::add_version!();
+  ```
+
+### What can break an import
+
+- **Parquet timestamps in UTC end in `Z`.** Read them as `laravel::time::Timestamp`. A `civil::DateTime` field rejects them now, so its records go to the quarantine. A `String` field stores the `Z` too.
+- **Parquet times and timestamps of nanoseconds inside a list, a map, or a struct are text**, not numbers.
+- **Workbook durations keep their milliseconds:** `PT1.5S`, where it was `PT1S`.
+- **REST: a `Link` URL that changes a parameter of the request's `query` fails the read.** The error names the parameter. Move it to the request's URL, then resume the run.
+- **A file on a local disk that changes during a resume stops the run** with `Error::SourceChanged`. Before, the resume read on from its copy.
+- **`write`, `check_batch`, and `finish` can run more than once in one attempt.** A transaction that the database cancels, as in a deadlock, runs again, up to 9 times in a row. Send nothing outside the database there.
+
+### `StatusRoute` lists runs too
+
+`StatusRoute` now also serves `GET {prefix}/runs`.
+
+- Whoever passes its middleware can list the feed's runs in their tenant. Before, they needed a run's ID. Check that the middleware is strict enough.
+- If your application has its own `GET` route at that path, remove one of the two.
+
+### New
+
+**Watch runs**
+- `runs` lists a feed's runs, newest first, by state or by the time since their last change. `show_runs` is its controller.
+- `Feed::after_batch` runs after each batch commits, such as to push progress to a websocket.
+- `conveyance.count` events give metrics through `tracing-opentelemetry`. The README has the setup.
+- The showcase has a dashboard of its runs.
+
+**Sources**
+- `Table::new` reads a table of the work's default connection, so of the tenant's own database. `Table::changed_at` also reads the rows that change during the run.
+- SFTP logins with a certificate, an SSH agent, or a keyboard-interactive password, and host keys from a `known_hosts` file.
+- `Rest::total` stops a run when the API's total changes between two pages.
+- A signed URL that expires during a run is signed again.
+- `Record::number_in` reads a number in a format that you name, such as `1.200,50 €`.
+
+**Runs**
+- `Feed::VERSION` refuses to resume a run that another version of the feed started.
+- `forget_tenant` deletes a tenant's runs on another connection, before you delete the tenant.
+- `resume_job!` takes `unique_id`, `debounce_id`, and `failed`.
+
+**Speed and memory**
+- A resume of a workbook or a Parquet file holds no thread between its reads.
+- A Parquet resume passes over the pages before its checkpoint without decoding them.
+- A REST run holds less of each page in memory.
+
+**All changes:** https://github.com/redhaven-oss/conveyance/compare/v0.2.7...v0.3.0
