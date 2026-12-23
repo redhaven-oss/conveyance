@@ -79,6 +79,13 @@ if [ -n "$shard" ]; then
   fi
 fi
 
+# cargo-mutants counts a mutant that doesn't build as unviable, and passes. So when the code itself
+# doesn't build, as with a dependency that crates.io lacks, no mutant is tested, and the run passes.
+if [ -s "$out/changed.diff" ] && ! cargo test --no-run -p redhaven-conveyance; then
+  echo "The code doesn't build without a mutant, so no mutant was tested. Fix the build first." >&2
+  exit 1
+fi
+
 # The tests of a whole run take seconds. A mutant that runs them for a minute made them hang.
 mutants=(cargo mutants --in-diff "$out/changed.diff" --iterate --output "$out" "${in_place[@]}"
   --baseline skip --timeout 60 "${only[@]}" "${args[@]}")
