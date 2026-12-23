@@ -1,12 +1,12 @@
 # Design
 
-This file records the design of Conveyance 0.3: what it does, its types, how it reads the tenant, and why a feed is a struct with a trait, not a builder. `ROADMAP.md` lists what it doesn't do yet.
+This file records the design of Conveyance 0.4: what it does, its types, how it reads the tenant, and why a feed is a struct with a trait, not a builder. `ROADMAP.md` lists what it doesn't do yet.
 
 ## Scope
 
 Conveyance moves records from a source into the models of a Laravel for Rust application. One sync is a feed. One pass of a feed over its source is a run.
 
-Conveyance 0.3 does:
+Conveyance 0.4 does:
 
 - Read a CSV, a sheet of an XLSX workbook, or a Parquet file, from a file, from a disk of `laravel::storage`, such as S3, from an SFTP server, or from memory.
 - Read the pages of a REST API, by a `Link` header, a page number, or a cursor.
@@ -23,7 +23,7 @@ Conveyance 0.3 does:
 - Delete a tenant's runs on a connection that its tenancy package doesn't know, with `forget_tenant`.
 - Keep each tenant's runs apart, through `redhaven-tenant-contract`.
 
-Conveyance 0.3 doesn't:
+Conveyance 0.4 doesn't:
 
 - Queue a run of its own. `resume_job!` writes the application's job for one feed, in the application's crate, as the showcase's `ResumeImport` shows. Its `handle` calls `resume`. The framework's public API has no job that a package can give with a generic feed, so there is no `Resume<F>`: the README's framework limits name the items. The job's middleware is the application's, so Conveyance never names a tenancy package.
 - Schedule a run or a prune. The application's scheduler starts each.

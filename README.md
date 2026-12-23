@@ -12,10 +12,10 @@ Conveyance holds tenant data. It reads the tenant of the running work through `r
 
 ```toml
 [dependencies]
-redhaven-conveyance = "0.3"
+redhaven-conveyance = "0.4"
 ```
 
-Conveyance uses the database driver that the application's `laravel-rust` selects. It needs Laravel for Rust 0.4 and Rust 1.99.
+Conveyance uses the database driver that the application's `laravel-rust` selects. It needs Laravel for Rust 0.5 and Rust 1.99. An application on Laravel for Rust 0.4 uses Conveyance 0.3.
 
 Add a migration with Conveyance's three tables:
 
@@ -374,7 +374,7 @@ Each `resume` is a `tracing` span, `conveyance.run`, with the run's `feed`, `run
 
 Laravel for Rust sets up `tracing` itself, and its `opentelemetry` feature exports the spans, as its [tracing guide](https://laravel.com/rust/docs/tracing) says. Conveyance depends on no OpenTelemetry crate. The span of a run is a child of the span around it, such as the queued job's, and the framework's spans of the run's queries are its children. Laravel exports each span with its fields, so the totals of a run reach OpenTelemetry on the span. It exports the events of the application's own code, but not those of a crate from crates.io, such as Conveyance's: they go to the application's log channels, and not to OpenTelemetry. A subscriber of the application's own with a `tracing-opentelemetry` layer, in place of Laravel's exporter, gets them too.
 
-The metrics of the runs are counters on events of `tracing`, `conveyance.count`, in the form that the `MetricsLayer` of `tracing-opentelemetry` reads. They are at the `trace` level, so a log channel shows them only at that level. Laravel exports no metrics, so the application adds the layer, with an exporter of its own. The versions are those that Laravel for Rust 0.4 uses:
+The metrics of the runs are counters on events of `tracing`, `conveyance.count`, in the form that the `MetricsLayer` of `tracing-opentelemetry` reads. They are at the `trace` level, so a log channel shows them only at that level. Laravel exports no metrics, so the application adds the layer, with an exporter of its own. The versions are those that Laravel for Rust 0.5 uses:
 
 ```toml
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "metrics", "reqwest-blocking-client"] }
@@ -535,6 +535,7 @@ A test without the tenancy package passes work that fails in production, such as
 - A `Csv` record is text. `Record::number` reads an integer or a decimal, and doesn't guess the format of `1,200` or `$12`. `Record::number_in` reads such a value in the format that you name, with its thousands in groups of three. Map any other value in `input` yourself, such as `1,20,000`, `12%`, or a column of several currencies.
 - A batch can hold two records of one key. One upsert of both fails on PostgreSQL with "ON CONFLICT DO UPDATE command cannot affect row a second time". Give the feed a `key`, as the example does, and `write` gets the last record of each key. Across batches, the later batch wins.
 - Two runs that write the same rows at the same time can deadlock, except on SQLite. The database cancels the transaction of one, and that run does its batch again, up to 9 times in a row. After that, its attempt fails, and the next resume goes on from its checkpoint. So does a wait for a lock that times out, and a deadlock inside a transaction of the caller of `resume`. A `write` that writes its rows in the order of their key deadlocks less.
+- When the connection drops during a statement outside a transaction, the framework runs the statement once more, also when the database had done it. So a run's `attempts` can count one attempt twice, and `start` can fail with a unique violation and leave a run that read nothing. No batch is written twice: a batch is a transaction, and the framework runs no statement of a transaction again.
 - Each run's staged records stay in `conveyance_staging` after the run is done, until a `prune`, unless the feed's `KEEPS_STAGING` is `false`.
 - `resume` of a run whose feed changed its `Input` or its `write` applies the rest of the source with the new code, unless the feed declares a `VERSION`, and the change raised it. Conveyance can't see a change of the code by itself. The earlier batches keep what the old code wrote. A run that `resume` refused for its version keeps its staging, as each run that isn't done does.
 - `laravel::db::using_connection` to another database inside a tenant writes the runs there. The tenancy package deletes a tenant's rows on the application's connection, or with the tenant's database. So the rows on the other database stay until the application calls `forget_tenant` there, in the tenant. Conveyance can't find the connections by itself, and a tenant that is already deleted is no tenant to call it in: delete the rows of its `tenant_id` yourself.

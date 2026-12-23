@@ -17,7 +17,7 @@ name = "app"
 
 [dependencies]
 # The application's `laravel-rust` selects the database drivers. Conveyance uses them.
-laravel-rust = { version = "0.4", features = ["database-postgres", "database-mysql", "database-sqlite"] }
+laravel-rust = { version = "0.5", features = ["database-postgres", "database-mysql", "database-sqlite"] }
 redhaven-conveyance = { path = "../.." }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

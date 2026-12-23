@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.0
+
+The changes since 0.3.0.
+
+### Before you upgrade
+
+- **Laravel for Rust: 0.5 alone.** Upgrade the application's `laravel-rust` at the same time. An application on 0.4 stays on Conveyance 0.3.
+- **Tenantry: use 0.15.0 or later**, the first version on Laravel for Rust 0.5.
+- **Migrations:** none.
+
+### What can change in a run
+
+- **A connection that drops can count an attempt twice.** Laravel for Rust 0.5 runs a statement outside a transaction once more after the connection drops. `start` can also fail with a unique violation, and leave a run that read nothing. No batch is written twice.
+
+**All changes:** https://github.com/redhaven-oss/conveyance/compare/v0.3.0...v0.4.0
+
 ## 0.3.0
 
 The changes since 0.2.7.
