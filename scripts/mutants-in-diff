@@ -81,7 +81,9 @@ fi
 
 # cargo-mutants counts a mutant that doesn't build as unviable, and passes. So when the code itself
 # doesn't build, as with a dependency that crates.io lacks, no mutant is tested, and the run passes.
-if [ -s "$out/changed.diff" ] && ! cargo test --no-run -p redhaven-conveyance; then
+# The checkout builds in its own folder: in the copy's, Cargo can take a mutant's build for its own.
+if [ -s "$out/changed.diff" ] &&
+  ! env -u CARGO_TARGET_DIR cargo test --no-run -p redhaven-conveyance; then
   echo "The code doesn't build without a mutant, so no mutant was tested. Fix the build first." >&2
   exit 1
 fi
