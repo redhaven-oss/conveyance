@@ -11,8 +11,9 @@ use laravel::http::client::{self, Request};
 use laravel::time::SignedDuration;
 use laravel::validation::InvalidInput;
 use redhaven_conveyance::{
-    Batch, Csv, Error, Feed, Mapped, OtherVersion, Parquet, Record, Records, RunsPage, RunsQuery,
-    Source, State, Superseded, Xlsx, forget_tenant, prune, resume, run, start, status,
+    Batch, Cancelled, Csv, Error, Feed, Mapped, OtherVersion, Parquet, Record, Records, RunsPage,
+    RunsQuery, Source, State, Superseded, Xlsx, cancel, forget_runs, forget_tenant, prune,
+    prune_quarantine, resume, run, start, status,
 };
 
 #[laravel::test(app = common::create)]
@@ -3302,5 +3303,252 @@ async fn a_prune_deletes_the_staging_of_a_superseded_run_past_its_age(
 
     assert_eq!((before_a_newer_run, young, pruned), (0, 0, 2 + 3));
     assert_eq!(staged().await?, []);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_cancelled_run_writes_nothing_more_and_keeps_what_it_wrote() -> laravel::Result<()> {
+    let feed = LatestCustomers::failing(VALID);
+    let failed = start(&feed).await?;
+    let _ = resume(&feed, failed).await.expect_err("the finish fails");
+    let waiting = start(&feed).await?;
+
+    let cancelled = cancel::<LatestCustomers>(failed).await?;
+    let pending = cancel::<LatestCustomers>(waiting).await?;
+
+    assert_eq!(
+        (
+            cancelled.state,
+            cancelled.report.written,
+            cancelled.finished_at
+        ),
+        (State::Cancelled, 2, None)
+    );
+    assert_eq!(
+        (pending.state, pending.report.attempts),
+        (State::Cancelled, 0)
+    );
+    for run in [failed, waiting] {
+        let error = resume(&feed, run).await.expect_err("the run is cancelled");
+        let cancelled = error.downcast_ref::<Cancelled>().expect("cancelled");
+        assert_eq!(cancelled.feed, "latest_customers");
+    }
+    assert_eq!(cancel::<LatestCustomers>(failed).await?, cancelled);
+    assert_eq!(feed.sync.finished().len(), 1, "no finish after the cancel");
+    assert_eq!(synced().await?.len(), 2, "the committed batches stay");
+    let list = async |state| -> laravel::Result<Vec<_>> {
+        let page = redhaven_conveyance::runs::<LatestCustomers>(RunsQuery::default().state(state));
+        Ok(page.await?.runs.iter().map(|run| run.report.run).collect())
+    };
+    assert_eq!(list(State::Cancelled).await?, [waiting, failed]);
+    assert_eq!(list(State::Running).await?, [] as [laravel::str::Uuid; 0]);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_cancel_reaches_only_an_undone_run_of_its_feed_and_tenant() -> laravel::Result<()> {
+    let feed = SyncCustomers::of(VALID);
+    let done = run(&feed).await?.run;
+    let before = status::<SyncCustomers>(done).await?.expect("the run");
+    let in_acme = within(tenant("acme"), start(&feed)).await?;
+
+    assert_eq!(cancel::<SyncCustomers>(done).await?, before);
+
+    let other_feed = cancel::<ImportCustomers>(done).await.expect_err("no run");
+    let other_tenant = cancel::<SyncCustomers>(in_acme).await.expect_err("no run");
+    for error in [other_feed, other_tenant] {
+        assert!(
+            matches!(conveyance(&error), Error::UnknownRun { .. }),
+            "{error}"
+        );
+    }
+    let in_acme = within(tenant("acme"), state_of::<SyncCustomers>(in_acme)).await?;
+    assert_eq!(in_acme, (State::Pending, 0));
+    Ok(())
+}
+
+/// The customers, in batches of one. The application cancels the run after its first batch.
+struct CancelledCustomers;
+
+impl Feed for CancelledCustomers {
+    const NAME: &'static str = "cancelled_customers";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::text(VALID)
+    }
+
+    fn input(&self, record: &Record) -> serde_json::Value {
+        ImportCustomers::of(VALID).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await
+    }
+
+    async fn after_batch(
+        &self,
+        batch: &Batch,
+        _: &redhaven_conveyance::BatchCounts,
+    ) -> laravel::Result<()> {
+        cancel::<Self>(batch.run()).await.map(drop)
+    }
+
+    fn batch_size(&self) -> usize {
+        1
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_cancel_stops_a_run_in_progress_at_its_next_step() -> laravel::Result<()> {
+    let id = start(&CancelledCustomers).await?;
+
+    let error = resume(&CancelledCustomers, id)
+        .await
+        .expect_err("cancelled");
+
+    assert!(error.is::<Cancelled>(), "{error}");
+    let status = status::<CancelledCustomers>(id).await?.expect("the run");
+    assert_eq!(
+        (status.state, status.report.read, status.report.written),
+        (State::Cancelled, 1, 1)
+    );
+    assert_eq!(status.error, None);
+    assert_eq!(customers().await?.len(), 1);
+    Ok(())
+}
+
+/// Two old runs of `acme`, one done and one cancelled, and four runs that a cleanup of old runs of
+/// `customers` in `acme` keeps: one that failed, one that is young, one of another tenant, and one
+/// of another feed. Each has six staged records, and each but the failed one has three in the
+/// quarantine. It returns the two old runs, then the failed one, then the young one.
+async fn old_runs(app: &laravel::Application) -> laravel::Result<[laravel::str::Uuid; 4]> {
+    let feed = ImportCustomers::of(CUSTOMERS);
+    within(tenant("globex"), run(&feed)).await?;
+    within(tenant("acme"), run(&SyncCustomers::of(CUSTOMERS))).await?;
+    let done = within(tenant("acme"), run(&feed)).await?.run;
+    let ended = within(tenant("acme"), run(&feed)).await?.run;
+    let failed = within(tenant("acme"), run(&feed)).await?.run;
+    for (run, status) in [(ended, "cancelled"), (failed, "failed")] {
+        db::table("conveyance_runs")
+            .filter(col("id").eq(run))
+            .update(values! { status: status })
+            .await?;
+    }
+    app.travel(std::time::Duration::from_hours(1));
+    let young = within(tenant("acme"), run(&feed)).await?.run;
+    Ok([done, ended, failed, young])
+}
+
+/// The runs of `acme` that have a row in `table`, by the column of their ID.
+async fn runs_in(
+    table: &'static str,
+    id: &'static str,
+) -> laravel::Result<Vec<laravel::str::Uuid>> {
+    let rows: Vec<(laravel::str::Uuid,)> = db::table(table)
+        .select([id])
+        .filter(col("tenant_id").eq("acme"))
+        .order_by(id)
+        .get()
+        .await?;
+    let mut runs: Vec<_> = rows.into_iter().map(|(run,)| run).collect();
+    runs.dedup();
+    Ok(runs)
+}
+
+const HALF_AN_HOUR: std::time::Duration = std::time::Duration::from_mins(30);
+
+#[laravel::test(app = common::create)]
+async fn a_prune_of_the_quarantine_deletes_the_records_of_old_ended_runs_alone(
+    app: laravel::Application,
+) -> laravel::Result<()> {
+    let [done, ended, failed, young] = old_runs(&app).await?;
+    let prune = |age| within(tenant("acme"), prune_quarantine::<ImportCustomers>(age));
+
+    let none = prune(std::time::Duration::from_hours(2)).await?;
+    let never = prune(std::time::Duration::MAX).await?;
+    let pruned = prune(HALF_AN_HOUR).await?;
+    let again = prune(HALF_AN_HOUR).await?;
+
+    assert_eq!((none, never, pruned, again), (0, 0, 3 + 3, 0));
+    let kept = runs_in("conveyance_quarantine", "run_id").await?;
+    assert_eq!(
+        kept.len(),
+        3,
+        "the failed run, the young one, the other feed's"
+    );
+    assert!(kept.contains(&failed) && kept.contains(&young), "{kept:?}");
+    let globex = quarantine().await?;
+    assert_eq!(globex.iter().filter(|row| row.0 == "globex").count(), 3);
+    for table in [("conveyance_runs", "id"), ("conveyance_staging", "run_id")] {
+        let kept = runs_in(table.0, table.1).await?;
+        assert!(kept.contains(&done) && kept.contains(&ended), "{table:?}");
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_forgotten_run_leaves_no_row_and_the_other_runs_stay(
+    app: laravel::Application,
+) -> laravel::Result<()> {
+    let [done, _, failed, young] = old_runs(&app).await?;
+    let customers_before = customers().await?;
+    let forget = |age| within(tenant("acme"), forget_runs::<ImportCustomers>(age));
+
+    let none = forget(std::time::Duration::from_hours(2)).await?;
+    // The read of the runs, then a read and a delete of the first run's staging.
+    let outages = outage(3, true);
+    let stopped = forget(HALF_AN_HOUR).await.expect_err("the outage");
+    outages.end();
+    let after_the_outage = runs_in("conveyance_runs", "id").await?.len();
+    let forgotten = forget(HALF_AN_HOUR).await?;
+    let again = forget(HALF_AN_HOUR).await?;
+
+    assert!(stopped.is::<Outage>(), "{stopped}");
+    assert_eq!(after_the_outage, 5, "the row of a run goes last");
+    assert_eq!((none, forgotten, again), (0, 2, 0));
+    for (table, id) in [
+        ("conveyance_runs", "id"),
+        ("conveyance_staging", "run_id"),
+        ("conveyance_quarantine", "run_id"),
+    ] {
+        let kept = runs_in(table, id).await?;
+        assert_eq!(kept.len(), 3, "{table}: {kept:?}");
+        assert!(kept.contains(&failed) && kept.contains(&young), "{table}");
+    }
+    let globex: Vec<_> = runs()
+        .await?
+        .into_iter()
+        .filter(|run| run.0 == "globex")
+        .collect();
+    assert_eq!(globex.len(), 1);
+    assert_eq!(customers().await?, customers_before);
+    let gone = within(tenant("acme"), status::<ImportCustomers>(done)).await?;
+    assert_eq!(gone, None);
+    Ok(())
+}
+
+/// Without the newer run's row, nothing would tell the older run that a newer one took over.
+#[laravel::test(app = common::create)]
+async fn an_older_run_stays_refused_after_the_newer_one_is_forgotten() -> laravel::Result<()> {
+    let old = LatestCustomers::of(VALID);
+    let id = start(&old).await?;
+    run(&LatestCustomers::of(NEWER)).await?;
+    // As a run that failed before its feed had `SUPERSEDES`.
+    db::table("conveyance_runs")
+        .filter(col("id").eq(id))
+        .update(values! { status: "failed" })
+        .await?;
+
+    let forgotten = forget_runs::<LatestCustomers>(std::time::Duration::ZERO).await?;
+
+    assert_eq!(forgotten, 2);
+    let error = resume(&old, id).await.expect_err("the run is gone");
+    assert!(
+        matches!(conveyance(&error), Error::UnknownRun { .. }),
+        "{error}"
+    );
+    assert_eq!(synced().await?, newer_customers());
     Ok(())
 }

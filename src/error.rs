@@ -46,6 +46,20 @@ pub struct Superseded {
     pub feed: &'static str,
 }
 
+/// A [`resume`](crate::resume) refused a run, since a [`cancel`](crate::cancel) ended it.
+///
+/// It reaches the caller in a [`laravel::Error`], as each [`Error`] does.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "a `cancel` ended this run of the feed `{feed}`, which writes nothing more; start a new run to \
+     read the source again"
+)]
+#[non_exhaustive]
+pub struct Cancelled {
+    /// The feed's stored name.
+    pub feed: &'static str,
+}
+
 /// Why Conveyance stopped some work.
 ///
 /// Each error reaches the caller in a [`laravel::Error`], so `?` returns it from a handler or a

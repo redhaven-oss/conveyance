@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.2
+
+The changes since 0.5.1. Migrations: none.
+
+### New
+
+- `cancel` ends a run for good. A worker that has the run in progress stops after its current step, and a `resume` of it returns `Cancelled`. The rows that the run wrote stay. Cancel runs once each worker has 0.5.2: an earlier one can resume a cancelled run.
+- `prune_quarantine` deletes the rejected records of old ended runs. They hold the values of their source, and nothing else deleted them but `forget_tenant`.
+- `forget_runs` deletes old ended runs whole, with their staging and their quarantine.
+- `prune` deletes the staging of cancelled runs too.
+
+A run ended when it is done, superseded, or cancelled. A failed run that no one resumes keeps its records until you cancel it.
+
+**All changes:** https://github.com/redhaven-oss/conveyance/compare/v0.5.1...v0.5.2
+
 ## 0.5.1
 
 The changes since 0.5.0. Migrations: none.

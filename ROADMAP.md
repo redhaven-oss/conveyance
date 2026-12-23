@@ -28,6 +28,8 @@ Three rules hold for each gap:
 | G-14 | A dashboard of runs. | Done, in the showcase. |
 | G-15 | A callback per batch. | Done, at most once for a batch. |
 | G-16 | A guard between two runs of a feed. | Done, for a feed that asks for it. |
+| G-17 | A cancel of a run. | Done. |
+| G-18 | The cleanup of the quarantine and of old runs. | Done. |
 
 G-12 to G-15 come from watching a run. They are in the order of their use, the most useful first.
 
@@ -146,5 +148,19 @@ Closed by the macro. What it can't do stays a limit of Conveyance.
 
 - **Before.** Two runs of a feed didn't know of each other. An older run that a late retry resumed after a newer one was done wrote its older rows over the newer ones, and a `finish` that deletes what its run didn't write deleted the rows of the newer run.
 - **Done.** A feed with `SUPERSEDES` has the first `resume` of a run mark each older run that isn't done as `superseded`. A step of an older run that is in progress commits first, and no later one does. `resume` of a superseded run returns `Superseded`, and `prune` deletes its staging. `tests/run_model.rs` checks each order of the steps, `tests/run.rs` resumes an older run after a newer one and stops one in progress, and `tests/production.rs` runs eight runs of a feed at once.
-- **Stays.** The default, `false`: the runs of one feed can read different files. A guard between two feeds that write the same rows. A cancel of a run by the application.
+- **Stays.** The default, `false`: the runs of one feed can read different files. A guard between two feeds that write the same rows.
 - **Was done when.** An older run of a feed that asks for the guard writes nothing once a newer one began to read, and the model of a run checks it.
+
+### G-17: A cancel of a run
+
+- **Before.** Nothing ended a run but its last batch. A run of the wrong file went on, and a failed run that no one resumed kept its staging for good.
+- **Done.** `cancel::<F>(run)` marks a run that didn't end as `cancelled`, and returns its `Status`. A step in progress commits first, and no later one does. `resume` of the run returns `Cancelled`. `tests/run_model.rs` cancels a run at any step, and `tests/run.rs` cancels a failed run, one that waits, one in progress, and one that is done.
+- **Stays.** The rows that the run wrote: the application deletes them, such as by the run's ID that `write` stamped. Who may cancel a run: `StatusRoute` has no route for it, and the application's own handler calls `cancel`.
+- **Was done when.** A cancelled run writes nothing more, at whatever step it was, and the model of a run checks it.
+
+### G-18: The cleanup of the quarantine and of old runs
+
+- **Before.** `prune` deleted the staging alone. The rejected records, with the values of their source, and the rows of the runs stayed until the tenant went.
+- **Done.** `prune_quarantine::<F>(older_than)` deletes the rejected records of the feed's ended runs in the work's tenant, and `forget_runs::<F>(older_than)` deletes the runs whole. `tests/run.rs` runs each beside a failed run, a young one, another feed, and another tenant, and stops a `forget_runs` between its deletes.
+- **Stays.** How long to keep each, and when to delete: the application's schedule calls them. A failed run: the application cancels it first.
+- **Was done when.** Each record that a run keeps has a function that deletes it past an age, and a run that can go on keeps all of them.
