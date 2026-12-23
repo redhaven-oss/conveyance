@@ -165,21 +165,4 @@ pub enum Error {
         /// The feed's stored name.
         feed: &'static str,
     },
-    /// The application has the provider of a Tenantry older than 0.12.1, which doesn't say through
-    /// `redhaven-tenant-contract` which tenant the work is for. So the tenants would share each run.
-    ///
-    /// Conveyance tells that Tenantry by the config section that its provider sets. The
-    /// [crate docs](crate#tenants) say what it can't see.
-    #[error(
-        "the application has the Tenantry of `{tenantry}`, older than 0.12.1, which doesn't say \
-         which tenant the work on a run of `{feed}` is for, so the tenants would share each run; \
-         run `cargo update -p redhaven-tenantry`, or move from `laravel-tenantry` to \
-         `redhaven-tenantry` 0.12.1 or later"
-    )]
-    OldTenantry {
-        /// The feed's stored name.
-        feed: &'static str,
-        /// The crate of the older Tenantry: `redhaven-tenantry` or `laravel-tenantry`.
-        tenantry: &'static str,
-    },
 }

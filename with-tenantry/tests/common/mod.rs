@@ -234,14 +234,20 @@ impl Deployment {
                 providers.add(provider);
             });
 
+        let unopened =
+            "Tenantry's boot in `production` refuses writes when it can't open the database";
+        std::fs::create_dir_all(self.directory()).expect(unopened);
         configure(builder).create()
     }
 
-    /// Runs `test` in `app`, on new databases, after the application's migrations.
+    /// Runs `test` in `app`, on new databases, after the application's migrations. Tenantry's boot
+    /// in `production` reads the database before the reset, so the reset closes the pools that the
+    /// boot opened, and the work after it opens new ones on the new databases.
     pub async fn run(&self, app: Application, test: impl AsyncFnOnce() -> laravel::Result<()>) {
         app.clone()
             .scope(async || {
                 self.reset().await.unwrap();
+                db::manager().disconnect("app");
                 app.command("migrate --force").await.assert_successful();
                 test().await.unwrap();
             })

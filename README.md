@@ -12,7 +12,7 @@ Conveyance holds tenant data. It reads the tenant of the running work through `r
 
 ```toml
 [dependencies]
-redhaven-conveyance = "0.2"
+redhaven-conveyance = "0.3"
 ```
 
 Conveyance uses the database driver that the application's `laravel-rust` selects. It needs Laravel for Rust 0.4 and Rust 1.99.
@@ -483,8 +483,6 @@ The rows are gone for good. The rows of the other tenants, the rows of no tenant
 
 The rows that `write` writes are the application's. A model's `upsert` runs no hooks, so with one database for all tenants, `write` sets the tenant column itself, from `Batch::tenant`.
 
-Conveyance needs Tenantry 0.12.1 or later. With the provider of an earlier Tenantry, each `start` and `resume` fails with `Error::OldTenantry`, before any SQL.
-
 ## Testing
 
 Test a feed as any other code of the application. `run` returns when the run is done, so a test asserts on the rows right after it. A test of a request fakes the queue, then runs the job:
@@ -510,7 +508,7 @@ A test without the tenancy package passes work that fails in production, such as
 - `tests/traces.rs`: the spans, events, and counters of a run, read with a layer of the test's own.
 - `tests/route.rs`: the routes of a run's status and of the list of runs, their middleware, and the shape of their JSON.
 - `tests/oracle/`: random imports in five scopes, from a CSV text or a table, with outages, on the test database.
-- `with-tenantry/` and `with-old-tenantry/`: Conveyance with Tenantry, and with Tenantry 0.12.0.
+- `with-tenantry/`: Conveyance with Tenantry.
 - `prototypes/`: the trait and the builder of `docs/design.md`, on one CSV.
 
 ## Limits

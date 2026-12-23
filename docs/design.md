@@ -1,12 +1,12 @@
 # Design
 
-This file records the design of Conveyance 0.2: what it does, its types, how it reads the tenant, and why a feed is a struct with a trait, not a builder. `ROADMAP.md` lists what it doesn't do yet.
+This file records the design of Conveyance 0.3: what it does, its types, how it reads the tenant, and why a feed is a struct with a trait, not a builder. `ROADMAP.md` lists what it doesn't do yet.
 
 ## Scope
 
 Conveyance moves records from a source into the models of a Laravel for Rust application. One sync is a feed. One pass of a feed over its source is a run.
 
-Conveyance 0.2 does:
+Conveyance 0.3 does:
 
 - Read a CSV, a sheet of an XLSX workbook, or a Parquet file, from a file, from a disk of `laravel::storage`, such as S3, from an SFTP server, or from memory.
 - Read the pages of a REST API, by a `Link` header, a page number, or a cursor.
@@ -23,7 +23,7 @@ Conveyance 0.2 does:
 - Delete a tenant's runs on a connection that its tenancy package doesn't know, with `forget_tenant`.
 - Keep each tenant's runs apart, through `redhaven-tenant-contract`.
 
-Conveyance 0.2 doesn't:
+Conveyance 0.3 doesn't:
 
 - Queue a run of its own. `resume_job!` writes the application's job for one feed, in the application's crate, as the showcase's `ResumeImport` shows. Its `handle` calls `resume`. The framework's public API has no job that a package can give with a generic feed, so there is no `Resume<F>`: the README's framework limits name the items. The job's middleware is the application's, so Conveyance never names a tenancy package.
 - Schedule a run or a prune. The application's scheduler starts each.
@@ -108,7 +108,7 @@ A `Table` with `changed_at` reads by the key first, and not by the time alone. I
 
 ## The tenant
 
-Conveyance holds tenant data. It never depends on a tenancy package. It depends on `redhaven-tenant-contract = "1"`, the agreement between a tenancy package and the packages that hold tenant data. Only `with-tenantry/` and `with-old-tenantry/` name Tenantry, and `tests/architecture.rs` checks that the manifest of `redhaven-conveyance` doesn't.
+Conveyance holds tenant data. It never depends on a tenancy package. It depends on `redhaven-tenant-contract = "1"`, the agreement between a tenancy package and the packages that hold tenant data. Only `with-tenantry/` names Tenantry, and `tests/architecture.rs` checks that the manifest of `redhaven-conveyance` doesn't.
 
 Conveyance uses three items of `redhaven-tenant-contract`:
 
@@ -121,8 +121,6 @@ Conveyance never enters a scope. It never calls `enter`, and `tests/architecture
 A spawned task loses the tenant. `clippy.toml` bans each spawn of `laravel::task`, `tokio::task`, and `std::thread` in Conveyance's own code, and each reason names the fix: read the tenant first, with `Tenant::of::<F>()` in `src/tenant.rs`, and pass it into the task, or give a thread only plain values. A run that must go on later is a queued job of the application, with the tenancy package's middleware. `src/source.rs` has the one exception, the blocking read of a file, which gets a path and a cursor, or the reader of a file. `clippy.toml` bans `redhaven_tenant_contract::enter` too.
 
 The rows that `write` writes are the application's. A model's `upsert` runs no hooks, so with one database for all tenants, `write` sets the tenant column from `Batch::tenant`.
-
-Tenantry 0.12.0 says nothing through `redhaven-tenant-contract`. Its provider sets a section of the config, and Conveyance finds it, so `start` and `resume` fail with `Error::OldTenantry` before any SQL. `with-old-tenantry/` checks it.
 
 ## A trait or a builder
 

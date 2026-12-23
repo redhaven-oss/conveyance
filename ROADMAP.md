@@ -1,6 +1,6 @@
 # Roadmap
 
-This file records the gaps of Conveyance 0.2, against the crate that the task names: syncs from files (CSV, XLSX, Parquet), S3, SFTP, REST APIs, and other databases, into the models of Laravel for Rust. For each gap, it says what Conveyance has, what stays the application's job, and when the gap is done. `docs/design.md` gives the design that each gap keeps.
+This file records the gaps of Conveyance 0.3, against the crate that the task names: syncs from files (CSV, XLSX, Parquet), S3, SFTP, REST APIs, and other databases, into the models of Laravel for Rust. For each gap, it says what Conveyance has, what stays the application's job, and when the gap is done. `docs/design.md` gives the design that each gap keeps.
 
 Three rules hold for each gap:
 

@@ -100,17 +100,15 @@ const SURFACES: [(&str, &[&str], &str); 18] = [
     ),
     (
         "laravel::config",
-        &["tenant"],
-        "Only `src/tenant.rs` reads the application's config: it tells a Tenantry older than \
-         0.12.1 by its config section. Conveyance has no config of its own. Give the other \
-         modules what they need as plain values.",
+        &[],
+        "No module of src/ reads the application's config. Conveyance has no config of its own. \
+         Give the modules what they need as plain values.",
     ),
     (
         "laravel::context",
-        &["tenant"],
-        "Only `src/tenant.rs` reads the framework's context: it looks for an older Tenantry only \
-         inside an application. Other modules call helpers of the framework, which find the \
-         context themselves.",
+        &[],
+        "No module of src/ reads the framework's context. Call helpers of the framework, which \
+         find the context themselves.",
     ),
     (
         "laravel::routing",
@@ -526,7 +524,7 @@ fn each_package_outside_the_workspace_is_never_published_and_scripts_check_tests
                 "scripts/check doesn't run the tests of {package}. `cargo test` of the workspace \
                  doesn't build a package that the workspace excludes. Run its fmt, clippy, and \
                  tests in scripts/check with `--manifest-path {package}/Cargo.toml`, as for \
-                 with-old-tenantry, and in each database step of .github/workflows/tests.yml."
+                 examples/showcase, and in each database step of .github/workflows/tests.yml."
             ));
         }
     }

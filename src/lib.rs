@@ -42,15 +42,7 @@
 //!
 //! A tenancy package runs each piece of work in a tenant, or in central, which is work for the
 //! platform and for no tenant. It says so through the crate `redhaven-tenant-contract`, which Conveyance
-//! reads. Conveyance needs Tenantry 0.12.1 or later. An earlier Tenantry says nothing there. Adding
-//! a crate doesn't update the lock file, so an application that already has Tenantry can keep an
-//! earlier one when it adds Conveyance. The provider of an earlier Tenantry sets a section of the
-//! application's config, and Conveyance finds the section. Then each [`start`] and each
-//! [`resume`] returns [`Error::OldTenantry`], before any SQL.
-//!
-//! An application can call an earlier Tenantry's `run` and never add its provider. The work still
-//! runs in the tenant. Conveyance sees no tenancy package, so the tenants share each run, with no
-//! error.
+//! reads.
 //!
 //! Each [`start`] and each [`resume`] finds the run's tenant before it sends any SQL. It reads
 //! where the work is, and the feed's [`CENTRAL`](Feed::CENTRAL):
