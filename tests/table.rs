@@ -306,6 +306,64 @@ async fn a_column_of_bytes_stops_the_read() -> laravel::Result<()> {
     Ok(())
 }
 
+#[laravel::test(app = common::create)]
+async fn a_run_of_a_table_with_a_filter_reads_only_its_rows() -> laravel::Result<()> {
+    insert_customers().await?;
+    let feed = ImportFrom(Table::on("app", "legacy_customers").filter(col("code").le("c")));
+
+    let report = run(&feed).await?;
+
+    assert_eq!(report.read, 3);
+    Ok(())
+}
+
+/// Without a group around each filter, its `or` would take the rows before the cursor again.
+#[laravel::test(app = common::create)]
+async fn an_or_of_a_filter_stays_inside_it_in_each_read() -> laravel::Result<()> {
+    insert_customers().await?;
+    let table = Table::on("app", "legacy_customers");
+    let codes = || col("code").eq("a") | col("code").eq("c") | col("code").eq("f");
+    let raw = || db::raw!("code = 'a' or code = 'c' or code = 'f'");
+    let sources = [
+        (
+            "built",
+            table.clone().filter(codes()),
+            vec!["10", "30", "60"],
+        ),
+        ("raw", table.clone().filter(raw()), vec!["10", "30", "60"]),
+        (
+            "two filters",
+            table.clone().filter(raw()).filter(col("id").gt(10)),
+            vec!["30", "60"],
+        ),
+        (
+            "no condition",
+            table.filter(raw()).filter(None::<db::Condition>),
+            vec!["10", "30", "60"],
+        ),
+    ];
+
+    for (name, source, expected) in sources {
+        let mut read = Vec::new();
+        let mut cursor = None;
+        loop {
+            assert!(read.len() < 10, "{name}: the source never ends");
+            let page = source.read(cursor.as_deref(), 1).await?;
+            read.extend(
+                page.records
+                    .iter()
+                    .map(|row| row.get("id").unwrap().to_owned()),
+            );
+            if page.end {
+                break;
+            }
+            cursor = Some(page.cursor);
+        }
+        assert_eq!(read, expected, "{name}");
+    }
+    Ok(())
+}
+
 /// The columns of `legacy_changes` that hold the time of a row's last change.
 const TIMES: [&str; 5] = ["seconds", "micros", "zoned", "version", "label"];
 
@@ -513,6 +571,45 @@ async fn the_reads_of_a_table_that_always_changes_end() -> laravel::Result<()> {
     }
 
     assert_eq!(read, [(1, 1), (2, 1), (3, 2), (4, 2), (5, 3)]);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn the_second_pass_reads_the_changed_rows_of_the_filter_alone() -> laravel::Result<()> {
+    insert_changes(1..=5, Some(1)).await?;
+    let rename = async |id: i64, name: &str| {
+        db::table("legacy_changes")
+            .filter(col("id").eq(id))
+            .update(values! { name: name })
+            .await
+    };
+    rename(2, "Grace").await?;
+    change(&[2], 2).await?;
+    for time in TIMES {
+        let source = Table::on("app", "legacy_changes")
+            .changed_at(time)
+            .filter(col("name").eq("Ada"));
+
+        let first = source.read(None, 2).await?;
+        change(&[2], 3).await?;
+        let of_others = rest(&source, &first.cursor, 3).await?;
+        rename(2, "Ada").await?;
+        rename(3, "Grace").await?;
+        change(&[1, 2, 3], 4).await?;
+        let of_the_filter = rest(&source, &first.cursor, 3).await?;
+
+        assert_eq!(read_of(&first.records), [(1, 1), (3, 1)], "{time}");
+        assert_eq!(of_others, [[(4, 1), (5, 1)]], "{time}");
+        assert_eq!(
+            of_the_filter,
+            [vec![(4, 1), (5, 1)], vec![(1, 4), (2, 4)]],
+            "{time}"
+        );
+        rename(2, "Grace").await?;
+        rename(3, "Ada").await?;
+        change(&[1, 3], 1).await?;
+        change(&[2], 2).await?;
+    }
     Ok(())
 }
 

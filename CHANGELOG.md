@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1
+
+- `Table::filter` reads only the rows that meet a condition of `laravel::db`, such as `Table::on("legacy", "customers").filter(col("status").eq("active"))`. A change of a feed's filter needs a new `Feed::VERSION`, so that no run goes on with another filter.
+
+**All changes:** https://github.com/redhaven-oss/conveyance/compare/v0.4.0...v0.4.1
+
 ## 0.4.0
 
 The changes since 0.3.0.
