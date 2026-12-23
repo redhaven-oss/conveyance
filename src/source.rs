@@ -1,4 +1,5 @@
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1171,12 +1172,14 @@ fn without_query(url: &str) -> &str {
 /// run.
 ///
 /// ```
+/// use laravel::db::col;
 /// use redhaven_conveyance::Table;
 ///
 /// let table = Table::new("legacy_customers");
 /// let legacy = Table::on("legacy", "customers");
 /// let by_code = Table::on("legacy", "customers").by("code");
 /// let live = Table::on("legacy", "customers").changed_at("updated_at");
+/// let active = Table::on("legacy", "customers").filter(col("active").eq(true));
 /// ```
 #[derive(Clone, Debug)]
 pub struct Table {
@@ -1184,7 +1187,11 @@ pub struct Table {
     name: Arc<str>,
     key: Arc<str>,
     changed_at: Option<Arc<str>>,
+    filters: Vec<db::Condition>,
 }
+
+impl UnwindSafe for Table {}
+impl RefUnwindSafe for Table {}
 
 impl Table {
     /// The table `table` of the default connection of the work, read in the order of its column
@@ -1200,6 +1207,7 @@ impl Table {
             name: table.into(),
             key: Arc::from("id"),
             changed_at: None,
+            filters: Vec::new(),
         }
     }
 
@@ -1213,6 +1221,7 @@ impl Table {
             name: table.into(),
             key: Arc::from("id"),
             changed_at: None,
+            filters: Vec::new(),
         }
     }
 
@@ -1253,6 +1262,32 @@ impl Table {
     #[must_use]
     pub fn changed_at(mut self, column: impl Into<Arc<str>>) -> Self {
         self.changed_at = Some(column.into());
+        self
+    }
+
+    /// Reads only the rows that meet `condition`, a condition of `laravel::db`.
+    ///
+    /// Each call adds its condition with `and`, as the framework's `filter` does. A `None` adds no
+    /// condition.
+    ///
+    /// - A resume reads on with the filter that the feed gives then, from the cursor. A row before
+    ///   the cursor that only a new filter takes isn't in the run. So keep the filter the same for
+    ///   the whole run, and change the feed's [`VERSION`](crate::Feed::VERSION) with its filter.
+    /// - With [`changed_at`](Self::changed_at), a row that a change brings into the filter during
+    ///   the run is in the run. A row that a change takes out of the filter isn't read again, so
+    ///   what the run wrote of it stays.
+    ///
+    /// ```
+    /// use laravel::db::col;
+    /// use redhaven_conveyance::Table;
+    ///
+    /// let active = Table::on("legacy", "customers")
+    ///     .filter(col("status").eq("active") | col("status").eq("trial"))
+    ///     .filter(!col("email").is_null());
+    /// ```
+    #[must_use]
+    pub fn filter(mut self, condition: impl db::IntoCondition) -> Self {
+        self.filters.extend(condition.into_condition());
         self
     }
 }
@@ -1311,9 +1346,11 @@ impl Source for Table {
 
 impl Table {
     fn rows(&self) -> db::Builder {
-        db::table(&*self.name).when_some(self.connection.as_deref(), |rows, connection| {
-            rows.connection(connection)
-        })
+        let rows = db::table(&*self.name)
+            .when_some(self.connection.as_deref(), |rows, connection| {
+                rows.connection(connection)
+            });
+        self.filters.iter().cloned().fold(rows, db::Builder::filter)
     }
 
     async fn after(
