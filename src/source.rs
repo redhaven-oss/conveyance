@@ -1,4 +1,5 @@
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1188,6 +1189,9 @@ pub struct Table {
     changed_at: Option<Arc<str>>,
     filters: Vec<db::Condition>,
 }
+
+impl UnwindSafe for Table {}
+impl RefUnwindSafe for Table {}
 
 impl Table {
     /// The table `table` of the default connection of the work, read in the order of its column

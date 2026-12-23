@@ -4,6 +4,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::panic::{RefUnwindSafe, UnwindSafe};
 
 use common::*;
 use laravel::db::{self, Values, col, values};
@@ -315,6 +316,15 @@ async fn a_run_of_a_table_with_a_filter_reads_only_its_rows() -> laravel::Result
 
     assert_eq!(report.read, 3);
     Ok(())
+}
+
+/// The framework's `Condition` has neither trait, so `Table` implements them itself. An
+/// application that holds a `Table` across a `catch_unwind` needs both.
+#[test]
+fn a_table_with_a_filter_stays_unwind_safe() {
+    fn assert_unwind_safe<T: UnwindSafe + RefUnwindSafe>(_: &T) {}
+
+    assert_unwind_safe(&Table::new("legacy_customers").filter(col("code").eq("a")));
 }
 
 /// Without a group around each filter, its `or` would take the rows before the cursor again.
