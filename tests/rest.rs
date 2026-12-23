@@ -251,6 +251,143 @@ async fn a_next_link_changes_a_parameter_of_the_url_and_not_of_the_query() -> la
     Ok(())
 }
 
+/// The URLs of the requests of each read of `source`, up to its end.
+async fn urls_of(source: &Rest) -> laravel::Result<Vec<String>> {
+    let http =
+        client::fake()
+            .prevent_stray_requests()
+            .with("api.example.com/*", |request: &Request| {
+                let last = ["page=2", "at=c2"]
+                    .iter()
+                    .any(|last| request.url().contains(last));
+                let records = if last {
+                    json!([])
+                } else {
+                    json!([{ "id": "1" }])
+                };
+                let next = match query(request, "at") {
+                    Some("*") => "c1",
+                    Some("c1") => "c2",
+                    _ => "",
+                };
+                client::response().json(json!({ "data": records, "next": next }))
+            });
+    let mut cursor = None;
+    loop {
+        assert!(http.sent().len() < 9, "the source never ends: {cursor:?}");
+        let read = source.read(cursor.as_deref(), 2).await?;
+        if read.end {
+            return Ok(http.sent().iter().map(|r| r.url().to_owned()).collect());
+        }
+        cursor = Some(read.cursor);
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn the_url_of_the_request_gives_the_first_page() -> laravel::Result<()> {
+    let request = |query: &str| {
+        client::get(format!("{API}/items{query}")).query([("limit", "1"), ("tag", "a b")])
+    };
+    let numbered = |query| {
+        Rest::new(request(query))
+            .records("/data")
+            .page_number("page")
+    };
+    let own = "limit=1&tag=a+b";
+
+    let from_0 = urls_of(&numbered("?page=0&tag=c%20d&&page=0")).await?;
+    let from_1 = urls_of(&numbered("?page=1")).await?;
+    let unnamed = urls_of(&numbered("?pages=7")).await?;
+    let cursored = Rest::new(request("?at=*&sort=id"))
+        .records("/data")
+        .page_cursor("at", "/next");
+    let from_a_star = urls_of(&cursored).await?;
+
+    assert_eq!(
+        from_0,
+        [
+            format!("{API}/items?page=0&tag=c%20d&&page=0&{own}"),
+            format!("{API}/items?tag=c%20d&{own}&page=1"),
+            format!("{API}/items?tag=c%20d&{own}&page=2"),
+        ]
+    );
+    assert_eq!(
+        from_1,
+        [
+            format!("{API}/items?page=1&{own}"),
+            format!("{API}/items?{own}&page=2"),
+        ]
+    );
+    assert_eq!(
+        unnamed,
+        [
+            format!("{API}/items?pages=7&{own}"),
+            format!("{API}/items?pages=7&{own}&page=2"),
+        ]
+    );
+    assert_eq!(
+        from_a_star,
+        [
+            format!("{API}/items?at=*&sort=id&{own}"),
+            format!("{API}/items?sort=id&{own}&at=c1"),
+            format!("{API}/items?sort=id&{own}&at=c2"),
+        ]
+    );
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_page_parameter_in_the_query_stops_the_first_read_before_its_request()
+-> laravel::Result<()> {
+    let http = client::fake().with("api.example.com/*", client::response().json(json!([])));
+    let request = client::get(format!("{API}/items?key=secret")).query([("page", 1)]);
+    let sources = [
+        Rest::new(request.clone()).page_number("page"),
+        Rest::new(request).page_cursor("page", "/next"),
+    ];
+
+    for source in sources {
+        for cursor in [None, Some("0 2")] {
+            let error = source
+                .read(cursor, 2)
+                .await
+                .expect_err("the next request would send two pages");
+
+            assert!(
+                matches!(conveyance(&error), Error::Unreadable { record: 0, message } if message == "the \
+                    request of https://api.example.com/items has the parameter `page` of its page \
+                    in its `query`, so the request for the next page would have it twice; give the \
+                    first `page` in the URL of the request, not in its `query`"),
+                "{error}"
+            );
+        }
+    }
+    assert!(http.sent().is_empty());
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_first_page_that_is_no_number_stops_the_read() -> laravel::Result<()> {
+    let _http = client::fake().with(
+        "api.example.com/*",
+        client::response().json(json!([{ "id": "1" }])),
+    );
+    let source = Rest::new(client::get(format!("{API}/items?page=first"))).page_number("page");
+
+    let error = source
+        .read(None, 2)
+        .await
+        .expect_err("no number comes after the first page");
+
+    assert!(
+        matches!(conveyance(&error), Error::Unreadable { record: 0, message } if message == "the URL \
+            of the request gives the parameter `page` of its page the value \"first\", which isn't \
+            a page number"),
+        "{error}"
+    );
+    Ok(())
+}
+
 #[laravel::test(app = common::create)]
 async fn a_failed_request_stops_the_run_and_a_resume_reads_the_same_page() -> laravel::Result<()> {
     let failures = Arc::new(AtomicUsize::new(1));

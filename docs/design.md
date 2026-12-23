@@ -1,12 +1,12 @@
 # Design
 
-This file records the design of Conveyance 0.4: what it does, its types, how it reads the tenant, and why a feed is a struct with a trait, not a builder. `ROADMAP.md` lists what it doesn't do yet.
+This file records the design of Conveyance 0.5: what it does, its types, how it reads the tenant, and why a feed is a struct with a trait, not a builder. `ROADMAP.md` lists what it doesn't do yet.
 
 ## Scope
 
 Conveyance moves records from a source into the models of a Laravel for Rust application. One sync is a feed. One pass of a feed over its source is a run.
 
-Conveyance 0.4 does:
+Conveyance 0.5 does:
 
 - Read a CSV, a sheet of an XLSX workbook, or a Parquet file, from a file, from a disk of `laravel::storage`, such as S3, from an SFTP server, or from memory.
 - Read the pages of a REST API, by a `Link` header, a page number, or a cursor.
@@ -23,7 +23,7 @@ Conveyance 0.4 does:
 - Delete a tenant's runs on a connection that its tenancy package doesn't know, with `forget_tenant`.
 - Keep each tenant's runs apart, through `redhaven-tenant-contract`.
 
-Conveyance 0.4 doesn't:
+Conveyance 0.5 doesn't:
 
 - Queue a run of its own. `resume_job!` writes the application's job for one feed, in the application's crate, as the showcase's `ResumeImport` shows. Its `handle` calls `resume`. The framework's public API has no job that a package can give with a generic feed, so there is no `Resume<F>`: the README's framework limits name the items. The job's middleware is the application's, so Conveyance never names a tenancy package.
 - Schedule a run or a prune. The application's scheduler starts each.
@@ -55,7 +55,7 @@ Conveyance 0.4 doesn't:
 | `Csv::disk`, `Xlsx::disk`, `Parquet::disk` | A file on a disk of `laravel::storage`. On S3 and Laravel Cloud, a resume signs a URL once, with `Disk::temporary_url`, and each read asks for a range of bytes through `laravel::http::client`, with the file's `ETag` in `If-Match`. A read whose URL is refused signs a new one once. A local disk has a path, so each read opens the file in place. Only a file that a read-through disk has on its fallback, and doesn't promote, is copied, once per resume. The cursor adds the file's time of last change, after an `@`, and a hash of the `ETag`, or of the copy, after a `#`. |
 | `Csv::sftp`, `Xlsx::sftp`, `Parquet::sftp`, `struct Sftp` | A file on an SFTP server, with its host key, or the `known_hosts` file that has it, and a login: a password, a private key, a certificate, or an SSH agent. The host key is checked before the login. A resume connects once, and connects again once when a read's open fails on that connection. Each read asks the server for the bytes from the checkpoint. Its cursor adds the file's time of last change, after an `@`. The SSH client is in `src/sftp.rs`. |
 | `struct Parquet` | The Parquet source: `Parquet::file(path)` and `Parquet::bytes(bytes)`. Its cursor is `group/row/length`, and a file that changed length fails with `SourceChanged`. A resume keeps one reader, and each read goes on from where the last stopped. A read from another cursor starts a new reader at its row group. The text of a timestamp ends in `Z` when its type is adjusted to UTC, and has no zone when it isn't. |
-| `struct Rest` | The REST source: `Rest::new(request)`, with `.records(pointer)`, `.page_number(query)`, `.page_cursor(query, pointer)`, and `.total(pointer)`. Its cursor is `read page`, the records read of a page and the page, so a resume sends the request for the page of its checkpoint. With `.total`, it is `read/total page`, and a page with another total fails with `SourceChanged`. A cursor without a total passes, and the next cursor holds the total. A resume keeps the records of the last page that no read returned yet, so the reads of one page share it. A `Link` URL that changes a parameter of the request's `query` fails the read, since `PendingRequest` can't drop the parameter and would send both values. The JSON reader is in `src/rest.rs`. |
+| `struct Rest` | The REST source: `Rest::new(request)`, with `.records(pointer)`, `.page_number(query)`, `.page_cursor(query, pointer)`, and `.total(pointer)`. Its cursor is `read page`, the records read of a page and the page, so a resume sends the request for the page of its checkpoint. With `.total`, it is `read/total page`, and a page with another total fails with `SourceChanged`. A cursor without a total passes, and the next cursor holds the total. A resume keeps the records of the last page that no read returned yet, so the reads of one page share it. A `Link` URL that changes a parameter of the request's `query` fails the read, since `PendingRequest` can't drop the parameter and would send both values. For the same reason, a page parameter in the request's `query` fails the first read, before its request. In the request's URL, it is the first page, and the next pages replace it. The JSON reader is in `src/rest.rs`. |
 | `struct Table` | The database source: `Table::on(connection, table)`, or `Table::new(table)` for the work's default connection, with `.by(key)`. Its cursor is the last key read, `n42` or `tC-1`, so a read takes the rows after it. |
 | `Table::changed_at` | The column of the time of a row's last change. The table then has two passes. The first reads each row in the order of the key, and its cursor is `[mark, key]`. The mark is the latest time at the start. The second reads the rows after the mark, up to the latest time at the end of the first pass, in the order of the time and the key. Its cursor is `[until, time, key]`. A cursor without a mark, from before the feed had `changed_at`, resumes the first pass, with a mark from then. |
 | `Table::filter` | A condition on the rows that the source reads. It goes into each statement of the source, so the latest times of `changed_at` are those of the rows in the filter. Each call is a condition of its own, joined with `and`, so an `or` in one can't take the rows before the cursor. The cursor doesn't hold the filter: `Feed::VERSION` marks a change of it. |
