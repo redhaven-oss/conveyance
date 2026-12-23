@@ -915,6 +915,10 @@ impl Rest {
     /// The next page is the query parameter `query`, such as `page`, with the next number. The
     /// first request has no such parameter, and reads page 1. A page without records is the
     /// last.
+    ///
+    /// The URL of the request can give the number of the first page, such as `?page=0` for an API
+    /// that counts its pages from 0. Give it there, not in the request's `query`: a request with
+    /// the parameter in its `query` fails the read with [`Error::Unreadable`].
     #[must_use]
     pub fn page_number(mut self, query: impl Into<Arc<str>>) -> Self {
         self.pages = Pages::Number {
@@ -926,6 +930,10 @@ impl Rest {
     /// The next page is the query parameter `query`, such as `cursor`, with the text at the JSON
     /// pointer `next` of the body, such as `/meta/next_cursor`. A page whose `next` is missing,
     /// null, or empty is the last.
+    ///
+    /// The URL of the request can give the first cursor, such as `?cursor=*`. Give it there, not
+    /// in the request's `query`: a request with the parameter in its `query` fails the read with
+    /// [`Error::Unreadable`].
     #[must_use]
     pub fn page_cursor(mut self, query: impl Into<Arc<str>>, next: impl Into<Arc<str>>) -> Self {
         self.pages = Pages::Cursor {
@@ -1002,13 +1010,13 @@ impl Source for Rest {
 impl Rest {
     async fn fetch(&self, cursor: Option<&str>, page: &str) -> laravel::Result<Fetched> {
         let request = match (&self.pages, page) {
-            (_, "") => self.request.clone(),
+            (Pages::Link, "") => self.request.clone(),
             (Pages::Link, url) => self.request.request(
                 self.request.method().clone(),
                 unrepeated(&self.request, url)?,
             ),
             (Pages::Number { query } | Pages::Cursor { query, .. }, page) => {
-                self.request.clone().query([(&**query, page)])
+                turned(&self.request, query, page)?
             }
         };
         let response = request.ensure_successful().send().await?;
@@ -1035,7 +1043,7 @@ impl Rest {
                 .map(|link| linked(url, link))
                 .transpose()?,
             Pages::Number { .. } if records.is_empty() => None,
-            Pages::Number { .. } => Some(next_number(cursor, page)?),
+            Pages::Number { query } => Some(next_number(&self.request, query, cursor, page)?),
             Pages::Cursor { .. } => next,
         };
         Ok(Fetched {
@@ -1048,12 +1056,51 @@ impl Rest {
     }
 }
 
-fn unrepeated(request: &PendingRequest, next: &str) -> Result<String, Error> {
-    let own = request
+fn own_query(request: &PendingRequest) -> Option<Url> {
+    request
         .request(request.method().clone(), "http://localhost/")
         .url()
-        .ok();
-    let (Some(own), Ok(mut next)) = (own, Url::parse(next)) else {
+        .ok()
+}
+
+fn turned(request: &PendingRequest, name: &str, page: &str) -> Result<PendingRequest, Error> {
+    let (Some(own), Ok(mut url)) = (own_query(request), request.url()) else {
+        return Ok(request.clone());
+    };
+    if own.query_pairs().any(|(own, _)| own == name) {
+        return Err(Error::Unreadable {
+            record: 0,
+            message: format!(
+                "the request of {} has the parameter `{name}` of its page in its `query`, so the \
+                 request for the next page would have it twice; give the first `{name}` in the URL \
+                 of the request, not in its `query`",
+                without_query(url.as_str())
+            ),
+        });
+    }
+    if page.is_empty() {
+        return Ok(request.clone());
+    }
+    let of_the_url = url.query_pairs().count() - own.query_pairs().count();
+    let kept: Vec<&str> = url
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|text| !text.is_empty())
+        .zip(url.query_pairs())
+        .take(of_the_url)
+        .filter(|(_, (own, _))| own != name)
+        .map(|(text, _)| text)
+        .collect();
+    let kept = kept.join("&");
+    url.set_query(Some(&*kept).filter(|kept| !kept.is_empty()));
+    Ok(request
+        .request(request.method().clone(), url)
+        .query([(name, page)]))
+}
+
+fn unrepeated(request: &PendingRequest, next: &str) -> Result<String, Error> {
+    let (Some(own), Ok(mut next)) = (own_query(request), Url::parse(next)) else {
         return Ok(next.to_owned());
     };
     let mut own: Vec<_> = own.query_pairs().collect();
@@ -1109,17 +1156,31 @@ fn on_page(cursor: &str) -> Result<(usize, Option<u64>, &str), Error> {
         })
 }
 
-fn next_number(cursor: Option<&str>, page: &str) -> Result<String, Error> {
-    if page.is_empty() {
-        return Ok("2".to_owned());
-    }
-    page.parse::<u64>()
-        .ok()
-        .and_then(|page| page.checked_add(1))
-        .map(|next| next.to_string())
-        .ok_or_else(|| Error::InvalidCursor {
+fn next_number(
+    request: &PendingRequest,
+    name: &str,
+    cursor: Option<&str>,
+    page: &str,
+) -> Result<String, Error> {
+    let after = |page: &str| Some(page.parse::<u64>().ok()?.checked_add(1)?.to_string());
+    if !page.is_empty() {
+        return after(page).ok_or_else(|| Error::InvalidCursor {
             cursor: cursor.unwrap_or_default().to_owned(),
-        })
+        });
+    }
+    let first = request.url().ok().and_then(|url| {
+        url.query_pairs()
+            .find(|(own, _)| own == name)
+            .map(|(_, first)| first.into_owned())
+    });
+    let first = first.as_deref().unwrap_or("1");
+    after(first).ok_or_else(|| Error::Unreadable {
+        record: 0,
+        message: format!(
+            "the URL of the request gives the parameter `{name}` of its page the value \
+             \"{first}\", which isn't a page number"
+        ),
+    })
 }
 
 fn linked(url: &str, link: &str) -> Result<String, Error> {

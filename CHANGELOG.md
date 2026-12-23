@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.0
+
+The changes since 0.4.1. It needs Laravel for Rust 0.5, as 0.4 does. Migrations: none.
+
+### What can break an import
+
+- **REST: the parameter of `page_number` or `page_cursor` in the request's `query` fails the first read.** The error names the parameter. Before, the request for the next page had it twice, and the API chose one. Move it to the request's URL, then resume the run.
+- **REST: a page number in the request's URL is the number of the first page.** After `?page=0`, the next page is 1, where it was `page=0&page=2`. A value that isn't a number fails the read.
+
+### New
+
+- The request's URL can give the first page: `?page=0` for an API that counts its pages from 0, or `?cursor=*` for one that needs a first cursor. The next pages replace it.
+
+**All changes:** https://github.com/redhaven-oss/conveyance/compare/v0.4.1...v0.5.0
+
 ## 0.4.1
 
 - `Table::filter` reads only the rows that meet a condition of `laravel::db`, such as `Table::on("legacy", "customers").filter(col("status").eq("active"))`. A change of a feed's filter needs a new `Feed::VERSION`, so that no run goes on with another filter.
