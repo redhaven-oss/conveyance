@@ -9,7 +9,7 @@ default-members = [".", "prototypes", "test-sftp", "with-tenantry"]
 exclude = ["examples/showcase"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -66,7 +66,7 @@ chrono = { version = "0.4.40", default-features = false }
 csv = "1"
 # The hash of a host's name in a `known_hosts` file. `russh` builds both.
 hmac = "0.13"
-laravel-rust = { version = "0.4", default-features = false, features = ["database"] }
+laravel-rust = { version = "0.5", default-features = false, features = ["database"] }
 num-bigint = "0.5"
 # Only the Parquet reader, its codecs, and the text of its values. Without Arrow: a run reads rows,
 # not columns.
@@ -120,7 +120,7 @@ features = ["database-sqlite"]
 # The tests write the files of their Parquet imports with Arrow's writer.
 arrow-array = "60"
 arrow-schema = "60"
-laravel-rust = { version = "0.4", default-features = false, features = [
+laravel-rust = { version = "0.5", default-features = false, features = [
     "database-mysql",
     "database-postgres",
     "database-sqlite",
