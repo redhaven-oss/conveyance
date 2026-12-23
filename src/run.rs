@@ -9,7 +9,7 @@ use serde_json::Value;
 use tracing::Span;
 use tracing::field::Empty;
 
-use crate::error::{Error, OtherVersion};
+use crate::error::{Error, OtherVersion, Superseded};
 use crate::feed::{Batch, BatchCounts, Feed, Run};
 use crate::input::{self, Checked, InvalidInput};
 use crate::record::Record;
@@ -41,7 +41,7 @@ const PAGE: usize = 50;
 /// | `id` | The run's ID: a UUID of version 7, which sorts by the time it was made |
 /// | `tenant_id` | The ID of the run's tenant, of 63 characters at most. It is empty for a run of no tenant |
 /// | `feed` | The feed's stored name, of 128 characters at most |
-/// | `status` | `pending`, `running`, `failed`, or `done` |
+/// | `status` | `pending`, `running`, `failed`, `done`, or `superseded` |
 /// | `cursor` | The source's cursor after the last staged record, or `NULL` before the first read |
 /// | `exhausted` | Whether the source has no records after the cursor |
 /// | `fetched` | How many records the run staged |
@@ -237,6 +237,9 @@ pub enum State {
     Failed,
     /// The run applied each record of its source, and its feed's `finish` ran.
     Done,
+    /// A newer run of a feed that [`SUPERSEDES`](Feed::SUPERSEDES) took over before this one was
+    /// done. No resume goes on with it.
+    Superseded,
 }
 
 /// Which runs [`runs`] lists. The default is each run of the feed, from the newest.
@@ -314,12 +317,15 @@ enum Next {
     Fetch,
     Finish,
     Done,
+    Superseded,
 }
 
 impl Progress {
     fn next(&self) -> Next {
         if self.status == "done" {
             Next::Done
+        } else if self.status == "superseded" {
+            Next::Superseded
         } else if self.applied < self.fetched {
             Next::Apply
         } else if self.exhausted {
@@ -406,7 +412,8 @@ pub async fn start<F: Feed>(_: &F) -> laravel::Result<Uuid> {
 ///
 /// [`Error::UnknownRun`], [`Error::InvalidName`], an error of the tenant, such as
 /// [`Error::Outside`], [`OtherVersion`] when a feed of another [`VERSION`](Feed::VERSION) started
-/// the run, the error of the source or of the feed's write, or the database's error. The run keeps
+/// the run, [`Superseded`] when a newer run of a feed that [`SUPERSEDES`](Feed::SUPERSEDES) took
+/// over, the error of the source or of the feed's write, or the database's error. The run keeps
 /// its checkpoint, and its `error` and `status` say what failed.
 ///
 /// # Tracing
@@ -452,7 +459,7 @@ pub async fn start<F: Feed>(_: &F) -> laravel::Result<Uuid> {
 /// - `conveyance.runs.retried`: the `conveyance.retry` events.
 /// - `conveyance.runs.resumed`: the `conveyance.resume` events.
 /// - `conveyance.attempts.failed`: calls whose span has the status `failed`. A run that fails
-///   twice counts twice. A call that [`OtherVersion`] refuses counts too.
+///   twice counts twice. A call that [`OtherVersion`] or [`Superseded`] refuses counts too.
 ///
 /// A count follows its commit, so a step that the database cancelled, or that another worker did,
 /// counts nothing. A worker that crashes between the two leaves that step out of the metrics. In a
@@ -512,11 +519,11 @@ pub async fn resume<F: Feed>(feed: &F, id: Uuid) -> laravel::Result<Report> {
     }
 }
 
-/// Deletes the staged records of each run of `feed` in the work's tenant that was done at least
-/// `older_than` ago, and returns how many it deleted.
+/// Deletes the staged records of each run of `feed` in the work's tenant that was done or
+/// superseded at least `older_than` ago, and returns how many it deleted.
 ///
-/// A run that is done reads its staging no more, so the staging of a done run is only its audit
-/// trail. Its row and its quarantine stay. A run that isn't done keeps its staging.
+/// Such a run reads its staging no more, so its staging is only its audit trail. Its row and its
+/// quarantine stay. Each other run keeps its staging.
 ///
 /// Each delete takes at most the feed's `batch_size` of records, so a large run deletes in many
 /// short statements.
@@ -538,8 +545,8 @@ pub async fn prune<F: Feed>(feed: &F, older_than: Duration) -> laravel::Result<u
         .filter(
             col(COLUMN).eq(tenant.as_str())
                 & col("feed").eq(F::NAME)
-                & col("status").eq("done")
-                & col("finished_at").le(before)
+                & ended()
+                & col("updated_at").le(before)
                 & col("id").is_in(staged),
         )
         .get()
@@ -765,9 +772,10 @@ pub async fn runs<F: Feed>(query: RunsQuery) -> laravel::Result<RunsPage> {
 fn in_state(state: State) -> db::Condition {
     match state {
         State::Pending => col("status").eq("pending"),
-        State::Running => col("status").is_not_in(["pending", "failed", "done"]),
+        State::Running => col("status").is_not_in(["pending", "failed", "done", "superseded"]),
         State::Failed => col("status").eq("failed"),
         State::Done => col("status").eq("done"),
+        State::Superseded => col("status").eq("superseded"),
     }
 }
 
@@ -787,7 +795,11 @@ fn after_position(text: &str) -> laravel::Result<db::Condition> {
             "`after` is no place in the list of runs; give it the `next` of a page, unchanged",
         )
     })?;
-    Ok(col("started_at").lt(started) | (col("started_at").eq(started) & col("id").lt(id)))
+    Ok(older_than(started, id))
+}
+
+fn older_than(started: Timestamp, id: Uuid) -> db::Condition {
+    col("started_at").lt(started) | (col("started_at").eq(started) & col("id").lt(id))
 }
 
 type StatusRow = (
@@ -824,6 +836,7 @@ fn status_of(row: StatusRow) -> Status {
             "pending" => State::Pending,
             "failed" => State::Failed,
             "done" => State::Done,
+            "superseded" => State::Superseded,
             _ => State::Running,
         },
         report: Report {
@@ -852,6 +865,14 @@ fn of_the_run<F: Feed>(tenant: &Tenant, id: Uuid) -> db::Condition {
     col("id").eq(id) & col(COLUMN).eq(tenant.as_str()) & col("feed").eq(F::NAME)
 }
 
+fn ended() -> db::Condition {
+    col("status").is_in(["done", "superseded"])
+}
+
+fn goes_on() -> db::Condition {
+    col("status").is_not_in(["done", "superseded"])
+}
+
 async fn allow_version<F: Feed>(tenant: &Tenant, id: Uuid) -> laravel::Result<()> {
     let Some(version) = F::VERSION else {
         return Ok(());
@@ -863,7 +884,10 @@ async fn allow_version<F: Feed>(tenant: &Tenant, id: Uuid) -> laravel::Result<()
         .first()
         .await?;
     match row {
-        Some((status, started)) if status != "done" && started != Some(i64::from(version)) => {
+        Some((status, started))
+            if !matches!(status.as_str(), "done" | "superseded")
+                && started != Some(i64::from(version)) =>
+        {
             Err(OtherVersion {
                 feed: F::NAME,
                 started: started.and_then(|started| u32::try_from(started).ok()),
@@ -883,13 +907,16 @@ async fn claim<F: Feed>(tenant: &Tenant, id: Uuid) -> laravel::Result<Progress> 
         .first()
         .await?;
     let claimed = db::table(RUNS)
-        .filter(of_the_run::<F>(tenant, id) & col("status").ne("done"))
+        .filter(of_the_run::<F>(tenant, id) & goes_on())
         .update(values! {
             status: "running",
             attempts: col("attempts") + 1,
             updated_at: laravel::now().timestamp(),
         })
         .await?;
+    if F::SUPERSEDES && claimed > 0 {
+        supersede::<F>(tenant).await?;
+    }
     let progress = reread::<F>(tenant, id).await?;
     match before.as_ref().map(|(status,)| status.as_str()) {
         _ if claimed == 0 => {}
@@ -922,6 +949,28 @@ async fn claim<F: Feed>(tenant: &Tenant, id: Uuid) -> laravel::Result<Progress> 
         _ => {}
     }
     Ok(progress)
+}
+
+async fn supersede<F: Feed>(tenant: &Tenant) -> laravel::Result<()> {
+    let of_the_feed = || col(COLUMN).eq(tenant.as_str()) & col("feed").eq(F::NAME);
+    let newest: Option<(Timestamp, Uuid)> = db::table(RUNS)
+        .select(["started_at", "id"])
+        .filter(of_the_feed() & col("attempts").gt(0))
+        .order_by(col("started_at").desc())
+        .order_by(col("id").desc())
+        .use_write_connection()
+        .first()
+        .await?;
+    if let Some((started, id)) = newest {
+        db::table(RUNS)
+            .filter(of_the_feed() & goes_on() & older_than(started, id))
+            .update(values! {
+                status: "superseded",
+                updated_at: laravel::now().timestamp(),
+            })
+            .await?;
+    }
+    Ok(())
 }
 
 async fn reread<F: Feed>(tenant: &Tenant, id: Uuid) -> laravel::Result<Progress> {
@@ -973,6 +1022,7 @@ async fn advance<F: Feed>(
             Next::Fetch => fetch(feed, &source, tenant, id, &progress).await,
             Next::Finish => finish(feed, tenant, id, &progress).await,
             Next::Done => return Ok(progress.report(id)),
+            Next::Superseded => return Err(Superseded { feed: F::NAME }.into()),
         };
         let moved = match moved {
             Err(error) if retries < RETRIES && cancelled(&error) && !db::in_transaction()? => {
@@ -1056,7 +1106,7 @@ async fn fetch<F: Feed>(
             .filter(
                 of_the_run::<F>(tenant, id)
                     & col("fetched").eq(signed(progress.fetched))
-                    & col("status").ne("done"),
+                    & goes_on(),
             )
             .update(values! {
                 cursor: read.cursor.as_str(),
@@ -1127,7 +1177,7 @@ async fn apply<F: Feed>(
             .filter(
                 of_the_run::<F>(tenant, id)
                     & col("applied").eq(signed(progress.applied))
-                    & col("status").ne("done"),
+                    & goes_on(),
             )
             .update(values! {
                 applied: signed(moved.applied),
@@ -1325,7 +1375,7 @@ async fn finish<F: Feed>(
                     & col("applied").eq(signed(progress.applied))
                     & col("fetched").eq(signed(progress.fetched))
                     & col("exhausted").eq(true)
-                    & col("status").ne("done"),
+                    & goes_on(),
             )
             .update(values! {
                 status: "done",
@@ -1362,7 +1412,7 @@ async fn finish<F: Feed>(
 async fn fail<F: Feed>(tenant: &Tenant, id: Uuid, error: &laravel::Error) -> laravel::Result<()> {
     let message: String = error.to_string().chars().take(LONGEST_ERROR).collect();
     db::table(RUNS)
-        .filter(of_the_run::<F>(tenant, id) & col("status").ne("done"))
+        .filter(of_the_run::<F>(tenant, id) & goes_on())
         .update(values! {
             status: "failed",
             error: message,
@@ -1410,6 +1460,7 @@ mod tests {
         assert_eq!(progress(5, 5, true, "running").next(), Next::Finish);
         assert_eq!(progress(5, 5, true, "done").next(), Next::Done);
         assert_eq!(progress(5, 3, false, "done").next(), Next::Done);
+        assert_eq!(progress(5, 3, false, "superseded").next(), Next::Superseded);
     }
 
     #[test]

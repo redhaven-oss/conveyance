@@ -373,3 +373,95 @@ async fn a_run_in_progress_of_a_forgotten_tenant_stops_and_leaves_no_row_behind(
         })
         .await;
 }
+
+/// The customers of `many(60)` that a run wrote, each stamped with the run. Its `finish` deletes the
+/// rows of the other runs.
+struct Latest;
+
+impl Feed for Latest {
+    const NAME: &'static str = "latest";
+    const SUPERSEDES: bool = true;
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::text(many(60))
+    }
+
+    fn input(&self, record: &Record) -> Value {
+        ImportCustomers::of(CUSTOMERS).input(record)
+    }
+
+    fn key(&self, row: &CustomerInput) -> Option<String> {
+        Some(row.external_id.clone())
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        let rows: Vec<_> = rows
+            .into_iter()
+            .map(|row| {
+                values! {
+                    tenant_id: "",
+                    external_id: row.external_id,
+                    email: row.email,
+                    run_id: batch.run(),
+                }
+            })
+            .collect();
+        db::table("synced_customers")
+            .upsert(rows, ["tenant_id", "external_id"], ["email", "run_id"])
+            .await?;
+        Ok(())
+    }
+
+    async fn finish(&self, run: &redhaven_conveyance::Run) -> laravel::Result<()> {
+        db::table("synced_customers")
+            .filter(col("run_id").ne(run.id()))
+            .delete()
+            .await?;
+        Ok(())
+    }
+
+    fn batch_size(&self) -> usize {
+        5
+    }
+}
+
+#[laravel::test]
+async fn of_many_runs_at_once_the_newest_one_leaves_its_rows() {
+    let deployment = Deployment::new("superseded");
+    deployment
+        .run(deployment.configure().create(), async || {
+            let mut ids = Vec::new();
+            for _ in 0..8 {
+                ids.push(start(&Latest).await?);
+            }
+            let newest = *ids.last().unwrap();
+
+            let reports: Vec<laravel::Result<Report>> = together(
+                ids.into_iter()
+                    .map(|id| async move { resume(&Latest, id).await }),
+            )
+            .await;
+
+            for report in &reports[..7] {
+                if let Err(error) = report {
+                    assert!(error.is::<redhaven_conveyance::Superseded>(), "{error}");
+                }
+            }
+            let last = reports.last().unwrap().as_ref().unwrap();
+            assert_eq!((last.run, last.read), (newest, 60));
+            let rows: Vec<(String, String, laravel::str::Uuid)> = db::table("synced_customers")
+                .select(["external_id", "email", "run_id"])
+                .get()
+                .await?;
+            assert!(rows.iter().all(|row| row.2 == newest), "{rows:?}");
+            let mut emails: Vec<_> = rows.into_iter().map(|row| (row.0, row.1)).collect();
+            emails.sort();
+            let mut expected = last_emails(60);
+            expected.sort();
+            assert_eq!(emails, expected);
+            Ok(())
+        })
+        .await;
+}

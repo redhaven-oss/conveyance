@@ -95,7 +95,8 @@ pub trait Feed: Send + Sync + 'static {
     /// Whether a run keeps its staged records once it is done, as its audit trail, until a
     /// [`prune`](crate::prune). It is `true` by default. When it is `false`, the [`resume`]
     /// that ends a run deletes the run's staging, a batch at a time. A resume of a done run
-    /// deletes what is left, as after a stop.
+    /// deletes what is left, as after a stop. A run that a newer one superseded keeps its staging
+    /// until a `prune`.
     ///
     /// [`resume`]: crate::resume
     const KEEPS_STAGING: bool = true;
@@ -121,6 +122,32 @@ pub trait Feed: Send + Sync + 'static {
     ///
     /// [`resume`]: crate::resume
     const VERSION: Option<u32> = None;
+
+    /// Whether a newer run of the feed takes over from the older ones. It is `false` by default, and
+    /// each run then goes to its end, whatever other runs do.
+    ///
+    /// Set it for a feed whose runs each read the whole of one source, above all when its
+    /// [`finish`](Feed::finish) deletes the rows that the run didn't write. Without it, an older run
+    /// that a late retry resumes overwrites the rows of the newer run, and its `finish` deletes
+    /// them.
+    ///
+    /// The first [`resume`] of a run marks each older run of the feed in the tenant that isn't done
+    /// as [`Superseded`](crate::State::Superseded). It waits for a step of an older run that is in
+    /// progress. From then on, the older run writes nothing, and a [`resume`] of it returns
+    /// [`Superseded`](crate::Superseded). A run that no call resumed yet takes over from none. A
+    /// run is older when its [`start`](crate::start) came first.
+    ///
+    /// The batches that an older run committed stay, until the newer run writes or deletes their
+    /// rows. The newer run takes over for good, also when it then fails.
+    ///
+    /// All runs of the feed's [`NAME`](Feed::NAME) in the tenant count, whatever the feed's fields.
+    /// So leave it `false` for a feed that imports many files, each in a run of its own.
+    ///
+    /// Call [`resume`] outside a transaction for such a feed. Inside one, the other runs don't see
+    /// the take-over until it commits.
+    ///
+    /// [`resume`]: crate::resume
+    const SUPERSEDES: bool = false;
 
     /// Where the records come from.
     type Source: Source;
@@ -282,7 +309,8 @@ pub trait Feed: Send + Sync + 'static {
     ///
     /// A record in the quarantine wrote no row. So such a delete also deletes the row of each
     /// record that the run rejected, and each row, when the source was empty. Skip it when
-    /// [`Run::rejected`] isn't 0 or [`Run::read`] is 0:
+    /// [`Run::rejected`] isn't 0 or [`Run::read`] is 0. And give the feed
+    /// [`SUPERSEDES`](Feed::SUPERSEDES), so that an older run never deletes the rows of a newer one:
     ///
     /// ```
     /// use laravel::db::{self, col};
