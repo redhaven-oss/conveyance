@@ -16,7 +16,7 @@ use common::{
 };
 use laravel::db::{self, Driver, ErrorKind, col, values};
 use redhaven_conveyance::{
-    Batch, Csv, Error, Feed, Record, Records, Report, Source, forget_tenant, resume,
+    Batch, Csv, Error, Feed, Record, Records, Report, Source, forget_runs, forget_tenant, resume,
     retry_rejected, run, start,
 };
 use serde_json::Value;
@@ -563,4 +563,92 @@ async fn a_retry_that_another_one_overtakes_returns_the_counts_of_now() {
             Ok(())
         })
         .await;
+}
+
+/// The write of the retry has begun. Its transaction is open, and holds the records that it
+/// rejected again.
+static RETRYING: Notify = Notify::const_new();
+
+/// `Mended`, whose write holds the transaction open for a while. The seats of two records of
+/// `CUSTOMERS` are still wrong.
+struct SlowRetry;
+
+impl Feed for SlowRetry {
+    const NAME: &'static str = "customers";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Mended.source()
+    }
+
+    fn input(&self, record: &Record) -> Value {
+        Mended.input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        Mended.write(rows, batch).await?;
+        RETRYING.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        Ok(())
+    }
+}
+
+#[laravel::test]
+async fn a_run_that_is_forgotten_during_a_retry_leaves_no_rejected_record_behind() {
+    let half_an_hour = std::time::Duration::from_mins(30);
+    for (name, age, runs_left) in [
+        ("kept", half_an_hour, 1),
+        ("gone", std::time::Duration::ZERO, 0),
+    ] {
+        let deployment = Deployment::new(name);
+        deployment
+            .run(deployment.configure().create(), async || {
+                let id = run(&ImportCustomers::of(CUSTOMERS)).await?.run;
+                let an_hour_ago = laravel::now()
+                    .timestamp()
+                    .checked_sub(std::time::Duration::from_hours(1))?;
+                db::table("conveyance_runs")
+                    .update(values! { updated_at: an_hour_ago })
+                    .await?;
+
+                let done = together([true, false].map(|retries| async move {
+                    if retries {
+                        return retry_rejected(&SlowRetry, id).await.map(|_| 0);
+                    }
+                    RETRYING.notified().await;
+                    forget_runs::<ImportCustomers>(age).await
+                }))
+                .await;
+
+                let [retried, forgotten] = &done[..] else {
+                    panic!("the retry and the cleanup are done: {done:?}");
+                };
+                if let Err(error) = retried {
+                    assert!(
+                        matches!(conveyance(error), Error::UnknownRun { .. }),
+                        "{error}"
+                    );
+                }
+                assert_eq!(*forgotten.as_ref().unwrap(), 1 - runs_left);
+                assert_eq!(
+                    runs().await?.len() as u64,
+                    runs_left,
+                    "at least {age:?} old"
+                );
+                let rejected = quarantine().await?.len();
+                if runs_left == 0 {
+                    assert_eq!(rejected, 0, "at least {age:?} old");
+                } else if driver() == Driver::Postgres {
+                    // The other databases show the cleanup the records that the retry put back.
+                    assert_eq!(rejected, 2, "a run that stays keeps its records");
+                }
+                let written = customers().await?.len();
+                assert_eq!(written, 3, "the batch of the retry stays");
+                forget_runs::<ImportCustomers>(std::time::Duration::ZERO).await?;
+                assert_eq!(quarantine().await?, [], "the next cleanup takes the rest");
+                Ok(())
+            })
+            .await;
+    }
 }
