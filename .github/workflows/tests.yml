@@ -66,22 +66,22 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
-          # The showcase is a package outside the workspace, with a build folder of its own.
+          # The examples are a workspace of their own, with a build folder of its own.
           workspaces: |
             . -> target
-            examples/showcase -> target
+            examples -> target
       - name: Checks, and the tests on SQLite
         run: scripts/check
       - name: PostgreSQL
         run: |
           cargo test
-          cargo test --manifest-path examples/showcase/Cargo.toml
+          cargo test --manifest-path examples/Cargo.toml
         env:
           CONVEYANCE_TEST_DATABASE: postgres://postgres:secret@127.0.0.1:5432/conveyance
       - name: MySQL
         run: |
           cargo test
-          cargo test --manifest-path examples/showcase/Cargo.toml
+          cargo test --manifest-path examples/Cargo.toml
         env:
           CONVEYANCE_TEST_DATABASE: mysql://root:secret@127.0.0.1:3306/conveyance
       # The tests with Tenantry run here too. They run in the `production` environment, on
@@ -90,7 +90,7 @@ jobs:
       - name: MariaDB, with snapshot isolation as production has it
         run: |
           cargo test
-          cargo test --manifest-path examples/showcase/Cargo.toml
+          cargo test --manifest-path examples/Cargo.toml
         env:
           CONVEYANCE_TEST_DATABASE: mariadb://root:secret@127.0.0.1:3307/conveyance
       # Without snapshot isolation, MariaDB's writers wait for each other, as on MySQL, so the tests of many writers run again.

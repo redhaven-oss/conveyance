@@ -1,40 +1,23 @@
 # The showcase: an application that imports customers with Conveyance, with no tenancy package.
-# It is a package of its own, outside Conveyance's workspace, with its own lock file, as an
-# application is. `scripts/check` and CI test it. Never published.
 [package]
 name = "conveyance-showcase"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.99"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 description = "An application that imports customers with Conveyance. Never published."
-license = "MIT"
-repository = "https://github.com/redhaven-oss/conveyance"
-publish = false
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 # Keep `app` as the library name, as a new application has it.
 [lib]
 name = "app"
 
 [dependencies]
-# The application's `laravel-rust` selects the database drivers. Conveyance uses them.
-laravel-rust = { version = "0.5", features = ["database-postgres", "database-mysql", "database-sqlite"] }
-redhaven-conveyance = { path = "../.." }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+laravel-rust.workspace = true
+redhaven-conveyance.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
-# The lints of the workspace, which a package outside it doesn't inherit.
-[lints.rust]
-unsafe_code = "forbid"
-
-[lints.clippy]
-pedantic = { level = "warn", priority = -1 }
-allow_attributes_without_reason = "warn"
-# An application's handlers are no library's API: no caller reads their `# Errors` or `#[must_use]`.
-missing_errors_doc = "allow"
-must_use_candidate = "allow"
-
-[profile.dev]
-debug = "line-tables-only"
-
-[profile.dev.package."*"]
-debug = false
+[lints]
+workspace = true
