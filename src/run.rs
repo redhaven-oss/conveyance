@@ -1027,7 +1027,7 @@ pub async fn retry_rejected<F: Feed>(feed: &F, id: Uuid) -> laravel::Result<Repo
                 after = last;
                 retries = 0;
             }
-            Ok(None) => return Ok(found.report),
+            Ok(None) => return Ok(known::<F>(id).await?.report),
             Err(error) if retries < RETRIES && cancelled(&error) && !db::in_transaction()? => {
                 retries += 1;
             }
@@ -1477,7 +1477,7 @@ async fn fetch<F: Feed>(
     progress: &Progress,
 ) -> laravel::Result<Option<Progress>> {
     let limit = feed.batch_size().max(1);
-    let read = source.read(progress.cursor.as_deref(), limit).await?;
+    let read = Box::pin(source.read(progress.cursor.as_deref(), limit)).await?;
     if progress.fetched == 0 {
         has_columns::<F>(&read.records)?;
     }

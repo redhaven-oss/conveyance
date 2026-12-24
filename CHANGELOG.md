@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.6
+
+The changes since 0.5.5. Migrations: none.
+
+### Fixed
+
+- An application with the feature `s3` of `laravel-rust` compiles a command that awaits `run` or `resume`. It failed with "queries overflow the depth limit", and needed a `recursion_limit` of its own.
+- `retry_rejected` returns the run's counts of now when another retry of the run wrote its last records at the same time. It could return the counts from before them. The run's row had the right ones.
+
+**All changes:** https://github.com/redhaven-oss/conveyance/compare/v0.5.5...v0.5.6
+
 ## 0.5.5
 
 The changes since 0.5.4. Migrations: none.
