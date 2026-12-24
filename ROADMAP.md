@@ -30,6 +30,7 @@ Three rules hold for each gap:
 | G-16 | A guard between two runs of a feed. | Done, for a feed that asks for it. |
 | G-17 | A cancel of a run. | Done. |
 | G-18 | The cleanup of the quarantine and of old runs. | Done. |
+| G-19 | A CSV with another delimiter or encoding. | Done. |
 
 G-12 to G-15 come from watching a run. They are in the order of their use, the most useful first.
 
@@ -164,3 +165,10 @@ Closed by the macro. What it can't do stays a limit of Conveyance.
 - **Done.** `prune_quarantine::<F>(older_than)` deletes the rejected records of the feed's ended runs in the work's tenant, and `forget_runs::<F>(older_than)` deletes the runs whole. `tests/run.rs` runs each beside a failed run, a young one, another feed, and another tenant, and stops a `forget_runs` between its deletes.
 - **Stays.** How long to keep each, and when to delete: the application's schedule calls them. A failed run: the application cancels it first.
 - **Was done when.** Each record that a run keeps has a function that deletes it past an age, and a run that can go on keeps all of them.
+
+### G-19: A CSV with another delimiter or encoding
+
+- **Before.** `Csv` read commas and UTF-8 alone. A file with semicolons had each record rejected, and a file in Windows-1252 stopped the run.
+- **Done.** `.delimiter(b';')` and `.encoding("windows-1252")` name the format of a `Csv`, for a file, a disk, or an SFTP server. The encoding is UTF-8 or one with a byte for each character. A file with the byte order mark of UTF-8 is UTF-8 in each case. `tests/run.rs` runs the customers' import from an export of Excel, with the rows and quarantine of the CSV, and resumes a run that the encoding stopped.
+- **Stays.** Which format a file has: Conveyance doesn't guess it. An encoding with longer characters, such as UTF-16 or Shift JIS: the application saves the file as UTF-8 first.
+- **Was done when.** A run of a CSV with semicolons in Windows-1252 gives the rows of the same CSV in commas and UTF-8, whatever the size of its batches.

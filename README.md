@@ -184,6 +184,7 @@ Conveyance reads CSV, XLSX, Parquet, REST APIs, and tables of a database:
 
 - `Csv::file(path)` opens the file at each read, and seeks to the checkpoint.
 - `Csv::text(text)` reads a text in memory.
+- `.delimiter(b';')` and `.encoding("windows-1252")` read a CSV that isn't in commas and UTF-8, such as [an export of Excel](#a-csv-from-excel).
 - `Xlsx::file(path)` reads the first sheet of a workbook, and `Xlsx::file(path).sheet("Customers")` the sheet of that name. A resume opens the file once, and each read of the resume goes on from where the last one stopped. Each read checks the file's time of last change.
 - `Xlsx::bytes(bytes)` reads a workbook in memory.
 - `Parquet::file(path)` reads a Parquet file. A resume opens the file once, and each read of the resume goes on from where the last one stopped. Each read checks the file's time of last change.
@@ -217,6 +218,22 @@ The login is one of these, with each key and certificate in the OpenSSH format:
 The application's config holds the secrets. The `Debug` text of an `Sftp` holds no password and no key.
 
 Each record names its values by the header row. A record with more values than the header names the rest by their place, from `headers + 1`. A `Csv` cursor holds the byte position and the length of the text. An `Xlsx` cursor holds the row and the length of the file. A `Parquet` cursor holds the row group, the row in it, and the length of the file. A file whose length changed fails with `Error::SourceChanged`, which says to start a new run. The cursor of a file also holds the file's time of last change, after an `@`: a local file's, in nanoseconds, or a file on a disk's, as the disk reports it. The cursor of a file on S3 or Laravel Cloud also holds a hash of its `ETag`, after a `#`. The cursor of a text or bytes in memory holds a hash of the content there. So a source that changed in place fails with `Error::SourceChanged` too, even when the length is the same. A read of a local file checks the time before and after it. The first read of a run waits when the file changed in the last day, 20 milliseconds, or 1.1 seconds when the file's time is in whole seconds, as on SFTP. After the wait, a later change of the file gets another time. A file that changes during the wait fails with `Error::SourceChanged`, and the run can resume. A disk without the file fails with `Error::Unreadable`, which names the disk and the file. The cursor of a file on an SFTP server holds the file's time of last change in the same way, as the server reports it at each read. So a read after a change fails with `Error::SourceChanged`, not only a resume. A server that can't be reached, a host key that differs, a refused login, a missing file, and a failed request each fail with `Error::Unreadable`, which names the server and says why. The run keeps its checkpoint, and the next resume connects again.
+
+### A CSV from Excel
+
+Excel's "CSV" is in the format of the computer that writes it. In much of Europe, that is a semicolon between the values, and Windows-1252, or Windows-1250 in Central Europe, in place of UTF-8. Name both on the source:
+
+```rust
+let source = Csv::file("customers.csv").delimiter(b';').encoding("windows-1252");
+```
+
+- With the wrong delimiter, each line is one value. An input with a required field then rejects each record, and the run is still `done`, with `written` at 0. Conveyance doesn't guess the delimiter.
+- A file that isn't UTF-8 fails the run at its first such value with `Error::Unreadable`. Name the encoding in the feed, then resume the run: it goes on from its checkpoint.
+- The encoding is UTF-8, or one with a byte for each character, by its [label](https://encoding.spec.whatwg.org/#names-and-labels), such as `windows-1250`, `iso-8859-2`, or `latin1`. Save a file in UTF-16 or Shift JIS as UTF-8 first.
+- The wrong one of these encodings can give wrong letters without an error. Ask who writes the file.
+- A file that starts with the byte order mark of UTF-8, as Excel's "CSV UTF-8" does, is read as UTF-8 in each case. So one feed takes both exports.
+
+A semicolon often comes with numbers such as `1.234,50`. `Record::number_in` reads them.
 
 The header row of a sheet is its first row with a value. A row without a value is no record. Each value of a sheet is the text of its cell: a number as its shortest decimal, such as `12` or `12.5`, `true` or `false`, a date as ISO 8601, such as `2024-02-29` or `2024-02-29T13:05:09`, a duration as its seconds, such as `PT93630S` or `PT1.5S`, and an error as its code, such as `#DIV/0!`. A formula is the value that the file stores for it. A sheet that the workbook lacks fails with `Error::Unreadable`, which names the workbook's sheets.
 

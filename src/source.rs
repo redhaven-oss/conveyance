@@ -20,7 +20,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::csv::{Error as CsvError, Headers, Page};
+use crate::csv::{Error as CsvError, Format, Headers, Page};
 use crate::error::Error;
 use crate::parquet::{Error as ParquetError, Page as Groups, Position};
 use crate::record::Record;
@@ -202,16 +202,18 @@ impl Records {
 /// # let server = redhaven_conveyance::Sftp::server("sftp.example.com", "ssh-ed25519 AAAA").password("imports", "");
 /// let remote = Csv::sftp(&server, "exports/customers.csv");
 /// let text = Csv::text("Customer ID,Email\nC-1,ada@example.com\n");
+/// let of_excel = Csv::file("customers.csv").delimiter(b';').encoding("windows-1252");
 /// ```
 #[derive(Debug)]
 pub struct Csv {
     text: Place<Arc<str>>,
+    format: Format,
     headers: Mutex<Option<Arc<Headers>>>,
 }
 
 impl Clone for Csv {
     fn clone(&self) -> Self {
-        Self::at(self.text.clone())
+        Self::at(self.text.clone()).in_format(self.format.clone())
     }
 }
 
@@ -253,9 +255,55 @@ impl Csv {
         Self::at(Place::Memory(hashed("", text.as_bytes()), text))
     }
 
+    /// The byte between two values, in place of the comma, such as `b';'` or `b'\t'`.
+    ///
+    /// Excel writes a semicolon where the comma is the decimal separator, as in much of Europe. A
+    /// source with the wrong delimiter reads each line as one value.
+    #[must_use]
+    pub fn delimiter(self, delimiter: u8) -> Self {
+        let format = Format {
+            delimiter,
+            encoding: Arc::clone(&self.format.encoding),
+        };
+        self.in_format(format)
+    }
+
+    /// The encoding of the file, in place of UTF-8, by its [label], such as `windows-1252`, which
+    /// Excel writes in Western Europe, or `windows-1250`, in Central Europe. `latin1` is
+    /// `windows-1252`.
+    ///
+    /// It is UTF-8, or an encoding with one byte for each character. Another one, such as
+    /// `utf-16le`, or an unknown label, fails the read with [`Error::Unreadable`]. So does a value
+    /// with a byte that the encoding lacks.
+    ///
+    /// Most of these encodings have a character for each byte. So the wrong one can give wrong
+    /// letters without an error.
+    ///
+    /// A file that starts with the byte order mark of UTF-8 is read as UTF-8, whatever the
+    /// encoding here. A [`text`](Self::text) in memory is UTF-8, and reads no encoding.
+    ///
+    /// [label]: https://encoding.spec.whatwg.org/#names-and-labels
+    #[must_use]
+    pub fn encoding(self, label: impl Into<Arc<str>>) -> Self {
+        let format = Format {
+            delimiter: self.format.delimiter,
+            encoding: label.into(),
+        };
+        self.in_format(format)
+    }
+
     fn at(text: Place<Arc<str>>) -> Self {
         Self {
             text,
+            format: Format::default(),
+            headers: Mutex::default(),
+        }
+    }
+
+    fn in_format(self, format: Format) -> Self {
+        Self {
+            text: self.text,
+            format,
             headers: Mutex::default(),
         }
     }
@@ -267,6 +315,7 @@ impl Source for Csv {
         let from = cursor.map(position).transpose()?;
         let next = start(from);
         let known = self.headers.lock().ok().and_then(|headers| headers.clone());
+        let format = self.format.clone();
         #[expect(
             clippy::disallowed_methods,
             reason = "the read needs no tenant: the run read it before, and the thread gets only \
@@ -276,7 +325,11 @@ impl Source for Csv {
             let known = known.as_deref();
             match text {
                 Local::Memory(text) => {
-                    crate::csv::read(Cursor::new(text.as_bytes()), next, limit, known)
+                    let format = Format {
+                        delimiter: format.delimiter,
+                        encoding: Format::default().encoding,
+                    };
+                    crate::csv::read(Cursor::new(text.as_bytes()), next, limit, known, &format)
                 }
                 Local::File(path) => {
                     let file =
@@ -284,9 +337,11 @@ impl Source for Csv {
                             line: 0,
                             message: format!("{}: {error}", path.display()),
                         })?;
-                    crate::csv::read(file, next, limit, known)
+                    crate::csv::read(file, next, limit, known, &format)
                 }
-                Local::Remote(file) => crate::csv::read(buffered(file), next, limit, known),
+                Local::Remote(file) => {
+                    crate::csv::read(buffered(file), next, limit, known, &format)
+                }
             }
         });
         let page = read.await?.map_err(refused)?;
@@ -2623,6 +2678,7 @@ mod tests {
             headers: Headers {
                 names: vec!["a".into()],
                 end: 2,
+                encoding: encoding_rs::UTF_8,
             },
             records: vec![vec!["1".into(), "2".into(), "3".into()]],
             next: 9,

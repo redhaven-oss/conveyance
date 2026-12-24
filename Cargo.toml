@@ -9,7 +9,7 @@ default-members = [".", "prototypes", "test-sftp", "with-tenantry"]
 exclude = ["examples/showcase"]
 
 [workspace.package]
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -64,6 +64,8 @@ bytes = "1.9"
 calamine = { version = "0.40", features = ["dates"] }
 chrono = { version = "0.4.40", default-features = false }
 csv = "1"
+# The text of a CSV file that isn't UTF-8. `calamine` builds it too.
+encoding_rs = "0.8"
 # The hash of a host's name in a `known_hosts` file. `russh` builds both.
 hmac = "0.13"
 laravel-rust = { version = "0.5", default-features = false, features = ["database"] }

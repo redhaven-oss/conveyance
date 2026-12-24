@@ -3552,3 +3552,117 @@ async fn an_older_run_stays_refused_after_the_newer_one_is_forgotten() -> larave
     assert_eq!(synced().await?, newer_customers());
     Ok(())
 }
+
+/// The customers of a CSV source.
+struct CustomersOf(Csv);
+
+impl Feed for CustomersOf {
+    const NAME: &'static str = "customers";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        self.0.clone()
+    }
+
+    fn input(&self, record: &Record) -> serde_json::Value {
+        ImportCustomers::of(CUSTOMERS).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await
+    }
+
+    fn batch_size(&self) -> usize {
+        1
+    }
+}
+
+/// `CUSTOMERS`, as Excel exports it in Western Europe, with an accent in the name of `C-2`.
+fn of_excel(name: &str) -> std::path::PathBuf {
+    let text = CUSTOMERS.replace(',', ";").replace("Grace", "Gr\u{e2}ce");
+    let bytes: Vec<u8> = text
+        .chars()
+        .map(|char| u8::try_from(char).unwrap())
+        .collect();
+    let path = std::path::PathBuf::from(file(name, ""));
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// The names of the staged records, in their order.
+async fn staged_names() -> laravel::Result<Vec<String>> {
+    let rows: Vec<(serde_json::Value,)> = db::table("conveyance_staging")
+        .select(["record"])
+        .order_by("number")
+        .get()
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|(record,)| {
+            let fields: Vec<(String, String)> = serde_json::from_value(record.clone()).unwrap();
+            fields
+                .into_iter()
+                .find_map(|(name, value)| (name == "Name").then_some(value))
+                .expect("a name")
+        })
+        .collect())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_of_an_export_of_excel_gives_the_rows_and_quarantine_of_the_csv()
+-> laravel::Result<()> {
+    let source = Csv::file(of_excel("excel"))
+        .delimiter(b';')
+        .encoding("windows-1252");
+
+    let report = run(&CustomersOf(source)).await?;
+
+    assert_eq!((report.read, report.written, report.rejected), (6, 3, 3));
+    assert_eq!(
+        customers().await?,
+        [
+            customer("", "C-1", "ada@analytical.example", 14),
+            customer("", "C-2", "grace@example.com", 3),
+        ]
+    );
+    assert_eq!(staged_names().await?[1], "Gr\u{e2}ce Hopper");
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_that_an_encoding_stopped_goes_on_once_the_feed_names_it() -> laravel::Result<()> {
+    let source = Csv::file(of_excel("stopped")).delimiter(b';');
+    let feed = CustomersOf(source.clone());
+    let id = start(&feed).await?;
+
+    let error = resume(&feed, id).await.expect_err("the file isn't UTF-8");
+
+    let Error::Unreadable { message, .. } = conveyance(&error) else {
+        panic!("{error}");
+    };
+    assert!(message.contains("`Csv::encoding`"), "{message}");
+    let stopped = status::<CustomersOf>(id).await?.expect("the run");
+    assert_eq!((stopped.state, stopped.report.written), (State::Failed, 1));
+
+    let report = resume(&CustomersOf(source.encoding("latin1")), id).await?;
+
+    assert_eq!((report.read, report.written, report.rejected), (6, 3, 3));
+    assert_eq!(staged_names().await?[1], "Gr\u{e2}ce Hopper");
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_text_in_memory_has_a_delimiter_and_no_encoding() -> laravel::Result<()> {
+    let source = Csv::text("id\tname\n1\tRen\u{e9}e\n")
+        .encoding("windows-1252")
+        .delimiter(b'\t');
+
+    let read = source.read(None, 5).await?;
+
+    assert_eq!(
+        read.records,
+        [Record::new([("id", "1"), ("name", "Ren\u{e9}e")])]
+    );
+    Ok(())
+}
