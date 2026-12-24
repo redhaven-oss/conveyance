@@ -22,6 +22,8 @@
 //! steps of it, and starts with the newer run before, between, or after them: the insert of the
 //! older run's row can come at each point.
 //!
+//! A scenario can have the application cancel the run, once, at any step.
+//!
 //! The source has three records. The second is invalid, so its input rejects it. The feed's
 //! `check_batch` rejects the third. A record keeps
 //! its ID when the source changes, so a property can follow it.
@@ -70,6 +72,7 @@ const AWAITS: &[(&str, &[&str])] = &[
             "notify",
         ],
     ),
+    ("run::cancel", &["update", "status"]),
     ("run::claim", &["first", "update", "supersede", "reread"]),
     ("run::fail", &["update"]),
     (
@@ -84,6 +87,7 @@ const AWAITS: &[(&str, &[&str])] = &[
         &["allow_version", "claim", "advance", "unstage", "fail"],
     ),
     ("run::start", &["insert"]),
+    ("run::status", &["first"]),
     ("run::supersede", &["first", "update"]),
 ];
 
@@ -95,12 +99,13 @@ enum Status {
     Failed,
     Done,
     Superseded,
+    Cancelled,
 }
 
 impl Status {
     /// Whether a step of the run can still move its row, as `goes_on` in src/run.rs says it.
     fn goes_on(self) -> bool {
-        !matches!(self, Status::Done | Status::Superseded)
+        !matches!(self, Status::Done | Status::Superseded | Status::Cancelled)
     }
 }
 
@@ -146,7 +151,7 @@ enum Step {
     /// `run::claim`: the read of the row's status, which says whether the attempt goes on after a
     /// failed one, or after one that never ended the run. Only an event of `tracing` reads it.
     Look,
-    /// `run::claim`: the update of the row to `running`, unless it is `done` or `superseded`.
+    /// `run::claim`: the update of the row to `running`, unless it ended.
     Claim,
     /// `run::supersede` in `run::claim`: the read of the newest run that a call claimed.
     Newest,
@@ -179,7 +184,7 @@ enum Step {
     /// `run::finish`: the transaction that moves the row to `done`, and runs the feed's `finish`
     /// when it did.
     Finish,
-    /// `run::fail`: the update of the row to `failed`, unless it is `done` or `superseded`.
+    /// `run::fail`: the update of the row to `failed`, unless it ended.
     Fail,
     /// `run::resume` returned the report.
     Returned,
@@ -222,7 +227,8 @@ struct State {
     workers: Vec<Worker>,
     faults: usize,
     newer: Newer,
-    /// What the run had written when the newer run began to read.
+    /// What the run had written when the newer run began to read, or when the application
+    /// cancelled the run.
     frozen: Option<Written>,
 }
 
@@ -253,6 +259,9 @@ enum Action {
     Change(Change),
     /// The next step of the newer run.
     Newer,
+    /// `run::cancel`: the update of the row to `cancelled`, unless the run ended. Its read in
+    /// `run::status` changes nothing.
+    CancelRun,
 }
 
 /// The record of ID 2 is invalid.
@@ -266,6 +275,15 @@ fn valid(id: usize) -> bool {
     id != usize::from(INVALID) && id != usize::from(UNCHECKED)
 }
 
+/// What stops a run for good before it is done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    /// The feed has `SUPERSEDES`, and there is a newer run.
+    Newer,
+    /// The application cancels the run.
+    Cancel,
+}
+
 struct Run {
     workers: usize,
     attempts: usize,
@@ -276,8 +294,8 @@ struct Run {
     tells: bool,
     /// The first worker's feed has another version than the feed that started the run.
     other_version: bool,
-    /// The feed has `SUPERSEDES`, and there is a newer run.
-    newer: bool,
+    /// What stops the run for good.
+    stops: Option<Stop>,
 }
 
 impl Progress {
@@ -285,7 +303,7 @@ impl Progress {
     fn next(&self) -> Step {
         if self.status == Status::Done {
             Step::Returned
-        } else if self.status == Status::Superseded {
+        } else if !self.status.goes_on() {
             Step::Fail
         } else if self.applied < self.fetched {
             Step::Load
@@ -346,7 +364,7 @@ impl Model for Run {
             newer: Newer::Pending,
             frozen: None,
         };
-        if !self.newer {
+        if self.stops != Some(Stop::Newer) {
             return vec![state];
         }
         let claimed = State {
@@ -381,8 +399,11 @@ impl Model for Run {
         if !state.changed && state.workers.iter().any(|worker| !worker.is_finished()) {
             actions.extend(self.changes.iter().copied().map(Action::Change));
         }
-        if self.newer && state.newer != Newer::Superseded {
+        if self.stops == Some(Stop::Newer) && state.newer != Newer::Superseded {
             actions.push(Action::Newer);
+        }
+        if self.stops == Some(Stop::Cancel) && state.frozen.is_none() {
+            actions.push(Action::CancelRun);
         }
     }
 
@@ -395,6 +416,12 @@ impl Model for Run {
                     state.row.status = Status::Superseded;
                 }
                 state.newer = Newer::Superseded;
+                state.frozen = Some(state.written());
+            }
+            Action::CancelRun => {
+                if state.row.status.goes_on() {
+                    state.row.status = Status::Cancelled;
+                }
                 state.frozen = Some(state.written());
             }
             Action::Change(change) => {
@@ -531,7 +558,7 @@ impl Model for Run {
                 state.row.status == Status::Done
             }),
         ];
-        properties.extend(self.newer.then(superseded).into_iter().flatten());
+        properties.extend(self.stops.map(|_| stopped()).into_iter().flatten());
         if self.faults > 0 {
             properties.push(Property::<Self>::sometimes(
                 "a run is done after a fault",
@@ -558,7 +585,7 @@ impl Run {
                 if claimed {
                     state.row.status = Status::Running;
                 }
-                if claimed && self.newer {
+                if claimed && self.stops == Some(Stop::Newer) {
                     Step::Newest
                 } else {
                     Step::ReadClaim
@@ -701,11 +728,11 @@ fn finish(state: &mut State, worker: &Worker) -> Step {
     Step::Reread
 }
 
-/// The properties of a run that a newer run supersedes.
-fn superseded() -> [Property<Run>; 2] {
+/// The properties of a run that a newer run supersedes, or that the application cancels.
+fn stopped() -> [Property<Run>; 2] {
     [
         Property::always(
-            "a run writes nothing once a newer run began to read",
+            "a run writes nothing once a newer run began to read, or a cancel",
             |_, state: &State| {
                 state
                     .frozen
@@ -714,8 +741,11 @@ fn superseded() -> [Property<Run>; 2] {
             },
         ),
         Property::sometimes(
-            "a newer run supersedes a run that wrote",
-            |_, state: &State| state.row.status == Status::Superseded && state.row.written > 0,
+            "a newer run or a cancel stops a run that wrote",
+            |_, state: &State| {
+                matches!(state.row.status, Status::Superseded | Status::Cancelled)
+                    && state.row.written > 0
+            },
         ),
     ]
 }
@@ -770,7 +800,7 @@ macro_rules! scenario {
                     changes: $changes,
                     tells: true,
                     other_version: false,
-                    newer: false,
+                    stops: None,
                 });
             }
 
@@ -784,7 +814,7 @@ macro_rules! scenario {
                     changes: $changes,
                     tells: true,
                     other_version: false,
-                    newer: false,
+                    stops: None,
                 });
             }
         }
@@ -808,7 +838,7 @@ macro_rules! fault {
                     changes: $changes,
                     tells: false,
                     other_version: false,
-                    newer: false,
+                    stops: None,
                 };
                 check_fault(run, &$faults);
             }
@@ -823,7 +853,7 @@ macro_rules! fault {
                     changes: $changes,
                     tells: false,
                     other_version: false,
-                    newer: false,
+                    stops: None,
                 };
                 check_fault(run, &$faults);
             }
@@ -854,13 +884,22 @@ fn a_worker_of_another_version_leaves_the_run_to_the_others() {
             changes: &[],
             tells: true,
             other_version: true,
-            newer: false,
+            stops: None,
         });
     }
 }
 
 #[test]
 fn a_newer_run_supersedes_a_run_at_any_step() {
+    check_stops(Stop::Newer);
+}
+
+#[test]
+fn the_application_cancels_a_run_at_any_step() {
+    check_stops(Stop::Cancel);
+}
+
+fn check_stops(stop: Stop) {
     for (workers, attempts) in [(1, 3), (2, 2)] {
         for batch in [1, 2] {
             check(Run {
@@ -871,7 +910,7 @@ fn a_newer_run_supersedes_a_run_at_any_step() {
                 changes: &[],
                 tells: true,
                 other_version: false,
-                newer: true,
+                stops: Some(stop),
             });
         }
     }

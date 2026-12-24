@@ -9,7 +9,7 @@ use serde_json::Value;
 use tracing::Span;
 use tracing::field::Empty;
 
-use crate::error::{Error, OtherVersion, Superseded};
+use crate::error::{Cancelled, Error, OtherVersion, Superseded};
 use crate::feed::{Batch, BatchCounts, Feed, Run};
 use crate::input::{self, Checked, InvalidInput};
 use crate::record::Record;
@@ -22,6 +22,7 @@ const LARGEST_DELETE: i64 = 500;
 const RETRIES: u32 = 9;
 const RECORD_CHANGED: u16 = 1020;
 const PAGE: usize = 50;
+const ENDED: [&str; 3] = ["done", "superseded", "cancelled"];
 
 /// Defines a migration's `migrate` function that creates Conveyance's three tables.
 ///
@@ -33,15 +34,15 @@ const PAGE: usize = 50;
 /// redhaven_conveyance::create_tables!();
 /// ```
 ///
-/// `conveyance_runs` holds one row for each run, and only [`forget_tenant`](crate::forget_tenant)
-/// deletes one. It is the audit trail of the feed:
+/// `conveyance_runs` holds one row for each run, and only [`forget_runs`](crate::forget_runs) and
+/// [`forget_tenant`](crate::forget_tenant) delete one. It is the audit trail of the feed:
 ///
 /// | Column | Holds |
 /// | --- | --- |
 /// | `id` | The run's ID: a UUID of version 7, which sorts by the time it was made |
 /// | `tenant_id` | The ID of the run's tenant, of 63 characters at most. It is empty for a run of no tenant |
 /// | `feed` | The feed's stored name, of 128 characters at most |
-/// | `status` | `pending`, `running`, `failed`, `done`, or `superseded` |
+/// | `status` | `pending`, `running`, `failed`, `done`, `superseded`, or `cancelled` |
 /// | `cursor` | The source's cursor after the last staged record, or `NULL` before the first read |
 /// | `exhausted` | Whether the source has no records after the cursor |
 /// | `fetched` | How many records the run staged |
@@ -240,6 +241,8 @@ pub enum State {
     /// A newer run of a feed that [`SUPERSEDES`](Feed::SUPERSEDES) took over before this one was
     /// done. No resume goes on with it.
     Superseded,
+    /// A [`cancel`] ended the run before it was done. No resume goes on with it.
+    Cancelled,
 }
 
 /// Which runs [`runs`] lists. The default is each run of the feed, from the newest.
@@ -318,6 +321,7 @@ enum Next {
     Finish,
     Done,
     Superseded,
+    Cancelled,
 }
 
 impl Progress {
@@ -326,6 +330,8 @@ impl Progress {
             Next::Done
         } else if self.status == "superseded" {
             Next::Superseded
+        } else if self.status == "cancelled" {
+            Next::Cancelled
         } else if self.applied < self.fetched {
             Next::Apply
         } else if self.exhausted {
@@ -413,8 +419,9 @@ pub async fn start<F: Feed>(_: &F) -> laravel::Result<Uuid> {
 /// [`Error::UnknownRun`], [`Error::InvalidName`], an error of the tenant, such as
 /// [`Error::Outside`], [`OtherVersion`] when a feed of another [`VERSION`](Feed::VERSION) started
 /// the run, [`Superseded`] when a newer run of a feed that [`SUPERSEDES`](Feed::SUPERSEDES) took
-/// over, the error of the source or of the feed's write, or the database's error. The run keeps
-/// its checkpoint, and its `error` and `status` say what failed.
+/// over, [`Cancelled`] after a [`cancel`] of the run, the error of the source or of the feed's
+/// write, or the database's error. The run keeps its checkpoint, and its `error` and `status` say
+/// what failed.
 ///
 /// # Tracing
 ///
@@ -459,7 +466,8 @@ pub async fn start<F: Feed>(_: &F) -> laravel::Result<Uuid> {
 /// - `conveyance.runs.retried`: the `conveyance.retry` events.
 /// - `conveyance.runs.resumed`: the `conveyance.resume` events.
 /// - `conveyance.attempts.failed`: calls whose span has the status `failed`. A run that fails
-///   twice counts twice. A call that [`OtherVersion`] or [`Superseded`] refuses counts too.
+///   twice counts twice. A call that [`OtherVersion`], [`Superseded`], or [`Cancelled`]
+///   refuses counts too.
 ///
 /// A count follows its commit, so a step that the database cancelled, or that another worker did,
 /// counts nothing. A worker that crashes between the two leaves that step out of the metrics. In a
@@ -519,11 +527,61 @@ pub async fn resume<F: Feed>(feed: &F, id: Uuid) -> laravel::Result<Report> {
     }
 }
 
-/// Deletes the staged records of each run of `feed` in the work's tenant that was done or
-/// superseded at least `older_than` ago, and returns how many it deleted.
+/// Cancels the run `id` of the feed `F` in the work's tenant, and returns its status.
 ///
-/// Such a run reads its staging no more, so its staging is only its audit trail. Its row and its
-/// quarantine stay. Each other run keeps its staging.
+/// The run is then [`State::Cancelled`] for good. A [`resume`] of it applies nothing, and returns
+/// [`Cancelled`]. A worker that has the run in progress commits the step that it is in, which the
+/// call waits for, and no later one. The batches that the run committed stay in the application's
+/// tables, and its feed's [`finish`](Feed::finish) never runs.
+///
+/// A run that ended before the call stays as it was, so the status can be [`State::Done`].
+///
+/// ```no_run
+/// # use redhaven_conveyance::{Batch, Csv, Feed};
+/// # #[laravel::input]
+/// # struct CustomerInput { email: String }
+/// # struct ImportCustomers;
+/// # impl Feed for ImportCustomers {
+/// #     const NAME: &'static str = "customers";
+/// #     type Source = Csv;
+/// #     type Input = CustomerInput;
+/// #     fn source(&self) -> Csv { Csv::text("") }
+/// #     async fn write(&self, _: Vec<CustomerInput>, _: &Batch) -> laravel::Result<()> { Ok(()) }
+/// # }
+/// use redhaven_conveyance::{State, cancel};
+///
+/// # async fn stop(run: laravel::str::Uuid) -> laravel::Result<()> {
+/// let status = cancel::<ImportCustomers>(run).await?;
+/// if status.state == State::Done {
+///     println!("the run was already done");
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// [`Error::UnknownRun`], [`Error::InvalidName`], an error of the tenant, such as
+/// [`Error::Outside`], or the database's error.
+pub async fn cancel<F: Feed>(id: Uuid) -> laravel::Result<Status> {
+    let tenant = check::<F>()?;
+    db::table(RUNS)
+        .filter(of_the_run::<F>(&tenant, id) & goes_on())
+        .update(values! {
+            status: "cancelled",
+            updated_at: laravel::now().timestamp(),
+        })
+        .await?;
+    let status = status::<F>(id).await?;
+    status.ok_or_else(|| Error::UnknownRun { feed: F::NAME }.into())
+}
+
+/// Deletes the staged records of each run of `feed` in the work's tenant that ended at least
+/// `older_than` ago, and returns how many it deleted.
+///
+/// A run ended when it is done, superseded, or cancelled. It reads its staging no more, so its
+/// staging is only its audit trail. Its row and its quarantine stay: [`prune_quarantine`] and
+/// [`forget_runs`] delete them. Each other run keeps its staging.
 ///
 /// Each delete takes at most the feed's `batch_size` of records, so a large run deletes in many
 /// short statements.
@@ -534,28 +592,122 @@ pub async fn resume<F: Feed>(feed: &F, id: Uuid) -> laravel::Result<Report> {
 /// error. A prune that stops keeps what it deleted, and the next prune goes on.
 pub async fn prune<F: Feed>(feed: &F, older_than: Duration) -> laravel::Result<u64> {
     let tenant = check::<F>()?;
-    let Ok(before) = laravel::now().timestamp().checked_sub(older_than) else {
-        return Ok(0);
+    let mut deleted = 0;
+    for (id, fetched) in ended_runs::<F>(&tenant, older_than, Some(STAGING)).await? {
+        deleted += unstage(&tenant, id, count_of(fetched), feed.batch_size()).await?;
+    }
+    Ok(deleted)
+}
+
+/// Deletes the quarantine of each run of the feed `F` in the work's tenant that ended at least
+/// `older_than` ago, and returns how many records it deleted.
+///
+/// A record in the quarantine holds the values of its source, such as the email of a customer. So
+/// delete it once no one needs to mend it. A run ended when it is done, superseded, or cancelled.
+/// Its row stays, with its counts, and so does its staging, which can hold the same record: that
+/// is what [`prune`] deletes. A run that failed keeps its quarantine until it ends, so [`cancel`]
+/// one that no call will resume.
+///
+/// Each delete takes at most 500 records.
+///
+/// # Errors
+///
+/// [`Error::InvalidName`], an error of the tenant, such as [`Error::Outside`], or the database's
+/// error. A call that stops keeps what it deleted, and the next call goes on.
+pub async fn prune_quarantine<F: Feed>(older_than: Duration) -> laravel::Result<u64> {
+    let tenant = check::<F>()?;
+    let mut deleted = 0;
+    for (id, _) in ended_runs::<F>(&tenant, older_than, Some(QUARANTINE)).await? {
+        deleted += empty(QUARANTINE, || of_the_records(&tenant, id)).await?;
+    }
+    Ok(deleted)
+}
+
+/// Deletes each run of the feed `F` in the work's tenant that ended at least `older_than` ago, with
+/// its staging and its quarantine, and returns how many runs it deleted.
+///
+/// The rows are gone for good, and with them the audit trail of the run: [`status`] of it is
+/// `None`, and a [`resume`] of it is [`Error::UnknownRun`]. The rows that the feed's
+/// [`write`](Feed::write) wrote stay.
+///
+/// A run ended when it is done, superseded, or cancelled. A run that failed can go on, so it stays
+/// until it ends. [`cancel`] one that no call will resume.
+///
+/// The run's row goes last, after deletes of at most 500 records each. So a call that stops leaves
+/// the run for the next call.
+///
+/// # Errors
+///
+/// [`Error::InvalidName`], an error of the tenant, such as [`Error::Outside`], or the database's
+/// error. A call that stops keeps what it deleted, and the next call goes on.
+pub async fn forget_runs<F: Feed>(older_than: Duration) -> laravel::Result<u64> {
+    let tenant = check::<F>()?;
+    if F::SUPERSEDES {
+        supersede::<F>(&tenant).await?;
+    }
+    let mut forgotten = 0;
+    for (id, _) in ended_runs::<F>(&tenant, older_than, None).await? {
+        for table in [STAGING, QUARANTINE] {
+            empty(table, || of_the_records(&tenant, id)).await?;
+        }
+        forgotten += db::table(RUNS)
+            .filter(of_the_run::<F>(&tenant, id))
+            .delete()
+            .await?;
+    }
+    Ok(forgotten)
+}
+
+async fn ended_runs<F: Feed>(
+    tenant: &Tenant,
+    age: Duration,
+    with_records_in: Option<&'static str>,
+) -> laravel::Result<Vec<(Uuid, i64)>> {
+    let Ok(before) = laravel::now().timestamp().checked_sub(age) else {
+        return Ok(Vec::new());
     };
-    let staged = db::table(STAGING)
-        .select(["run_id"])
-        .filter(col(COLUMN).eq(tenant.as_str()));
-    let runs: Vec<(Uuid, i64)> = db::table(RUNS)
+    let with_records = with_records_in.map(|table| {
+        let runs = db::table(table)
+            .select(["run_id"])
+            .filter(col(COLUMN).eq(tenant.as_str()));
+        col("id").is_in(runs)
+    });
+    db::table(RUNS)
         .select(["id", "fetched"])
         .filter(
             col(COLUMN).eq(tenant.as_str())
                 & col("feed").eq(F::NAME)
-                & ended()
-                & col("updated_at").le(before)
-                & col("id").is_in(staged),
+                & col("status").is_in(ENDED)
+                & col("updated_at").le(before),
         )
+        .filter(with_records)
         .get()
-        .await?;
+        .await
+}
+
+fn of_the_records(tenant: &Tenant, id: Uuid) -> db::Condition {
+    col(COLUMN).eq(tenant.as_str()) & col("run_id").eq(id)
+}
+
+async fn empty(table: &'static str, records: impl Fn() -> db::Condition) -> laravel::Result<u64> {
     let mut deleted = 0;
-    for (id, fetched) in runs {
-        deleted += unstage(&tenant, id, count_of(fetched), feed.batch_size()).await?;
+    loop {
+        let next: Option<(Uuid, i64)> = db::table(table)
+            .select(["run_id", "number"])
+            .filter(records())
+            .order_by("run_id")
+            .order_by("number")
+            .lock_for_update()
+            .first()
+            .await?;
+        let Some((run, first)) = next else {
+            return Ok(deleted);
+        };
+        deleted += db::table(table)
+            .filter(records() & col("run_id").eq(run) & col("number").lt(first + LARGEST_DELETE))
+            .delete()
+            .await?;
     }
-    Ok(deleted)
 }
 
 async fn unstage(tenant: &Tenant, id: Uuid, fetched: u64, size: usize) -> laravel::Result<u64> {
@@ -563,11 +715,7 @@ async fn unstage(tenant: &Tenant, id: Uuid, fetched: u64, size: usize) -> larave
     let mut deleted = 0;
     for from in (0..fetched).step_by(size) {
         deleted += db::table(STAGING)
-            .filter(
-                col(COLUMN).eq(tenant.as_str())
-                    & col("run_id").eq(id)
-                    & col("number").le(signed(from + count(size))),
-            )
+            .filter(of_the_records(tenant, id) & col("number").le(signed(from + count(size))))
             .delete()
             .await?;
     }
@@ -629,27 +777,7 @@ pub async fn forget_tenant() -> laravel::Result<u64> {
     let of_the_tenant = || col(COLUMN).eq(tenant.as_str());
     let mut deleted = db::table(RUNS).filter(of_the_tenant()).delete().await?;
     for table in [STAGING, QUARANTINE] {
-        loop {
-            let next: Option<(Uuid, i64)> = db::table(table)
-                .select(["run_id", "number"])
-                .filter(of_the_tenant())
-                .order_by("run_id")
-                .order_by("number")
-                .lock_for_update()
-                .first()
-                .await?;
-            let Some((run, first)) = next else {
-                break;
-            };
-            deleted += db::table(table)
-                .filter(
-                    of_the_tenant()
-                        & col("run_id").eq(run)
-                        & col("number").lt(first + LARGEST_DELETE),
-                )
-                .delete()
-                .await?;
-        }
+        deleted += empty(table, of_the_tenant).await?;
     }
     Ok(deleted)
 }
@@ -772,10 +900,11 @@ pub async fn runs<F: Feed>(query: RunsQuery) -> laravel::Result<RunsPage> {
 fn in_state(state: State) -> db::Condition {
     match state {
         State::Pending => col("status").eq("pending"),
-        State::Running => col("status").is_not_in(["pending", "failed", "done", "superseded"]),
+        State::Running => col("status").is_not_in(["pending", "failed"]) & goes_on(),
         State::Failed => col("status").eq("failed"),
         State::Done => col("status").eq("done"),
         State::Superseded => col("status").eq("superseded"),
+        State::Cancelled => col("status").eq("cancelled"),
     }
 }
 
@@ -837,6 +966,7 @@ fn status_of(row: StatusRow) -> Status {
             "failed" => State::Failed,
             "done" => State::Done,
             "superseded" => State::Superseded,
+            "cancelled" => State::Cancelled,
             _ => State::Running,
         },
         report: Report {
@@ -865,12 +995,8 @@ fn of_the_run<F: Feed>(tenant: &Tenant, id: Uuid) -> db::Condition {
     col("id").eq(id) & col(COLUMN).eq(tenant.as_str()) & col("feed").eq(F::NAME)
 }
 
-fn ended() -> db::Condition {
-    col("status").is_in(["done", "superseded"])
-}
-
 fn goes_on() -> db::Condition {
-    col("status").is_not_in(["done", "superseded"])
+    col("status").is_not_in(ENDED)
 }
 
 async fn allow_version<F: Feed>(tenant: &Tenant, id: Uuid) -> laravel::Result<()> {
@@ -885,8 +1011,7 @@ async fn allow_version<F: Feed>(tenant: &Tenant, id: Uuid) -> laravel::Result<()
         .await?;
     match row {
         Some((status, started))
-            if !matches!(status.as_str(), "done" | "superseded")
-                && started != Some(i64::from(version)) =>
+            if !ENDED.contains(&status.as_str()) && started != Some(i64::from(version)) =>
         {
             Err(OtherVersion {
                 feed: F::NAME,
@@ -1023,6 +1148,7 @@ async fn advance<F: Feed>(
             Next::Finish => finish(feed, tenant, id, &progress).await,
             Next::Done => return Ok(progress.report(id)),
             Next::Superseded => return Err(Superseded { feed: F::NAME }.into()),
+            Next::Cancelled => return Err(Cancelled { feed: F::NAME }.into()),
         };
         let moved = match moved {
             Err(error) if retries < RETRIES && cancelled(&error) && !db::in_transaction()? => {
@@ -1461,6 +1587,7 @@ mod tests {
         assert_eq!(progress(5, 5, true, "done").next(), Next::Done);
         assert_eq!(progress(5, 3, false, "done").next(), Next::Done);
         assert_eq!(progress(5, 3, false, "superseded").next(), Next::Superseded);
+        assert_eq!(progress(5, 3, false, "cancelled").next(), Next::Cancelled);
     }
 
     #[test]

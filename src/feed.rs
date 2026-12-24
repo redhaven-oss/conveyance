@@ -95,8 +95,8 @@ pub trait Feed: Send + Sync + 'static {
     /// Whether a run keeps its staged records once it is done, as its audit trail, until a
     /// [`prune`](crate::prune). It is `true` by default. When it is `false`, the [`resume`]
     /// that ends a run deletes the run's staging, a batch at a time. A resume of a done run
-    /// deletes what is left, as after a stop. A run that a newer one superseded keeps its staging
-    /// until a `prune`.
+    /// deletes what is left, as after a stop. A superseded or cancelled run keeps its staging until
+    /// a `prune`.
     ///
     /// [`resume`]: crate::resume
     const KEEPS_STAGING: bool = true;

@@ -332,23 +332,58 @@ The first `resume` of a run then marks each older run of the feed in its tenant 
 - Call `resume` outside a transaction. Inside one, the other runs don't see the take-over until it commits.
 - While a deploy goes on, a worker with Conveyance 0.5.0 or earlier doesn't know the state, and can resume a superseded run. Set `SUPERSEDES` once each worker has 0.5.1.
 
+## Cancelling a run
+
+`cancel::<F>(run)` ends a run for good, such as an import of the wrong file, or a failed run that no one will resume:
+
+```rust
+use redhaven_conveyance::State;
+
+let status = redhaven_conveyance::cancel::<ImportCustomers>(run).await?;
+if status.state == State::Done {
+    println!("the run was already done");
+}
+```
+
+It returns the run's `Status`, whose state is `Cancelled`. A run that was done or superseded before the call stays as it was. A worker that has the run in progress commits the step that it is in, which `cancel` waits for, and no later one. Then each `resume` of the run, such as that of its queued job, applies nothing and returns `Cancelled`.
+
+A cancel undoes nothing. The batches that the run committed stay in the application's tables, and the feed's `finish` never runs. The run keeps its row, its staging, and its quarantine, until [a cleanup](#cleaning-up-old-runs). A run of another tenant or feed is `Error::UnknownRun`, a 404.
+
+While a deploy goes on, a worker with Conveyance 0.5.1 or earlier doesn't know the state, and can resume a cancelled run. Cancel runs once each worker has 0.5.2.
+
 ## The audit trail and the quarantine
 
 The run's row in `conveyance_runs` is its audit trail: its feed, status, counts, attempts, last error, and the times it started and ended. Its staged records stay in `conveyance_staging`, by their number, until a `prune`, or until the run is done, for a feed whose `KEEPS_STAGING` is `false`. Each rejected record is in `conveyance_quarantine`, with its number, its fields, and the errors of its input or its batch check, by field. A ragged record or a value of the wrong type gets an error of its own, under `record` or its field.
 
 Each table has `tenant_id`, which holds the run's tenant, and is empty for a run of no tenant. Read them with a filter on it.
 
-## Pruning the staging
+## Cleaning up old runs
 
-A done run reads its staging no more, so the staging is only its audit trail. `prune(&feed, older_than)` deletes the staged records of each run of the feed in the work's tenant that was done or superseded at least `older_than` ago, a batch at a time, and returns how many it deleted. The run's row and its quarantine stay, and so does the staging of each other run. Call it from the application's schedule, in each tenant:
+Nothing deletes an old run by itself, and its staging and its quarantine hold the values of its source, such as the emails of customers. Three functions delete them, for the runs of a feed in the work's tenant that ended at least some time ago:
+
+| Function | Deletes | Returns |
+| --- | --- | --- |
+| `prune(&feed, older_than)` | The staged records. | How many records it deleted. |
+| `prune_quarantine::<F>(older_than)` | The rejected records, with their errors. | How many records it deleted. |
+| `forget_runs::<F>(older_than)` | The whole run: its row, its staging, and its quarantine. | How many runs it deleted. |
+
+Call them from the application's schedule, in each tenant:
 
 ```rust
 use std::time::Duration;
 
-let deleted = redhaven_conveyance::prune(&feed, Duration::from_hours(24 * 30)).await?;
+const DAY: Duration = Duration::from_hours(24);
+
+redhaven_conveyance::prune(&feed, 7 * DAY).await?;
+redhaven_conveyance::prune_quarantine::<ImportCustomers>(30 * DAY).await?;
+redhaven_conveyance::forget_runs::<ImportCustomers>(365 * DAY).await?;
 ```
 
-A feed that needs no audit trail of its records sets `const KEEPS_STAGING: bool = false;`. Then the resume that ends a run deletes the run's staging, a batch at a time. A resume of a done run deletes what is left, as after a stop. The run's row and its quarantine stay. A superseded run keeps its staging until a `prune`.
+A run ended when it is done, superseded, or cancelled. Each other run can go on, so it keeps everything. A failed run that no one resumes keeps its records for good, so [cancel](#cancelling-a-run) it. `runs` finds such runs, with `RunsQuery::default().state(State::Failed).unchanged_for(30 * DAY)`.
+
+What they delete is gone for good. They delete in short statements, and a call that stops leaves the rest to the next one. The rows that `write` wrote stay. A `resume` of a forgotten run is `Error::UnknownRun`.
+
+A feed that needs no audit trail of its records sets `const KEEPS_STAGING: bool = false;`. Then the resume that ends a run deletes the run's staging, a batch at a time. A resume of a done run deletes what is left, as after a stop. The run's row and its quarantine stay. A superseded or cancelled run keeps its staging until a `prune`.
 
 ## Watching a run
 
@@ -369,7 +404,7 @@ match status.state {
 }
 ```
 
-A `Status` has the run's `state`, the `Report` of its committed batches, its attempts, its last error, and the times it started, last changed, and was done. A done run has the counts of the report that `resume` returned. `State::Running` is a run that an attempt claimed: it still runs, or its worker stopped without an error, as in a crash. `State::Failed` is a run whose last attempt stopped with an error, which `error` holds. `State::Superseded` is a run that a newer one took over from. The error can quote the values of a record, which are tenant data, so show it only to those who may see the tenant's records.
+A `Status` has the run's `state`, the `Report` of its committed batches, its attempts, its last error, and the times it started, last changed, and was done. A done run has the counts of the report that `resume` returned. `State::Running` is a run that an attempt claimed: it still runs, or its worker stopped without an error, as in a crash. `State::Failed` is a run whose last attempt stopped with an error, which `error` holds. `State::Superseded` is a run that a newer one took over from, and `State::Cancelled` one that a `cancel` ended. The error can quote the values of a record, which are tenant data, so show it only to those who may see the tenant's records.
 
 `runs::<F>(query)` lists the runs of the feed in the work's tenant, newest first, by pages of 50. Each run is its `Status`, whose `report.run` is the run's ID. It reads the tenant as `status` does, and writes nothing. A `RunsQuery` filters by the `State`, and by the time since the run last changed. Both together find the runs whose worker crashed:
 
@@ -557,7 +592,7 @@ A test without the tenancy package passes work that fails in production, such as
 - Two runs of a feed without `SUPERSEDES` don't know of each other. An older run that ends last leaves its older rows, and its `finish` can delete the rows of the newer run. Two feeds that write the same rows have no such guard.
 - Two runs that write the same rows at the same time can deadlock, except on SQLite. The database cancels the transaction of one, and that run does its batch again, up to 9 times in a row. After that, its attempt fails, and the next resume goes on from its checkpoint. So does a wait for a lock that times out, and a deadlock inside a transaction of the caller of `resume`. A `write` that writes its rows in the order of their key deadlocks less.
 - When the connection drops during a statement outside a transaction, the framework runs the statement once more, also when the database had done it. So a run's `attempts` can count one attempt twice, and `start` can fail with a unique violation and leave a run that read nothing. No batch is written twice: a batch is a transaction, and the framework runs no statement of a transaction again.
-- Each run's staged records stay in `conveyance_staging` after the run is done, until a `prune`, unless the feed's `KEEPS_STAGING` is `false`. A superseded run keeps them until a `prune` in each case.
+- Each run's staged records stay in `conveyance_staging` after the run is done, until a `prune`, unless the feed's `KEEPS_STAGING` is `false`. A superseded or cancelled run keeps them until a `prune` in each case. Its records in `conveyance_quarantine` stay until a `prune_quarantine`, and its row until a `forget_runs`.
 - `resume` of a run whose feed changed its `Input` or its `write` applies the rest of the source with the new code, unless the feed declares a `VERSION`, and the change raised it. Conveyance can't see a change of the code by itself. The earlier batches keep what the old code wrote. A run that `resume` refused for its version keeps its staging, as each run that isn't done does.
 - `laravel::db::using_connection` to another database inside a tenant writes the runs there. The tenancy package deletes a tenant's rows on the application's connection, or with the tenant's database. So the rows on the other database stay until the application calls `forget_tenant` there, in the tenant. Conveyance can't find the connections by itself, and a tenant that is already deleted is no tenant to call it in: delete the rows of its `tenant_id` yourself.
 

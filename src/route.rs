@@ -112,7 +112,7 @@ struct Asked {
 ///
 /// The query of the URL has the fields of a [`RunsQuery`], each optional:
 ///
-/// - `state`: `pending`, `running`, `failed`, `done`, or `superseded`.
+/// - `state`: `pending`, `running`, `failed`, `done`, `superseded`, or `cancelled`.
 /// - `unchanged_for`: a time in whole seconds.
 /// - `after`: the `next` of the page before.
 ///

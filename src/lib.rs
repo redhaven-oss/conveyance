@@ -120,14 +120,14 @@ mod source;
 mod tenant;
 mod xlsx;
 
-pub use self::error::{Error, NoTenant, OtherVersion, Superseded};
+pub use self::error::{Cancelled, Error, NoTenant, OtherVersion, Superseded};
 pub use self::feed::{Batch, BatchCounts, Feed, Run};
 pub use self::input::Input;
 pub use self::record::Record;
 pub use self::route::{StatusRoute, show_runs, show_status};
 pub use self::run::{
-    Report, RunsPage, RunsQuery, State, Status, forget_tenant, prune, resume, run, runs, start,
-    status,
+    Report, RunsPage, RunsQuery, State, Status, cancel, forget_runs, forget_tenant, prune,
+    prune_quarantine, resume, run, runs, start, status,
 };
 pub use self::source::{
     Csv, Mapped, Parquet, Records, Rest, Sftp, SftpServer, Source, Table, Xlsx,
