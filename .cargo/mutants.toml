@@ -2,5 +2,9 @@ test_tool = "nextest"
 # nextest fails when a crate has no tests, and that failure would count each of its mutants as
 # caught.
 additional_cargo_test_args = ["--no-tests=pass"]
-# The default of `Feed::key` is `None`, so this mutant is the code itself.
-exclude_re = ["replace Feed::key -> Option<String> with None$"]
+# The default of `Feed::key` is `None`, and that of `Feed::tolerates` is `true`, so these mutants are
+# the code itself.
+exclude_re = [
+    "replace Feed::key -> Option<String> with None$",
+    "replace Feed::tolerates -> bool with true$",
+]

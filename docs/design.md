@@ -20,6 +20,7 @@ Conveyance 0.5 does:
 - Tell the feed of each committed batch, with its `after_batch`, such as to push the run's progress.
 - End a run with the feed's `finish`, which can delete the rows that no batch of the run wrote.
 - Let a newer run of a feed take over from the older ones, with `Feed::SUPERSEDES`.
+- Stop a run of a bad source, with `Feed::REQUIRES` and `Feed::tolerates`.
 - Cancel a run, with `cancel`.
 - Delete what old ended runs keep: the staging with `prune`, the quarantine with `prune_quarantine`, and the whole run with `forget_runs`.
 - Delete a tenant's runs on a connection that its tenancy package doesn't know, with `forget_tenant`.
@@ -80,6 +81,8 @@ Conveyance 0.5 doesn't:
 | `forget_tenant`, `struct NoTenant` | `forget_tenant` deletes each run, staged record, and quarantined record of the work's tenant on the work's connection, for a tenant whose runs are on a connection that its tenancy package doesn't know. It deletes the runs first: that waits for a step in progress, and stops the next one. Then it deletes the records, a batch at a time. Work in no tenant is `NoTenant`, before any SQL. |
 | `Feed::key` | The key of a valid input. Of the rows of a batch with one key, `write` gets only the last. |
 | `Feed::VERSION`, `struct OtherVersion` | The version of the feed's code, which `start` stores on the run. A `resume` by a feed of another version applies nothing, marks the run failed, and returns `OtherVersion`. It reads the version before it claims the run, so the refusal isn't an attempt. A feed without a version, the default, stores and checks nothing. |
+| `Feed::REQUIRES`, `struct MissingColumns` | The columns that the source must have. The run checks them on the records of its first read, before it stages them, since `Records` has no header row, and a source such as an API has none. One record with the column is enough. The error names the columns that the feed asks for, and never those of the source: in a file without a header row, those are values of a record. |
+| `Feed::tolerates`, `struct TooManyRejected` | Whether a run goes on with the records that it rejected so far. It is a method on the counts, so a feed states a number, a share, or both. The run asks between its steps, so the batch that went too far is committed, and its errors are in the quarantine to read. The answer isn't stored: a resume asks again, and goes on once the feed tolerates the counts. |
 | `Feed::SUPERSEDES`, `struct Superseded` | Whether a newer run takes over from the older runs of the feed in its tenant. It is `false` by default, since the runs of one feed can read different files, and Conveyance can't see that from the feed's `NAME`. A `resume` of a superseded run applies nothing and returns `Superseded`. |
 | `create_tables!` | Writes the migration of the three tables. |
 | `add_version!` | Writes the migration of the column `version` of `conveyance_runs`, for a feed with a `VERSION`. No SQL names the column for a feed without one, so an application that doesn't use versions needs no migration. |

@@ -31,6 +31,7 @@ Three rules hold for each gap:
 | G-17 | A cancel of a run. | Done. |
 | G-18 | The cleanup of the quarantine and of old runs. | Done. |
 | G-19 | A CSV with another delimiter or encoding. | Done. |
+| G-20 | A stop of a run on bad input. | Done, for a feed that asks for it. |
 
 G-12 to G-15 come from watching a run. They are in the order of their use, the most useful first.
 
@@ -172,3 +173,10 @@ Closed by the macro. What it can't do stays a limit of Conveyance.
 - **Done.** `.delimiter(b';')` and `.encoding("windows-1252")` name the format of a `Csv`, for a file, a disk, or an SFTP server. The encoding is UTF-8 or one with a byte for each character. A file with the byte order mark of UTF-8 is UTF-8 in each case. `tests/run.rs` runs the customers' import from an export of Excel, with the rows and quarantine of the CSV, and resumes a run that the encoding stopped.
 - **Stays.** Which format a file has: Conveyance doesn't guess it. An encoding with longer characters, such as UTF-16 or Shift JIS: the application saves the file as UTF-8 first.
 - **Was done when.** A run of a CSV with semicolons in Windows-1252 gives the rows of the same CSV in commas and UTF-8, whatever the size of its batches.
+
+### G-20: A stop of a run on bad input
+
+- **Before.** A run rejected each bad record and went to its end. A file with a renamed column, or another delimiter, had each record rejected, and the run was `done`.
+- **Done.** A feed's `REQUIRES` names the columns that its source must have, and a run without one stops with `MissingColumns` before it stages a record. A feed's `tolerates` gets the counts of the run, and stops it with `TooManyRejected` before its next batch or its `finish`. `tests/run.rs` stops a run for each, resumes it with a source or a feed that is mended, and checks that no `finish` ran.
+- **Stays.** The defaults, which stop nothing. The rows that the run wrote before it stopped. An empty source: `finish` checks `Run::read`, as the docs' example does.
+- **Was done when.** A run of a file with a renamed column writes and rejects nothing, and a run that rejects more than its feed tolerates never calls `finish`.

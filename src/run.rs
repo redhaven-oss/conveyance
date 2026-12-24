@@ -9,7 +9,7 @@ use serde_json::Value;
 use tracing::Span;
 use tracing::field::Empty;
 
-use crate::error::{Cancelled, Error, OtherVersion, Superseded};
+use crate::error::{Cancelled, Error, MissingColumns, OtherVersion, Superseded, TooManyRejected};
 use crate::feed::{Batch, BatchCounts, Feed, Run};
 use crate::input::{self, Checked, InvalidInput};
 use crate::record::Record;
@@ -341,6 +341,10 @@ impl Progress {
         }
     }
 
+    fn run(&self, tenant: &Tenant, id: Uuid) -> Run {
+        Run::of(tenant.id(), id, self.fetched, self.written, self.rejected)
+    }
+
     fn report(&self, run: Uuid) -> Report {
         Report {
             run,
@@ -419,7 +423,9 @@ pub async fn start<F: Feed>(_: &F) -> laravel::Result<Uuid> {
 /// [`Error::UnknownRun`], [`Error::InvalidName`], an error of the tenant, such as
 /// [`Error::Outside`], [`OtherVersion`] when a feed of another [`VERSION`](Feed::VERSION) started
 /// the run, [`Superseded`] when a newer run of a feed that [`SUPERSEDES`](Feed::SUPERSEDES) took
-/// over, [`Cancelled`] after a [`cancel`] of the run, the error of the source or of the feed's
+/// over, [`Cancelled`] after a [`cancel`] of the run, [`MissingColumns`] when the source lacks a
+/// column that the feed [`REQUIRES`](Feed::REQUIRES), [`TooManyRejected`] when the run rejected more
+/// records than the feed [`tolerates`](Feed::tolerates), the error of the source or of the feed's
 /// write, or the database's error. The run keeps its checkpoint, and its `error` and `status` say
 /// what failed.
 ///
@@ -1142,7 +1148,11 @@ async fn advance<F: Feed>(
     let source = feed.source();
     let mut retries = 0;
     loop {
-        let moved = match progress.next() {
+        let next = progress.next();
+        if matches!(next, Next::Apply | Next::Fetch | Next::Finish) {
+            tolerated(feed, &progress.run(tenant, id))?;
+        }
+        let moved = match next {
             Next::Apply => apply(feed, tenant, id, &progress).await,
             Next::Fetch => fetch(feed, &source, tenant, id, &progress).await,
             Next::Finish => finish(feed, tenant, id, &progress).await,
@@ -1176,6 +1186,29 @@ async fn advance<F: Feed>(
     }
 }
 
+fn tolerated<F: Feed>(feed: &F, run: &Run) -> Result<(), TooManyRejected> {
+    if run.rejected() == 0 || feed.tolerates(run) {
+        return Ok(());
+    }
+    Err(TooManyRejected {
+        feed: F::NAME,
+        rejected: run.rejected(),
+        read: run.read(),
+    })
+}
+
+fn has_columns<F: Feed>(records: &[Record]) -> Result<(), MissingColumns> {
+    let missing = |column: &&str| records.iter().all(|record| record.get(column).is_none());
+    let columns: Vec<_> = F::REQUIRES.iter().copied().filter(missing).collect();
+    if records.is_empty() || columns.is_empty() {
+        return Ok(());
+    }
+    Err(MissingColumns {
+        feed: F::NAME,
+        columns,
+    })
+}
+
 fn counted(feed: &str, before: &Progress, after: &Progress) {
     tracing::trace!(
         name: "conveyance.count",
@@ -1207,6 +1240,9 @@ async fn fetch<F: Feed>(
 ) -> laravel::Result<Option<Progress>> {
     let limit = feed.batch_size().max(1);
     let read = source.read(progress.cursor.as_deref(), limit).await?;
+    if progress.fetched == 0 {
+        has_columns::<F>(&read.records)?;
+    }
     let fetched = progress.fetched + count(read.records.len());
     let mut rows = Vec::with_capacity(read.records.len());
     for (number, record) in (progress.fetched + 1..).zip(&read.records) {
@@ -1487,13 +1523,7 @@ async fn finish<F: Feed>(
     progress: &Progress,
 ) -> laravel::Result<Option<Progress>> {
     let now = laravel::now().timestamp();
-    let run = Run::of(
-        tenant.id(),
-        id,
-        progress.fetched,
-        progress.written,
-        progress.rejected,
-    );
+    let run = progress.run(tenant, id);
     let ended = db::transaction(async |_| {
         let done = db::table(RUNS)
             .filter(
