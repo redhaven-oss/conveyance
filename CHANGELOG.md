@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.7
+
+The changes since 0.5.6. Migrations: none.
+
+### Fixed
+
+- `forget_runs` during a `retry_rejected` of the same run leaves no rejected record without a run. It could on PostgreSQL, when the retry's batch began before the call and the age was shorter than the batch took, such as `Duration::ZERO`. An application that did both can look for rows of `conveyance_quarantine` whose `run_id` is in no row of `conveyance_runs`, and delete them.
+
+**All changes:** https://github.com/redhaven-oss/conveyance/compare/v0.5.6...v0.5.7
+
 ## 0.5.6
 
 The changes since 0.5.5. Migrations: none.

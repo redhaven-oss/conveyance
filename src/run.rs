@@ -663,7 +663,8 @@ pub async fn prune_quarantine<F: Feed>(older_than: Duration) -> laravel::Result<
 /// until it ends. [`cancel`] one that no call will resume.
 ///
 /// The run's row goes last, after deletes of at most 500 records each. So a call that stops leaves
-/// the run for the next call.
+/// the run for the next call. With the row go the records that a [`retry_rejected`] at the same time
+/// rejected again.
 ///
 /// # Errors
 ///
@@ -682,10 +683,20 @@ pub async fn forget_runs<F: Feed>(older_than: Duration) -> laravel::Result<u64> 
         for table in [STAGING, QUARANTINE] {
             empty(table, || of_the_records(&tenant, id)).await?;
         }
-        forgotten += db::table(RUNS)
-            .filter(of_the_run::<F>(&tenant, id) & col("updated_at").le(before))
-            .delete()
-            .await?;
+        forgotten += db::transaction(async |_| {
+            let run = db::table(RUNS)
+                .filter(of_the_run::<F>(&tenant, id) & col("updated_at").le(before))
+                .delete()
+                .await?;
+            if run > 0 {
+                db::table(QUARANTINE)
+                    .filter(of_the_records(&tenant, id))
+                    .delete()
+                    .await?;
+            }
+            Ok(run)
+        })
+        .await?;
     }
     Ok(forgotten)
 }
