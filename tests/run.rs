@@ -11,9 +11,10 @@ use laravel::http::client::{self, Request};
 use laravel::time::SignedDuration;
 use laravel::validation::InvalidInput;
 use redhaven_conveyance::{
-    Batch, Cancelled, Csv, Error, Feed, Mapped, MissingColumns, OtherVersion, Parquet, Record,
-    Records, RunsPage, RunsQuery, Source, State, Superseded, TooManyRejected, Xlsx, cancel,
-    forget_runs, forget_tenant, prune, prune_quarantine, resume, run, start, status,
+    Batch, Cancelled, Csv, Error, Feed, Mapped, MissingColumns, NotDone, OtherVersion, Parquet,
+    Record, Records, RunsPage, RunsQuery, Source, State, Superseded, TooManyRejected, Xlsx, cancel,
+    forget_runs, forget_tenant, prune, prune_quarantine, rejected, resume, retry_rejected, run,
+    start, status,
 };
 
 #[laravel::test(app = common::create)]
@@ -3821,5 +3822,352 @@ async fn a_run_that_rejects_more_than_its_feed_tolerates_stops_until_it_does() -
     assert_eq!(customers().await?, expected_customers(""));
     let done = resume(&strict, id).await?;
     assert_eq!(done.rejected, 3, "a done run asks nothing");
+    Ok(())
+}
+
+/// The customers of `ImportCustomers`, once their feed was mended: it takes the email of `C-3` and
+/// the seats of `C-5`, and still rejects the seats of `C-4`. Its batch check rejects `taken`.
+struct MendedCustomers {
+    batch: usize,
+    taken: &'static str,
+}
+
+impl MendedCustomers {
+    fn in_batches_of(batch: usize) -> Self {
+        Self { batch, taken: "" }
+    }
+}
+
+impl Feed for MendedCustomers {
+    const NAME: &'static str = "customers";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        panic!("a retry reads no source")
+    }
+
+    fn input(&self, record: &Record) -> serde_json::Value {
+        let mut record = record.clone();
+        if record.get("Email") == Some("not an email") {
+            record = record.with("Email", "edsger@example.com");
+        }
+        if record.get("Seats") == Some("0") {
+            record = record.with("Seats", "1");
+        }
+        ImportCustomers::of(CUSTOMERS).input(&record)
+    }
+
+    async fn check_batch(
+        &self,
+        rows: Vec<CustomerInput>,
+        batch: &Batch,
+    ) -> laravel::Result<Vec<Result<CustomerInput, laravel::validation::InvalidInput>>> {
+        assert!(batch.first() >= 3, "the first records were valid");
+        let taken = || laravel::validation::InvalidInput::new().with("external_id", "is taken");
+        std::future::ready(Ok(rows
+            .into_iter()
+            .map(|row| {
+                if row.external_id == self.taken {
+                    Err(taken())
+                } else {
+                    Ok(row)
+                }
+            })
+            .collect()))
+        .await
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await
+    }
+
+    fn batch_size(&self) -> usize {
+        self.batch
+    }
+}
+
+/// The customers after a retry by `MendedCustomers`.
+fn mended_customers(tenant: &str) -> Vec<(String, String, String, i64)> {
+    vec![
+        customer(tenant, "C-1", "ada@analytical.example", 14),
+        customer(tenant, "C-2", "grace@example.com", 3),
+        customer(tenant, "C-3", "edsger@example.com", 4),
+        customer(tenant, "C-5", "ken@example.com", 1),
+    ]
+}
+
+/// The number and the names of the fields with errors, of each record in the run's quarantine.
+async fn rejected_fields(run: laravel::str::Uuid) -> laravel::Result<Vec<(u64, Vec<String>)>> {
+    let rows = rejected::<ImportCustomers>(run, 0).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let fields = row.errors.as_object().unwrap().keys().cloned().collect();
+            (row.number, fields)
+        })
+        .collect())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_retry_writes_the_records_that_the_mended_feed_takes() -> laravel::Result<()> {
+    for batch in [1, 2, 500] {
+        let tenant_id = format!("batch-{batch}");
+        let feed = MendedCustomers::in_batches_of(batch);
+        within(tenant(&tenant_id), async {
+            let before = run(&ImportCustomers::of(CUSTOMERS)).await?;
+
+            let report = retry_rejected(&feed, before.run).await?;
+
+            assert_eq!(counts(&report), (6, 5, 1), "batches of {batch}");
+            assert_eq!(report.attempts, before.attempts);
+            assert_eq!(
+                rejected_fields(before.run).await?,
+                [(4, vec!["record".to_owned()])]
+            );
+            let status = status::<ImportCustomers>(before.run).await?.unwrap();
+            assert_eq!((status.state, &status.report), (State::Done, &report));
+            assert_eq!(retry_rejected(&feed, before.run).await?, report);
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+    let expected: Vec<_> = ["batch-1", "batch-2", "batch-500"]
+        .into_iter()
+        .flat_map(mended_customers)
+        .collect();
+    assert_eq!(customers().await?, expected);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_record_that_a_retry_rejects_stays_with_its_new_errors() -> laravel::Result<()> {
+    let id = run(&ImportCustomers::of(CUSTOMERS)).await?.run;
+    let feed = MendedCustomers {
+        batch: 500,
+        taken: "C-3",
+    };
+
+    let report = retry_rejected(&feed, id).await?;
+
+    assert_eq!(counts(&report), (6, 4, 2));
+    let rows = rejected::<ImportCustomers>(id, 0).await?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].number, 3);
+    assert_eq!(rows[0].record.get("Email"), Some("not an email"));
+    assert_eq!(
+        rows[0].errors,
+        serde_json::json!({ "external_id": ["is taken"] })
+    );
+    assert_eq!(rows[1].number, 4);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn an_outage_at_any_statement_of_a_retry_leaves_whole_batches() -> laravel::Result<()> {
+    let feed = MendedCustomers::in_batches_of(1);
+    let mut stopped = 0;
+    for at in 0..60 {
+        let tenant_id = format!("at-{at:02}");
+        let id = within(tenant(&tenant_id), run(&ImportCustomers::of(CUSTOMERS)))
+            .await?
+            .run;
+
+        let outages = outage(at, true);
+        let first = within(tenant(&tenant_id), retry_rejected(&feed, id)).await;
+        outages.end();
+
+        let left = within(tenant(&tenant_id), async {
+            let status = status::<ImportCustomers>(id).await?.unwrap();
+            let left = rejected::<ImportCustomers>(id, 0).await?.len() as u64;
+            assert_eq!(status.state, State::Done);
+            assert_eq!(status.report.rejected, left, "an outage at {at}");
+            assert_eq!(status.report.written, 6 - left, "an outage at {at}");
+            Ok::<_, laravel::Error>(left)
+        })
+        .await?;
+        let wrote = customers().await?;
+        let wrote = wrote.iter().filter(|row| row.0 == tenant_id).count() as u64;
+        assert_eq!(wrote, 5 - left, "an outage at {at}");
+
+        let report = within(tenant(&tenant_id), retry_rejected(&feed, id)).await?;
+        assert_eq!(counts(&report), (6, 5, 1), "an outage at {at}");
+        match first {
+            Err(error) => {
+                assert!(error.is::<Outage>(), "{error}");
+                stopped += 1;
+            }
+            Ok(_) => break,
+        }
+    }
+    assert!((20..60).contains(&stopped), "{stopped} statements");
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn only_a_done_run_of_the_feed_and_tenant_retries_its_records() -> laravel::Result<()> {
+    let mended = MendedCustomers::in_batches_of(500);
+    let done = run(&ImportCustomers::of(CUSTOMERS)).await?.run;
+    let pending = start(&ImportCustomers::of(CUSTOMERS)).await?;
+    let cancelled = start(&ImportCustomers::of(CUSTOMERS)).await?;
+    cancel::<ImportCustomers>(cancelled).await?;
+
+    for run in [pending, cancelled] {
+        let error = retry_rejected(&mended, run).await.expect_err("not done");
+        assert_eq!(
+            error.downcast_ref::<NotDone>().expect("not done").feed,
+            "customers"
+        );
+    }
+    let unknown = [
+        retry_rejected(&SyncCustomers::of(CUSTOMERS), done)
+            .await
+            .err(),
+        within(tenant("acme"), retry_rejected(&mended, done))
+            .await
+            .err(),
+        rejected::<SyncCustomers>(done, 0).await.err(),
+        within(tenant("acme"), rejected::<ImportCustomers>(done, 0))
+            .await
+            .err(),
+    ];
+    for error in unknown {
+        let error = error.expect("no such run");
+        assert!(
+            matches!(conveyance(&error), Error::UnknownRun { .. }),
+            "{error}"
+        );
+    }
+    assert_eq!(rejected_fields(done).await?.len(), 3);
+    assert_eq!(customers().await?, expected_customers(""));
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_list_of_rejected_records_goes_on_after_a_number() -> laravel::Result<()> {
+    use std::fmt::Write as _;
+
+    let mut text = "Customer ID,Email,Name,Seats\n".to_owned();
+    for number in 1..=60 {
+        writeln!(text, "C-{number},no email,Ada,1").unwrap();
+    }
+    let id = run(&StrictCustomers::of(text, 60)).await?.run;
+
+    let list = async |after| -> laravel::Result<Vec<u64>> {
+        let rows = rejected::<StrictCustomers>(id, after).await?;
+        Ok(rows.iter().map(|row| row.number).collect())
+    };
+
+    assert_eq!(list(0).await?, (1..=50).collect::<Vec<_>>());
+    assert_eq!(list(50).await?, (51..=60).collect::<Vec<_>>());
+    assert_eq!(list(60).await?, [] as [u64; 0]);
+    Ok(())
+}
+
+/// The customers of `LatestCustomers`, mended. With `newer`, its write runs a newer run first.
+struct MendedLatest {
+    newer: bool,
+}
+
+impl Feed for MendedLatest {
+    const NAME: &'static str = "latest_customers";
+    const SUPERSEDES: bool = true;
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        panic!("a retry reads no source")
+    }
+
+    fn input(&self, record: &Record) -> serde_json::Value {
+        MendedCustomers::in_batches_of(1).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        if self.newer {
+            newer_run().await?;
+        }
+        SyncCustomers::of(CUSTOMERS).write(rows, batch).await
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_retry_of_an_older_run_writes_nothing_over_a_newer_one() -> laravel::Result<()> {
+    let older = run(&LatestCustomers::of(CUSTOMERS)).await?.run;
+    let before = synced().await?;
+
+    let during = MendedLatest { newer: true };
+    let error = retry_rejected(&during, older)
+        .await
+        .expect_err("a newer run");
+    assert!(error.is::<Superseded>(), "{error}");
+    assert_eq!(synced().await?, before, "the batch rolled back");
+
+    let mended = MendedLatest { newer: false };
+    start(&LatestCustomers::of(NEWER)).await?;
+    let report = retry_rejected(&mended, older).await?;
+    assert_eq!(counts(&report), (6, 5, 1), "no call resumed the newer run");
+
+    run(&LatestCustomers::of(NEWER)).await?;
+    let error = retry_rejected(&mended, older)
+        .await
+        .expect_err("a newer run");
+    assert!(error.is::<Superseded>(), "{error}");
+    assert_eq!(synced().await?, newer_customers());
+    Ok(())
+}
+
+/// The customers of `MendedCustomers`, in batches of one, whose write the database cancels.
+struct CancelledRetry(Cancels);
+
+impl Feed for CancelledRetry {
+    const NAME: &'static str = "customers";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        panic!("a retry reads no source")
+    }
+
+    fn input(&self, record: &Record) -> serde_json::Value {
+        MendedCustomers::in_batches_of(1).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        self.0.write(rows, batch).await
+    }
+
+    fn batch_size(&self) -> usize {
+        1
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_retry_that_the_database_cancels_tries_each_batch_ten_times() -> laravel::Result<()> {
+    let id = run(&ImportCustomers::of(CUSTOMERS)).await?.run;
+    let calls = |feed: &CancelledRetry| feed.0.calls.lock().unwrap().len();
+
+    let ten = CancelledRetry(Cancels::of(10, ErrorKind::Deadlock, None));
+    let _ = retry_rejected(&ten, id)
+        .await
+        .expect_err("the tenth cancel");
+    assert_eq!(calls(&ten), 10);
+
+    let other = CancelledRetry(Cancels::of(1, ErrorKind::CheckViolation, Some(3819)));
+    let _ = retry_rejected(&other, id).await.expect_err("no cancel");
+    assert_eq!(calls(&other), 1);
+
+    let inside = CancelledRetry(Cancels::of(1, ErrorKind::Deadlock, None));
+    let _ = Box::pin(db::transaction(async |_| retry_rejected(&inside, id).await))
+        .await
+        .expect_err("the caller's transaction is cancelled too");
+    assert_eq!(calls(&inside), 1);
+    assert_eq!(rejected_fields(id).await?.len(), 3);
+    assert_eq!(customers().await?, expected_customers(""));
+
+    let nine = CancelledRetry(Cancels::of(9, ErrorKind::Deadlock, None));
+    let report = retry_rejected(&nine, id).await?;
+    assert_eq!((counts(&report), calls(&nine)), ((6, 5, 1), 2 * 10));
+    assert_eq!(customers().await?, mended_customers(""));
     Ok(())
 }

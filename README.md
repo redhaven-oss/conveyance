@@ -374,6 +374,33 @@ The first `resume` of a run then marks each older run of the feed in its tenant 
 - Call `resume` outside a transaction. Inside one, the other runs don't see the take-over until it commits.
 - While a deploy goes on, a worker with Conveyance 0.5.0 or earlier doesn't know the state, and can resume a superseded run. Set `SUPERSEDES` once each worker has 0.5.1.
 
+## Retrying rejected records
+
+A record that its input or `check_batch` rejected is in the quarantine. `rejected` lists those of a run, with their errors, by pages of 50. Give it 0 first, then the number of the last record of the page before:
+
+```rust
+for row in redhaven_conveyance::rejected::<ImportCustomers>(run, 0).await? {
+    println!("{}: {:?} {}", row.number, row.record.get("Email"), row.errors);
+}
+```
+
+Once you mended what rejected them, such as a rule that was too strict or a customer that was missing, `retry_rejected` tries them again with the feed's code of now:
+
+```rust
+let report = redhaven_conveyance::retry_rejected(&feed, run).await?;
+println!("{} written, {} still rejected", report.written, report.rejected);
+```
+
+It reads the quarantine, and not the source, so the file can be gone. Each record goes through `input`, the input's rules, and `check_batch`. A valid one goes to `write`, with the ID of its run, and leaves the quarantine. Another one stays, with its errors of now. Each batch commits with the run's counts, so a retry that stops goes on at the next call, and two at the same time write each record once.
+
+**A retry writes last.** Its records are older than those that the run, or a later run, wrote. When a key is in the source twice, or in a later file, the retry writes the older values over the newer ones. When you still have the source, and it can have a key twice, start a new run instead.
+
+- Only a done run retries. Another one fails with `NotDone`: resume it to its end first. A run that `tolerates` stopped isn't done, so start a new run of its source.
+- For a feed with `SUPERSEDES`, only the newest run retries. An older one fails with `Superseded`, and writes nothing.
+- It calls no `after_batch`, `tolerates`, or `finish`, and emits no event.
+- The values of a record can't be changed. Map a wrong value in the feed's `input`, or mend the source and start a new run.
+- A `prune_quarantine` deletes the records, and nothing is left to retry.
+
 ## Cancelling a run
 
 `cancel::<F>(run)` ends a run for good, such as an import of the wrong file, or a failed run that no one will resume:
@@ -464,7 +491,7 @@ if let Some(next) = page.next {
 
 `next` is where the next page starts, and `None` on the last page. A run that starts between two pages moves no other run. A text that isn't the `next` of a page is a 422.
 
-The quarantine holds each record that the run rejected, with its errors, in `conveyance_quarantine`, as [the audit trail and the quarantine](#the-audit-trail-and-the-quarantine) says. Read it with a filter on `tenant_id` and `run_id`.
+The quarantine holds each record that the run rejected, with its errors, in `conveyance_quarantine`, as [the audit trail and the quarantine](#the-audit-trail-and-the-quarantine) says. `rejected::<F>(run, after)` [lists it](#retrying-rejected-records).
 
 Each `resume` is a `tracing` span, `conveyance.run`, with the run's `feed`, `run`, and `tenant`. At its end, the span has the run's `attempt`, `read`, `written`, `rejected`, and `status`: `done`, or `failed` with `otel.status_code` set to `error`. In it, the run emits an event for each committed batch, `conveyance.batch`, with the number of its first record and its counts; one for each record that went to the quarantine, `conveyance.quarantine`, at the `debug` level, with its number and the names of the fields with errors; one for the end of the run, `conveyance.done`; and one when the call goes on after a failed attempt, `conveyance.retry`, or after an attempt that never ended the run, as in a crash, `conveyance.resume`. When the database cancels a transaction of the run, as in a deadlock, and the run does it again, it emits `conveyance.cancelled`, with the checkpoint and the number of the retry. A batch that ran twice still has one `conveyance.batch`. An `after_batch` that fails is `conveyance.after_batch_failed`, at the `warn` level, with the feed, the run, the tenant, and the number of the batch's first record. No span or event holds a value of a record or an error's message, since both can quote tenant data. The doc of `resume` lists each field.
 
