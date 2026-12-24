@@ -1,9 +1,28 @@
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
+
+use encoding_rs::{Encoding, UTF_8};
+
+#[derive(Clone, Debug)]
+pub(crate) struct Format {
+    pub(crate) delimiter: u8,
+    pub(crate) encoding: Arc<str>,
+}
+
+impl Default for Format {
+    fn default() -> Self {
+        Self {
+            delimiter: b',',
+            encoding: "utf-8".into(),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Headers {
     pub(crate) names: Vec<String>,
     pub(crate) end: u64,
+    pub(crate) encoding: &'static Encoding,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -26,6 +45,7 @@ pub(crate) fn read<R: Read + Seek>(
     from: u64,
     limit: usize,
     known: Option<&Headers>,
+    format: &Format,
 ) -> Result<Page, Error> {
     let length = text
         .seek(SeekFrom::End(0))
@@ -37,45 +57,49 @@ pub(crate) fn read<R: Read + Seek>(
             length,
         });
     }
+    let mut builder = csv::ReaderBuilder::new();
+    builder.flexible(true).delimiter(format.delimiter);
     let (mut reader, headers, offset) = if let Some(known) = known.filter(|known| from >= known.end)
     {
         text.seek(SeekFrom::Start(from))
             .map_err(|error| unreadable(0, &error))?;
-        let reader = csv::ReaderBuilder::new()
-            .flexible(true)
-            .has_headers(false)
-            .from_reader(text);
+        let reader = builder.has_headers(false).from_reader(text);
         (reader, known.clone(), from)
     } else {
+        let encoding = encoding_of(&mut text, &format.encoding)?;
         text.rewind().map_err(|error| unreadable(0, &error))?;
-        let mut reader = csv::ReaderBuilder::new()
-            .flexible(true)
-            .has_headers(true)
-            .from_reader(text);
+        let mut reader = builder.has_headers(true).from_reader(text);
         let names = reader
-            .headers()
-            .map_err(|error| unreadable(1, &error))?
-            .iter()
-            .map(str::to_owned)
-            .collect();
+            .byte_headers()
+            .map_err(|error| unreadable(1, &error))?;
+        let names = decoded(names, encoding, 1)?;
         let mut start = reader.position().clone();
         let end = start.byte();
         start.set_byte(from.max(end));
         reader.seek(start).map_err(|error| unreadable(0, &error))?;
-        (reader, Headers { names, end }, 0)
+        (
+            reader,
+            Headers {
+                names,
+                end,
+                encoding,
+            },
+            0,
+        )
     };
 
     let mut records = Vec::new();
-    let mut record = csv::StringRecord::new();
+    let mut record = csv::ByteRecord::new();
     let mut next = offset + reader.position().byte();
     while records.len() < limit {
         let more = reader
-            .read_record(&mut record)
+            .read_byte_record(&mut record)
             .map_err(|error| parse_error(&error))?;
         if !more {
             break;
         }
-        records.push(record.iter().map(str::to_owned).collect());
+        let line = record.position().map_or(0, csv::Position::line);
+        records.push(decoded(&record, headers.encoding, line)?);
         next = offset + reader.position().byte();
     }
     let end = next >= length || !has_more(&mut reader)?;
@@ -87,6 +111,51 @@ pub(crate) fn read<R: Read + Seek>(
         end,
         length,
     })
+}
+
+fn encoding_of<R: Read + Seek>(text: &mut R, name: &str) -> Result<&'static Encoding, Error> {
+    let named = Encoding::for_label(name.as_bytes());
+    if named == Some(UTF_8) {
+        return Ok(UTF_8);
+    }
+    let named = named
+        .filter(|encoding| encoding.is_single_byte())
+        .ok_or_else(|| {
+            unreadable(
+                0,
+                &format!(
+                    "a `Csv` can't read the encoding `{name}`; name one with one byte for each \
+                     character, such as `windows-1252`, or save the file as UTF-8"
+                ),
+            )
+        })?;
+    let mut mark = Vec::new();
+    text.rewind()
+        .and_then(|()| text.by_ref().take(3).read_to_end(&mut mark))
+        .map_err(|error| unreadable(0, &error))?;
+    let marked = Encoding::for_bom(&mark).is_some_and(|(marked, _)| marked == UTF_8);
+    Ok(if marked { UTF_8 } else { named })
+}
+
+fn decoded(
+    record: &csv::ByteRecord,
+    encoding: &'static Encoding,
+    line: u64,
+) -> Result<Vec<String>, Error> {
+    let text = |value| encoding.decode_without_bom_handling_and_without_replacement(value);
+    record
+        .iter()
+        .map(|value| text(value).map(std::borrow::Cow::into_owned))
+        .collect::<Option<_>>()
+        .ok_or_else(|| {
+            unreadable(
+                line,
+                &format!(
+                    "a value isn't {}; name the file's encoding with `Csv::encoding`",
+                    encoding.name()
+                ),
+            )
+        })
 }
 
 fn has_more<R: Read>(reader: &mut csv::Reader<R>) -> Result<bool, Error> {
@@ -113,6 +182,22 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    fn read<R: Read + Seek>(
+        text: R,
+        from: u64,
+        limit: usize,
+        known: Option<&Headers>,
+    ) -> Result<Page, Error> {
+        super::read(text, from, limit, known, &Format::default())
+    }
+
+    fn format(delimiter: u8, encoding: &str) -> Format {
+        Format {
+            delimiter,
+            encoding: encoding.into(),
+        }
+    }
 
     const TEXT: &str = "id,name\n1,Ada\n2,\"Grace, Rear Admiral\"\n3,Edsger\n";
 
@@ -164,6 +249,7 @@ mod tests {
         let known = Headers {
             names: vec!["other".into()],
             end: 8,
+            encoding: UTF_8,
         };
 
         let page = read(Cursor::new(TEXT), 0, 1, Some(&known)).unwrap();
@@ -240,5 +326,91 @@ mod tests {
             matches!(error, Error::Unreadable { line: 3, .. }),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn each_page_of_a_text_has_its_delimiter_and_its_encoding() {
+        let text = b"id;pr\xe9nom\n1;Ren\xe9e, Anne\n2;\"a;b\"\n3;12 \x80\n";
+        let format = format(b';', "windows-1252");
+
+        for limit in 1..=4 {
+            let mut records = Vec::new();
+            let mut from = 0;
+            let mut known = None;
+            loop {
+                let fresh = super::read(Cursor::new(text), from, limit, None, &format).unwrap();
+                let page =
+                    super::read(Cursor::new(text), from, limit, known.as_ref(), &format).unwrap();
+                assert_eq!(page, fresh, "a page of {limit} from {from}");
+                assert_eq!(page.headers.names, ["id", "prénom"]);
+                records.extend(page.records);
+                if page.end {
+                    break;
+                }
+                from = page.next;
+                known = Some(page.headers);
+            }
+            assert_eq!(
+                records,
+                [["1", "Renée, Anne"], ["2", "a;b"], ["3", "12 €"]],
+                "a page of {limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_text_with_the_mark_of_utf_8_is_utf_8_whatever_its_encoding() {
+        let format = format(b',', "windows-1252");
+
+        let page = super::read(
+            Cursor::new("\u{feff}id,name\n1,Renée\n"),
+            0,
+            5,
+            None,
+            &format,
+        )
+        .unwrap();
+
+        assert_eq!(page.headers.names, ["id", "name"]);
+        assert_eq!(page.records, [["1", "Renée"]]);
+    }
+
+    #[test]
+    fn a_byte_that_the_encoding_lacks_names_its_line_and_the_encoding() {
+        for (encoding, text) in [
+            ("utf-8", &b"id,name\n1,Ada\n2,\xe9\n"[..]),
+            ("windows-1253", b"id,name\n1,Ada\n2,\xaa\n"),
+        ] {
+            let error =
+                super::read(Cursor::new(text), 0, 5, None, &format(b',', encoding)).unwrap_err();
+
+            let Error::Unreadable { line: 3, message } = error else {
+                panic!("{error:?}");
+            };
+            assert!(
+                message
+                    .to_lowercase()
+                    .starts_with(&format!("a value isn't {encoding};")),
+                "{message}"
+            );
+        }
+        let error = read(Cursor::new(b"id,\xe9\n1,Ada\n"), 0, 5, None).unwrap_err();
+        assert!(
+            matches!(error, Error::Unreadable { line: 1, .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_encoding_that_is_unknown_or_has_longer_characters_is_refused() {
+        for encoding in ["latin-9000", "utf-16le", "shift_jis"] {
+            let error =
+                super::read(Cursor::new(TEXT), 0, 5, None, &format(b',', encoding)).unwrap_err();
+
+            let Error::Unreadable { line: 0, message } = error else {
+                panic!("{error:?}");
+            };
+            assert!(message.contains(&format!("`{encoding}`")), "{message}");
+        }
     }
 }

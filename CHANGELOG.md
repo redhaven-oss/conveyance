@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.3
+
+The changes since 0.5.2. Migrations: none.
+
+### New
+
+- `Csv::delimiter` names the byte between two values, such as `b';'` in an export of Excel in much of Europe, or `b'\t'`.
+- `Csv::encoding` names the encoding of a file that isn't UTF-8, such as `windows-1252` or `windows-1250`. It is one with a byte for each character. A file with the byte order mark of UTF-8 is still read as UTF-8.
+- The error of a CSV value that isn't UTF-8 names `Csv::encoding`. Name the encoding in the feed, then resume the run.
+
+**All changes:** https://github.com/redhaven-oss/conveyance/compare/v0.5.2...v0.5.3
+
 ## 0.5.2
 
 The changes since 0.5.1. Migrations: none.
