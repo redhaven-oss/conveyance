@@ -16,7 +16,8 @@ use common::{
 };
 use laravel::db::{self, Driver, ErrorKind, col, values};
 use redhaven_conveyance::{
-    Batch, Csv, Error, Feed, Record, Records, Report, Source, forget_tenant, resume, run, start,
+    Batch, Csv, Error, Feed, Record, Records, Report, Source, forget_tenant, resume,
+    retry_rejected, run, start,
 };
 use serde_json::Value;
 use tokio::sync::{Barrier, Notify};
@@ -461,6 +462,54 @@ async fn of_many_runs_at_once_the_newest_one_leaves_its_rows() {
             let mut expected = last_emails(60);
             expected.sort();
             assert_eq!(emails, expected);
+            Ok(())
+        })
+        .await;
+}
+
+/// The feed of `ImportCustomers`, mended: it gives each invalid email a valid one.
+struct Mended;
+
+impl Feed for Mended {
+    const NAME: &'static str = "customers";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        panic!("a retry reads no source")
+    }
+
+    fn input(&self, record: &Record) -> Value {
+        let mended = record.clone().with("Email", "mended@example.com");
+        ImportCustomers::of(CUSTOMERS).input(&mended)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await
+    }
+
+    fn batch_size(&self) -> usize {
+        3
+    }
+}
+
+#[laravel::test]
+async fn many_retries_of_one_run_write_each_rejected_record_once() {
+    let deployment = Deployment::new("retried");
+    deployment
+        .run(deployment.configure().create(), async || {
+            let id = run(&ImportCustomers::of(many(240))).await?.run;
+
+            let reports: Vec<laravel::Result<Report>> =
+                together((0..8).map(|_| async move { retry_rejected(&Mended, id).await })).await;
+
+            for report in reports {
+                assert_eq!(counts(&report?), (240, 240, 0));
+            }
+            assert_eq!(quarantine().await?, []);
+            let mended = customers().await?;
+            let mended = mended.iter().filter(|row| row.2 == "mended@example.com");
+            assert_eq!(mended.count(), 34);
             Ok(())
         })
         .await;

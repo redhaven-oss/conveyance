@@ -121,15 +121,15 @@ mod tenant;
 mod xlsx;
 
 pub use self::error::{
-    Cancelled, Error, MissingColumns, NoTenant, OtherVersion, Superseded, TooManyRejected,
+    Cancelled, Error, MissingColumns, NoTenant, NotDone, OtherVersion, Superseded, TooManyRejected,
 };
 pub use self::feed::{Batch, BatchCounts, Feed, Run};
 pub use self::input::Input;
 pub use self::record::Record;
 pub use self::route::{StatusRoute, show_runs, show_status};
 pub use self::run::{
-    Report, RunsPage, RunsQuery, State, Status, cancel, forget_runs, forget_tenant, prune,
-    prune_quarantine, resume, run, runs, start, status,
+    Rejected, Report, RunsPage, RunsQuery, State, Status, cancel, forget_runs, forget_tenant,
+    prune, prune_quarantine, rejected, resume, retry_rejected, run, runs, start, status,
 };
 pub use self::source::{
     Csv, Mapped, Parquet, Records, Rest, Sftp, SftpServer, Source, Table, Xlsx,

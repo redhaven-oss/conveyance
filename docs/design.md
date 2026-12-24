@@ -21,6 +21,7 @@ Conveyance 0.5 does:
 - End a run with the feed's `finish`, which can delete the rows that no batch of the run wrote.
 - Let a newer run of a feed take over from the older ones, with `Feed::SUPERSEDES`.
 - Stop a run of a bad source, with `Feed::REQUIRES` and `Feed::tolerates`.
+- List the rejected records of a run with `rejected`, and try them again with `retry_rejected`.
 - Cancel a run, with `cancel`.
 - Delete what old ended runs keep: the staging with `prune`, the quarantine with `prune_quarantine`, and the whole run with `forget_runs`.
 - Delete a tenant's runs on a connection that its tenancy package doesn't know, with `forget_tenant`.
@@ -77,6 +78,8 @@ Conveyance 0.5 doesn't:
 | `struct StatusRoute`, `show_status`, `show_runs` | `StatusRoute::<F>::at(prefix, middleware)` is a service provider that registers `GET {prefix}/runs/{run}` and `GET {prefix}/runs` in the `api` group, behind the application's middleware. It is off until the application adds it. `show_status::<F>` is the controller of one run: the JSON of `status`, or a 404. `show_runs::<F>` is the controller of the list: the JSON of `runs`, or a 422 for a query that it can't read. The JSON of a `Status` leaves its error out. |
 | `prune`, `Feed::KEEPS_STAGING` | `prune` deletes the staged records of the feed's ended runs, which are done, superseded, or cancelled, in the work's tenant, past an age, a batch at a time. A feed whose `KEEPS_STAGING` is `false` has the resume that ends a run delete its staging. |
 | `prune_quarantine`, `forget_runs` | `prune_quarantine` deletes the rejected records of the feed's ended runs in the work's tenant, past an age, and `forget_runs` deletes the runs whole. The two are apart, since the counts of a run are no personal data, and an application can keep them longer. `forget_runs` deletes a run's row last, so a call that stops leaves the run to the next one. For a feed with `SUPERSEDES`, it first marks the older runs of the newest one: the newest run's row is what tells an older run that it is superseded. |
+| `rejected`, `struct Rejected` | The records in the quarantine of a run, with their errors, 50 at a time, after a record's number. It has no JSON of its own, since it holds tenant data: the application chooses what its page shows. |
+| `retry_rejected`, `struct NotDone` | Tries the rejected records of a done run again, with the feed's code of now. Only a done run, since no worker moves its counts any more. A batch locks the run's row, then the records that it read. When one is gone, another retry took it, and the batch is read again. Then it deletes the records, writes the valid ones, and inserts the others anew, in one transaction. For a feed with `SUPERSEDES`, the last statement checks that the run is still the newest: a newer run that a call resumed before it rolls the batch back, and one that comes after it writes over the batch. |
 | `cancel`, `struct Cancelled` | `cancel` marks a run that didn't end as `cancelled`, and returns its `Status`. The mark waits for a step in progress and stops the next one, as that of `SUPERSEDES` does. It undoes nothing, since Conveyance doesn't know what `write` wrote. A `resume` of the run returns `Cancelled`. |
 | `forget_tenant`, `struct NoTenant` | `forget_tenant` deletes each run, staged record, and quarantined record of the work's tenant on the work's connection, for a tenant whose runs are on a connection that its tenancy package doesn't know. It deletes the runs first: that waits for a step in progress, and stops the next one. Then it deletes the records, a batch at a time. Work in no tenant is `NoTenant`, before any SQL. |
 | `Feed::key` | The key of a valid input. Of the rows of a batch with one key, `write` gets only the last. |
@@ -124,7 +127,7 @@ Conveyance holds tenant data. It never depends on a tenancy package. It depends 
 
 Conveyance uses three items of `redhaven-tenant-contract`:
 
-1. `current()` before any SQL. `start`, `resume`, `cancel`, `prune`, `prune_quarantine`, and `forget_runs` read it first, in `src/tenant.rs`, and find the run's tenant from it and from the feed's `CENTRAL`. The crate docs give the whole rule. `forget_tenant` reads it first too, and takes a tenant alone. Work outside a tenant is `Error::Outside`, so a queued job that lost its tenant fails before it writes.
+1. `current()` before any SQL. `start`, `resume`, `cancel`, `rejected`, `retry_rejected`, `prune`, `prune_quarantine`, and `forget_runs` read it first, in `src/tenant.rs`, and find the run's tenant from it and from the feed's `CENTRAL`. The crate docs give the whole rule. `forget_tenant` reads it first too, and takes a tenant alone. Work outside a tenant is `Error::Outside`, so a queued job that lost its tenant fails before it writes.
 2. `tenancy()`, to know whether the program has a tenancy package. Without one, the tenants' work is the work of no tenant.
 3. `tenant_table!`, for each of the three tables, with the column `tenant_id`. So the tenancy package deletes a tenant's runs, staging, and quarantine with the tenant.
 

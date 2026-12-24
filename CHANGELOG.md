@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.5
+
+The changes since 0.5.4. Migrations: none.
+
+### New
+
+- `rejected` lists the rejected records of a run, with their errors, 50 at a time.
+- `retry_rejected` tries the rejected records of a done run again, with the feed's code of now. A valid one is written, and leaves the quarantine. Another one stays, with its new errors. The run's counts change with them.
+
+A retry writes its records last, though they are older. When a source can have a key twice, start a new run instead, as the README says.
+
+**All changes:** https://github.com/redhaven-oss/conveyance/compare/v0.5.4...v0.5.5
+
 ## 0.5.4
 
 The changes since 0.5.3. Migrations: none.

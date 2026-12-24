@@ -98,6 +98,20 @@ pub struct TooManyRejected {
     pub read: u64,
 }
 
+/// A [`retry_rejected`](crate::retry_rejected) refused a run that isn't done.
+///
+/// It reaches the caller in a [`laravel::Error`], as each [`Error`] does.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "a run of the feed `{feed}` isn't done, and only a done run retries its rejected records; \
+     resume the run to its end first, or start a new run when this one can't go on"
+)]
+#[non_exhaustive]
+pub struct NotDone {
+    /// The feed's stored name.
+    pub feed: &'static str,
+}
+
 /// Why Conveyance stopped some work.
 ///
 /// Each error reaches the caller in a [`laravel::Error`], so `?` returns it from a handler or a

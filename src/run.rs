@@ -9,7 +9,9 @@ use serde_json::Value;
 use tracing::Span;
 use tracing::field::Empty;
 
-use crate::error::{Cancelled, Error, MissingColumns, OtherVersion, Superseded, TooManyRejected};
+use crate::error::{
+    Cancelled, Error, MissingColumns, NotDone, OtherVersion, Superseded, TooManyRejected,
+};
 use crate::feed::{Batch, BatchCounts, Feed, Run};
 use crate::input::{self, Checked, InvalidInput};
 use crate::record::Record;
@@ -207,7 +209,7 @@ pub struct Status {
     #[serde(rename = "status")]
     pub state: State,
     /// The counts of the run's committed batches. A run that is done has the counts of the
-    /// report that [`resume`] returned.
+    /// report that [`resume`] returned, until a [`retry_rejected`] changes them.
     #[serde(flatten)]
     pub report: Report,
     /// The error of the last attempt that failed, or `None`. A run that is done has none.
@@ -300,6 +302,21 @@ pub struct RunsPage {
     /// Where the next page starts, for [`RunsQuery::after`], or `None` on the last page. Its text
     /// needs no escape in a URL, and its form can change.
     pub next: Option<String>,
+}
+
+/// A record in the quarantine of a run, from [`rejected`].
+///
+/// It holds the values of the source, which are tenant data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Rejected {
+    /// The number of the record in its source, from 1.
+    pub number: u64,
+    /// The record, as the run staged it.
+    pub record: Record,
+    /// The errors, as a JSON object: the messages of each field in an array, by the field's name,
+    /// such as `{"email": ["The email field must be a valid email address."]}`.
+    pub errors: Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -598,8 +615,11 @@ pub async fn cancel<F: Feed>(id: Uuid) -> laravel::Result<Status> {
 /// error. A prune that stops keeps what it deleted, and the next prune goes on.
 pub async fn prune<F: Feed>(feed: &F, older_than: Duration) -> laravel::Result<u64> {
     let tenant = check::<F>()?;
+    let Some(before) = time_before(older_than) else {
+        return Ok(0);
+    };
     let mut deleted = 0;
-    for (id, fetched) in ended_runs::<F>(&tenant, older_than, Some(STAGING)).await? {
+    for (id, fetched) in ended_runs::<F>(&tenant, before, Some(STAGING)).await? {
         deleted += unstage(&tenant, id, count_of(fetched), feed.batch_size()).await?;
     }
     Ok(deleted)
@@ -609,7 +629,7 @@ pub async fn prune<F: Feed>(feed: &F, older_than: Duration) -> laravel::Result<u
 /// `older_than` ago, and returns how many records it deleted.
 ///
 /// A record in the quarantine holds the values of its source, such as the email of a customer. So
-/// delete it once no one needs to mend it. A run ended when it is done, superseded, or cancelled.
+/// delete it once no one needs to mend it, or to [retry](retry_rejected) it. A run ended when it is done, superseded, or cancelled.
 /// Its row stays, with its counts, and so does its staging, which can hold the same record: that
 /// is what [`prune`] deletes. A run that failed keeps its quarantine until it ends, so [`cancel`]
 /// one that no call will resume.
@@ -622,8 +642,11 @@ pub async fn prune<F: Feed>(feed: &F, older_than: Duration) -> laravel::Result<u
 /// error. A call that stops keeps what it deleted, and the next call goes on.
 pub async fn prune_quarantine<F: Feed>(older_than: Duration) -> laravel::Result<u64> {
     let tenant = check::<F>()?;
+    let Some(before) = time_before(older_than) else {
+        return Ok(0);
+    };
     let mut deleted = 0;
-    for (id, _) in ended_runs::<F>(&tenant, older_than, Some(QUARANTINE)).await? {
+    for (id, _) in ended_runs::<F>(&tenant, before, Some(QUARANTINE)).await? {
         deleted += empty(QUARANTINE, || of_the_records(&tenant, id)).await?;
     }
     Ok(deleted)
@@ -651,27 +674,31 @@ pub async fn forget_runs<F: Feed>(older_than: Duration) -> laravel::Result<u64> 
     if F::SUPERSEDES {
         supersede::<F>(&tenant).await?;
     }
+    let Some(before) = time_before(older_than) else {
+        return Ok(0);
+    };
     let mut forgotten = 0;
-    for (id, _) in ended_runs::<F>(&tenant, older_than, None).await? {
+    for (id, _) in ended_runs::<F>(&tenant, before, None).await? {
         for table in [STAGING, QUARANTINE] {
             empty(table, || of_the_records(&tenant, id)).await?;
         }
         forgotten += db::table(RUNS)
-            .filter(of_the_run::<F>(&tenant, id))
+            .filter(of_the_run::<F>(&tenant, id) & col("updated_at").le(before))
             .delete()
             .await?;
     }
     Ok(forgotten)
 }
 
+fn time_before(age: Duration) -> Option<Timestamp> {
+    laravel::now().timestamp().checked_sub(age).ok()
+}
+
 async fn ended_runs<F: Feed>(
     tenant: &Tenant,
-    age: Duration,
+    before: Timestamp,
     with_records_in: Option<&'static str>,
 ) -> laravel::Result<Vec<(Uuid, i64)>> {
-    let Ok(before) = laravel::now().timestamp().checked_sub(age) else {
-        return Ok(Vec::new());
-    };
     let with_records = with_records_in.map(|table| {
         let runs = db::table(table)
             .select(["run_id"])
@@ -903,6 +930,212 @@ pub async fn runs<F: Feed>(query: RunsQuery) -> laravel::Result<RunsPage> {
     Ok(RunsPage { runs, next })
 }
 
+/// Lists the records in the quarantine of the run `id` of the feed `F` in the work's tenant, in the
+/// order of their numbers: the first 50 whose number is above `after`.
+///
+/// Start with an `after` of 0, then give it the number of the last record of the page before, until
+/// a page is empty. It writes nothing, and takes no lock. The run can be in any state.
+///
+/// ```no_run
+/// # use redhaven_conveyance::{Batch, Csv, Feed};
+/// # #[laravel::input]
+/// # struct CustomerInput { email: String }
+/// # struct ImportCustomers;
+/// # impl Feed for ImportCustomers {
+/// #     const NAME: &'static str = "customers";
+/// #     type Source = Csv;
+/// #     type Input = CustomerInput;
+/// #     fn source(&self) -> Csv { Csv::text("") }
+/// #     async fn write(&self, _: Vec<CustomerInput>, _: &Batch) -> laravel::Result<()> { Ok(()) }
+/// # }
+/// use redhaven_conveyance::rejected;
+///
+/// # async fn show(run: laravel::str::Uuid) -> laravel::Result<()> {
+/// for row in rejected::<ImportCustomers>(run, 0).await? {
+///     println!("{}: {:?} {}", row.number, row.record.get("Email"), row.errors);
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// [`Error::UnknownRun`], [`Error::InvalidName`], an error of the tenant, such as
+/// [`Error::Outside`], or the database's error.
+pub async fn rejected<F: Feed>(id: Uuid, after: u64) -> laravel::Result<Vec<Rejected>> {
+    let tenant = check::<F>()?;
+    known::<F>(id).await?;
+    let rows: Vec<(i64, Value, Value)> = db::table(QUARANTINE)
+        .select(["number", "record", "errors"])
+        .filter(of_the_records(&tenant, id) & col("number").gt(signed(after)))
+        .order_by("number")
+        .limit(count(PAGE))
+        .use_write_connection()
+        .get()
+        .await?;
+    let rejected = |(number, stored, errors)| Rejected {
+        number: count_of(number),
+        record: record_of(&stored),
+        errors,
+    };
+    Ok(rows.into_iter().map(rejected).collect())
+}
+
+/// Tries the rejected records of the done run `id` once more, with the code of `feed` as it is now,
+/// and returns the run's report with its new counts.
+///
+/// Call it after you mended what rejected them, such as a rule of the feed's input. It reads the
+/// quarantine and not the source, a [`batch_size`](Feed::batch_size) of records at a time, in the
+/// order of their numbers. Each record goes through [`Feed::input`], the input's rules, and
+/// [`Feed::check_batch`]. A valid one goes to [`Feed::write`] with the ID of its run, and leaves the
+/// quarantine. Another one stays there, with its errors of now.
+///
+/// Each batch commits on its own, with the run's counts. So a call that stops keeps what it did, and
+/// the next call goes on. Two calls at the same time write each record once.
+///
+/// # A retry writes last
+///
+/// The record of a retry is older than each record that the run, or a later run, wrote. So when a
+/// key is in the source twice, or in a later file, the retry writes the older values over the newer
+/// ones. When you still have the source, and it can have a key twice, start a new run instead.
+///
+/// For a feed that [`SUPERSEDES`](Feed::SUPERSEDES), only the newest run retries. An older one
+/// returns [`Superseded`], and writes nothing.
+///
+/// # What it leaves out
+///
+/// It calls no [`after_batch`](Feed::after_batch), [`tolerates`](Feed::tolerates), or
+/// [`finish`](Feed::finish), emits no event, and ignores the feed's [`VERSION`](Feed::VERSION).
+///
+/// # Errors
+///
+/// [`NotDone`] when the run isn't done, [`Superseded`], [`Error::UnknownRun`],
+/// [`Error::InvalidName`], an error of the tenant, such as [`Error::Outside`], the error of the
+/// feed's `check_batch` or `write`, or the database's error. The run stays done in each case.
+pub async fn retry_rejected<F: Feed>(feed: &F, id: Uuid) -> laravel::Result<Report> {
+    let tenant = check::<F>()?;
+    let mut after = 0;
+    let mut retries = 0;
+    loop {
+        let found = known::<F>(id).await?;
+        if found.state != State::Done {
+            return Err(NotDone { feed: F::NAME }.into());
+        }
+        refuse_older::<F>(&tenant, id).await?;
+        match retry_batch(feed, &tenant, id, after).await {
+            Ok(Some(last)) => {
+                after = last;
+                retries = 0;
+            }
+            Ok(None) => return Ok(found.report),
+            Err(error) if retries < RETRIES && cancelled(&error) && !db::in_transaction()? => {
+                retries += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn retry_batch<F: Feed>(
+    feed: &F,
+    tenant: &Tenant,
+    id: Uuid,
+    after: i64,
+) -> laravel::Result<Option<i64>> {
+    let held: Vec<(Uuid, i64, Value)> = db::table(QUARANTINE)
+        .select(["id", "number", "record"])
+        .filter(of_the_records(tenant, id) & col("number").gt(after))
+        .order_by("number")
+        .limit(count(feed.batch_size().max(1)))
+        .use_write_connection()
+        .get()
+        .await?;
+    let (Some(first), Some(last)) = (held.first(), held.last()) else {
+        return Ok(None);
+    };
+    let batch = Batch::of(tenant.id(), id, count_of(first.1));
+    let last = last.1;
+    let ids: Vec<Uuid> = held.iter().map(|(id, _, _)| *id).collect();
+    let mut valid = Vec::new();
+    let mut rows = Vec::new();
+    let mut rejected = Vec::new();
+    for (_, number, stored) in held {
+        match input::check::<F::Input>(feed.input(&record_of(&stored))).await? {
+            Checked::Accepted(row) => {
+                valid.push((number, stored));
+                rows.push(row);
+            }
+            Checked::Rejected(errors) => rejected.push((number, stored, errors)),
+        }
+    }
+    let retried = db::transaction(async |_| {
+        let done = db::table(RUNS)
+            .filter(of_the_run::<F>(tenant, id) & col("status").eq("done"))
+            .update(values! { updated_at: laravel::now().timestamp() })
+            .await?;
+        let locked: Vec<(Uuid,)> = db::table(QUARANTINE)
+            .select(["id"])
+            .filter(of_the_records(tenant, id) & col("id").is_in(ids.clone()))
+            .lock_for_update()
+            .get()
+            .await?;
+        if done == 0 || locked.len() < ids.len() {
+            return Ok(false);
+        }
+        db::table(QUARANTINE)
+            .filter(of_the_records(tenant, id) & col("id").is_in(ids))
+            .delete()
+            .await?;
+        let results = if rows.is_empty() {
+            Vec::new()
+        } else {
+            Box::pin(feed.check_batch(rows, &batch)).await?
+        };
+        let (accepted, unchecked) = sorted::<F>(valid, results)?;
+        rejected.extend(unchecked);
+        if !rejected.is_empty() {
+            db::table(QUARANTINE)
+                .insert(quarantined::<F>(tenant, id, rejected))
+                .await?;
+        }
+        if !accepted.is_empty() {
+            let written = signed(count(accepted.len()));
+            db::table(RUNS)
+                .filter(of_the_run::<F>(tenant, id))
+                .update(values! {
+                    written: col("written") + written,
+                    rejected: col("rejected") - written,
+                })
+                .await?;
+            feed.write(last_of_each_key(feed, accepted), &batch).await?;
+        }
+        refuse_older::<F>(tenant, id).await?;
+        Ok(true)
+    })
+    .await?;
+    Ok(Some(if retried { last } else { after }))
+}
+
+async fn refuse_older<F: Feed>(tenant: &Tenant, id: Uuid) -> laravel::Result<()> {
+    if !F::SUPERSEDES {
+        return Ok(());
+    }
+    let newest: Option<(Timestamp, Uuid)> = newest::<F>(tenant).lock_for_update().first().await?;
+    match newest {
+        Some((_, newest)) if newest != id => Err(Superseded { feed: F::NAME }.into()),
+        _ => Ok(()),
+    }
+}
+
+async fn known<F: Feed>(id: Uuid) -> laravel::Result<Status> {
+    let status = status::<F>(id).await?;
+    status.ok_or_else(|| Error::UnknownRun { feed: F::NAME }.into())
+}
+
+fn record_of(stored: &Value) -> Record {
+    Record::from_stored(stored).unwrap_or_else(|| Record::new([("record", stored.to_string())]))
+}
+
 fn in_state(state: State) -> db::Condition {
     match state {
         State::Pending => col("status").eq("pending"),
@@ -1082,19 +1315,24 @@ async fn claim<F: Feed>(tenant: &Tenant, id: Uuid) -> laravel::Result<Progress> 
     Ok(progress)
 }
 
-async fn supersede<F: Feed>(tenant: &Tenant) -> laravel::Result<()> {
-    let of_the_feed = || col(COLUMN).eq(tenant.as_str()) & col("feed").eq(F::NAME);
-    let newest: Option<(Timestamp, Uuid)> = db::table(RUNS)
+fn of_the_feed<F: Feed>(tenant: &Tenant) -> db::Condition {
+    col(COLUMN).eq(tenant.as_str()) & col("feed").eq(F::NAME)
+}
+
+fn newest<F: Feed>(tenant: &Tenant) -> db::Builder {
+    db::table(RUNS)
         .select(["started_at", "id"])
-        .filter(of_the_feed() & col("attempts").gt(0))
+        .filter(of_the_feed::<F>(tenant) & col("attempts").gt(0))
         .order_by(col("started_at").desc())
         .order_by(col("id").desc())
         .use_write_connection()
-        .first()
-        .await?;
+}
+
+async fn supersede<F: Feed>(tenant: &Tenant) -> laravel::Result<()> {
+    let newest: Option<(Timestamp, Uuid)> = newest::<F>(tenant).first().await?;
     if let Some((started, id)) = newest {
         db::table(RUNS)
-            .filter(of_the_feed() & goes_on() & older_than(started, id))
+            .filter(of_the_feed::<F>(tenant) & goes_on() & older_than(started, id))
             .update(values! {
                 status: "superseded",
                 updated_at: laravel::now().timestamp(),
@@ -1313,9 +1551,7 @@ async fn apply<F: Feed>(
     let mut last = progress.applied;
     for (number, stored) in staged {
         last = count_of(number);
-        let record = Record::from_stored(&stored)
-            .unwrap_or_else(|| Record::new([("record", stored.to_string())]));
-        match input::check::<F::Input>(feed.input(&record)).await? {
+        match input::check::<F::Input>(feed.input(&record_of(&stored))).await? {
             Checked::Accepted(row) => {
                 valid.push((number, stored));
                 rows.push(row);

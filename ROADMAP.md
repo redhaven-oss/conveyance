@@ -32,6 +32,7 @@ Three rules hold for each gap:
 | G-18 | The cleanup of the quarantine and of old runs. | Done. |
 | G-19 | A CSV with another delimiter or encoding. | Done. |
 | G-20 | A stop of a run on bad input. | Done, for a feed that asks for it. |
+| G-21 | A retry of the rejected records. | Done, for a done run. |
 
 G-12 to G-15 come from watching a run. They are in the order of their use, the most useful first.
 
@@ -180,3 +181,10 @@ Closed by the macro. What it can't do stays a limit of Conveyance.
 - **Done.** A feed's `REQUIRES` names the columns that its source must have, and a run without one stops with `MissingColumns` before it stages a record. A feed's `tolerates` gets the counts of the run, and stops it with `TooManyRejected` before its next batch or its `finish`. `tests/run.rs` stops a run for each, resumes it with a source or a feed that is mended, and checks that no `finish` ran.
 - **Stays.** The defaults, which stop nothing. The rows that the run wrote before it stopped. An empty source: `finish` checks `Run::read`, as the docs' example does.
 - **Was done when.** A run of a file with a renamed column writes and rejects nothing, and a run that rejects more than its feed tolerates never calls `finish`.
+
+### G-21: A retry of the rejected records
+
+- **Before.** The quarantine kept each rejected record with its errors, and nothing read it. After a rule was mended, the application imported the whole source again, or read the table itself.
+- **Done.** `rejected::<F>(run, after)` lists the rejected records of a run. `retry_rejected(&feed, run)` tries those of a done run again, writes the valid ones, and keeps the others with their new errors. `tests/run.rs` retries in each batch size, stops a retry at each statement, and refuses one of a run that isn't done or that a newer run superseded. `tests/production.rs` runs eight retries of one run at once.
+- **Stays.** The order of the writes: a retry writes its older records last. A change of a record's values: the feed's `input` maps them. The application's page of the rejected records, and who may retry them.
+- **Was done when.** A rule that is mended needs no new run for the records that it rejected, and no record is written twice or lost, at whatever statement a retry stops.
