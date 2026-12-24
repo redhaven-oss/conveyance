@@ -227,7 +227,7 @@ Excel's "CSV" is in the format of the computer that writes it. In much of Europe
 let source = Csv::file("customers.csv").delimiter(b';').encoding("windows-1252");
 ```
 
-- With the wrong delimiter, each line is one value. An input with a required field then rejects each record, and the run is still `done`, with `written` at 0. Conveyance doesn't guess the delimiter.
+- With the wrong delimiter, each line is one value. An input with a required field then rejects each record, and the run is still `done`, with `written` at 0. Conveyance doesn't guess the delimiter, so give the feed [`REQUIRES`](#stopping-on-bad-input), and the run stops instead.
 - A file that isn't UTF-8 fails the run at its first such value with `Error::Unreadable`. Name the encoding in the feed, then resume the run: it goes on from its checkpoint.
 - The encoding is UTF-8, or one with a byte for each character, by its [label](https://encoding.spec.whatwg.org/#names-and-labels), such as `windows-1250`, `iso-8859-2`, or `latin1`. Save a file in UTF-16 or Shift JIS as UTF-8 first.
 - The wrong one of these encodings can give wrong letters without an error. Ask who writes the file.
@@ -311,6 +311,31 @@ async fn check_batch(
 ```
 
 It runs in the transaction of `write`, after the run moves its checkpoint, so a check that fails moves nothing, and a worker that finds the checkpoint moved checks nothing. A check that returns more or fewer results than rows stops the run with `Error::UnevenCheck`. By default, each row is `Ok` as it is.
+
+## Stopping on bad input
+
+By default, a run puts each rejected record in the quarantine and goes to its end, also when it rejects all of them. A feed can stop a run of a bad file instead:
+
+```rust
+use redhaven_conveyance::Run;
+
+const REQUIRES: &'static [&'static str] = &["Customer ID", "Email"];
+
+fn tolerates(&self, run: &Run) -> bool {
+    run.rejected() <= 10 || run.rejected() * 20 <= run.read()
+}
+```
+
+`REQUIRES` names the columns that the source must have. A run whose first batch has no record with one of them fails with `MissingColumns`, which names the columns that are missing. Nothing is staged, written, or rejected. So it stops a file with a renamed column, and a CSV with the wrong delimiter. Fix the feed, then resume the run, or start a new run of the right file. A source without records passes.
+
+`tolerates` gets the counts of the run so far, after each batch and before `finish`, once the run rejected a record. This one stops a run that rejected more than 10 records and more than 5% of those it read. The run then fails with `TooManyRejected`, and `finish` doesn't run.
+
+- The batches that the run committed stay, with the valid rows of the last one. Nothing is undone.
+- The rejected records are in the quarantine, with their errors.
+- A resume, such as a retry of the queued job, asks again first. So it applies nothing until the feed tolerates the counts. Then the run goes on after the last batch.
+- Many bad records at the start of a source stop a run that would have had few at its end. Allow a number of them first, as the `10` here does.
+
+Such a run is `failed`, so no cleanup deletes its records. [Cancel](#cancelling-a-run) it once a new run of the right file replaces it.
 
 ## Deleting what the source no longer has
 

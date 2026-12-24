@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.4
+
+The changes since 0.5.3. Migrations: none.
+
+### New
+
+- `Feed::REQUIRES` names the columns that the source must have. A run without one stops with `MissingColumns`, before it stages a record.
+- `Feed::tolerates` gets the counts of a run once it rejected a record. When it is `false`, the run stops with `TooManyRejected`, before its next batch and its `finish`. The rejected records are in the quarantine.
+
+Neither stops a run by default. A run that one of them stopped is `failed`, and a resume goes on once the source or the feed is mended.
+
+**All changes:** https://github.com/redhaven-oss/conveyance/compare/v0.5.3...v0.5.4
+
 ## 0.5.3
 
 The changes since 0.5.2. Migrations: none.

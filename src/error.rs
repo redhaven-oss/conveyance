@@ -60,6 +60,44 @@ pub struct Cancelled {
     pub feed: &'static str,
 }
 
+/// A run stopped before it staged a record, since no record of its first batch has a column that its
+/// feed [`REQUIRES`](crate::Feed::REQUIRES).
+///
+/// It reaches the caller in a [`laravel::Error`], as each [`Error`] does.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the source of a run of the feed `{feed}` lacks the columns `{}`; give the source these \
+     columns, or fix how the feed reads it, such as the delimiter of a CSV, then resume the run",
+    columns.join("`, `")
+)]
+#[non_exhaustive]
+pub struct MissingColumns {
+    /// The feed's stored name.
+    pub feed: &'static str,
+    /// The columns that the source lacks, in the order of `REQUIRES`.
+    pub columns: Vec<&'static str>,
+}
+
+/// A run stopped, since it rejected more records than its feed
+/// [`tolerates`](crate::Feed::tolerates).
+///
+/// It reaches the caller in a [`laravel::Error`], as each [`Error`] does.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "a run of the feed `{feed}` rejected {rejected} of the {read} records that it read, which the \
+     feed's `tolerates` refuses; read their errors in the quarantine, then fix the source and \
+     start a new run, or tolerate them and resume this one"
+)]
+#[non_exhaustive]
+pub struct TooManyRejected {
+    /// The feed's stored name.
+    pub feed: &'static str,
+    /// How many records the run rejected.
+    pub rejected: u64,
+    /// How many records the run read.
+    pub read: u64,
+}
+
 /// Why Conveyance stopped some work.
 ///
 /// Each error reaches the caller in a [`laravel::Error`], so `?` returns it from a handler or a

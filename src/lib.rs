@@ -120,7 +120,9 @@ mod source;
 mod tenant;
 mod xlsx;
 
-pub use self::error::{Cancelled, Error, NoTenant, OtherVersion, Superseded};
+pub use self::error::{
+    Cancelled, Error, MissingColumns, NoTenant, OtherVersion, Superseded, TooManyRejected,
+};
 pub use self::feed::{Batch, BatchCounts, Feed, Run};
 pub use self::input::Input;
 pub use self::record::Record;

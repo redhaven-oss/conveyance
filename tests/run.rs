@@ -11,9 +11,9 @@ use laravel::http::client::{self, Request};
 use laravel::time::SignedDuration;
 use laravel::validation::InvalidInput;
 use redhaven_conveyance::{
-    Batch, Cancelled, Csv, Error, Feed, Mapped, OtherVersion, Parquet, Record, Records, RunsPage,
-    RunsQuery, Source, State, Superseded, Xlsx, cancel, forget_runs, forget_tenant, prune,
-    prune_quarantine, resume, run, start, status,
+    Batch, Cancelled, Csv, Error, Feed, Mapped, MissingColumns, OtherVersion, Parquet, Record,
+    Records, RunsPage, RunsQuery, Source, State, Superseded, TooManyRejected, Xlsx, cancel,
+    forget_runs, forget_tenant, prune, prune_quarantine, resume, run, start, status,
 };
 
 #[laravel::test(app = common::create)]
@@ -3664,5 +3664,162 @@ async fn a_text_in_memory_has_a_delimiter_and_no_encoding() -> laravel::Result<(
         read.records,
         [Record::new([("id", "1"), ("name", "Ren\u{e9}e")])]
     );
+    Ok(())
+}
+
+/// The customers, in batches of two, of a feed that requires two columns and stops a run that
+/// rejected more than `most` records.
+struct StrictCustomers {
+    text: String,
+    most: u64,
+    finished: std::sync::atomic::AtomicBool,
+}
+
+impl StrictCustomers {
+    fn of(text: impl Into<String>, most: u64) -> Self {
+        Self {
+            text: text.into(),
+            most,
+            finished: false.into(),
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.finished.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Feed for StrictCustomers {
+    const NAME: &'static str = "strict_customers";
+    const REQUIRES: &'static [&'static str] = &["Customer ID", "Email"];
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Csv::text(self.text.as_str())
+    }
+
+    fn input(&self, record: &Record) -> serde_json::Value {
+        ImportCustomers::of(CUSTOMERS).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await
+    }
+
+    fn tolerates(&self, run: &redhaven_conveyance::Run) -> bool {
+        assert!(
+            run.rejected() > 0,
+            "a run without a rejected record asks nothing"
+        );
+        run.rejected() <= self.most
+    }
+
+    fn finish(
+        &self,
+        _: &redhaven_conveyance::Run,
+    ) -> impl Future<Output = laravel::Result<()>> + Send {
+        self.finished
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        std::future::ready(Ok(()))
+    }
+
+    fn batch_size(&self) -> usize {
+        2
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_without_a_required_column_stops_before_it_stages_a_record() -> laravel::Result<()> {
+    let renamed = StrictCustomers::of(CUSTOMERS.replace("Email", "E-mail"), 3);
+    let semicolons = StrictCustomers::of(CUSTOMERS.replace(',', ";"), 3);
+    let id = start(&renamed).await?;
+
+    for (feed, missing) in [
+        (&renamed, &["Email"][..]),
+        (&semicolons, &["Customer ID", "Email"]),
+    ] {
+        let error = resume(feed, id).await.expect_err("a column is missing");
+
+        let error = error.downcast_ref::<MissingColumns>().expect("missing");
+        assert_eq!(
+            (error.feed, &error.columns[..]),
+            ("strict_customers", missing)
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("`{}`", missing.join("`, `")))
+        );
+        let stopped = status::<StrictCustomers>(id).await?.expect("the run");
+        assert_eq!(
+            (stopped.state, counts(&stopped.report)),
+            (State::Failed, (0, 0, 0))
+        );
+        assert_eq!(staged().await?, []);
+        assert!(!feed.finished());
+    }
+
+    let report = resume(&StrictCustomers::of(CUSTOMERS, 3), id).await?;
+
+    assert_eq!(counts(&report), (6, 3, 3), "the mended source goes on");
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_required_column_can_be_absent_from_a_short_record_or_an_empty_source()
+-> laravel::Result<()> {
+    let short = "Customer ID,Email,Name,Seats\nC-1\nC-2,grace@example.com,Grace,3\nC-3\nC-4\n";
+
+    let report = run(&StrictCustomers::of(short, 3)).await?;
+    let empty = run(&StrictCustomers::of("Customer ID\n", 0)).await?;
+
+    assert_eq!(counts(&report), (4, 1, 3));
+    assert_eq!(counts(&empty), (0, 0, 0));
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_that_rejects_more_than_its_feed_tolerates_stops_until_it_does() -> laravel::Result<()>
+{
+    // Of the batches of two, the second has two rejected records, and the last has one.
+    let strict = StrictCustomers::of(CUSTOMERS, 1);
+    let id = start(&strict).await?;
+
+    for attempt in 1..=2 {
+        let error = resume(&strict, id)
+            .await
+            .expect_err("too many are rejected");
+
+        let error = error.downcast_ref::<TooManyRejected>().expect("too many");
+        assert_eq!(
+            (error.feed, error.rejected, error.read),
+            ("strict_customers", 2, 4)
+        );
+        let stopped = status::<StrictCustomers>(id).await?.expect("the run");
+        assert_eq!(
+            (
+                stopped.state,
+                counts(&stopped.report),
+                stopped.report.attempts
+            ),
+            (State::Failed, (4, 2, 2), attempt)
+        );
+        assert_eq!(quarantine().await?.len(), 2, "the errors are there to read");
+    }
+
+    let lenient = StrictCustomers::of(CUSTOMERS, 2);
+    let error = resume(&lenient, id).await.expect_err("the last batch");
+    assert!(error.is::<TooManyRejected>(), "{error}");
+    assert!(!strict.finished() && !lenient.finished(), "no finish");
+    assert_eq!(quarantine().await?.len(), 3);
+
+    let last = StrictCustomers::of(CUSTOMERS, 3);
+    let report = resume(&last, id).await?;
+
+    assert_eq!((counts(&report), last.finished()), ((6, 3, 3), true));
+    assert_eq!(customers().await?, expected_customers(""));
+    let done = resume(&strict, id).await?;
+    assert_eq!(done.rejected, 3, "a done run asks nothing");
     Ok(())
 }

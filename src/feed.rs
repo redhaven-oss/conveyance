@@ -149,6 +149,19 @@ pub trait Feed: Send + Sync + 'static {
     /// [`resume`]: crate::resume
     const SUPERSEDES: bool = false;
 
+    /// The columns that the source must have, by the names of its records, such as
+    /// `&["Customer ID", "Email"]`. It is empty by default.
+    ///
+    /// A run whose first batch has no record with one of them stops with
+    /// [`MissingColumns`](crate::MissingColumns), before it stages a record. So a file with a
+    /// renamed column, or a CSV with another delimiter, writes nothing and rejects nothing. Without
+    /// it, the run rejects each record, and is done.
+    ///
+    /// A record has a column when it has a value of that name, also an empty one. One record with
+    /// the column is enough, since a line of a CSV can be short. A source without records passes.
+    /// The names are those after [`Source::map`](crate::Source::map).
+    const REQUIRES: &'static [&'static str] = &[];
+
     /// Where the records come from.
     type Source: Source;
 
@@ -300,6 +313,36 @@ pub trait Feed: Send + Sync + 'static {
         std::future::ready(Ok(()))
     }
 
+    /// Whether the run goes on with the records that it rejected so far. It is `true` by default,
+    /// and a run then goes to its end, also when it rejects each record.
+    ///
+    /// ```
+    /// use redhaven_conveyance::Run;
+    ///
+    /// fn tolerates(run: &Run) -> bool {
+    ///     run.rejected() <= 10 || run.rejected() * 20 <= run.read()
+    /// }
+    /// ```
+    ///
+    /// This one stops a run that rejected more than 10 records and more than 5% of those it read.
+    ///
+    /// The run asks after each batch that it committed, and before [`finish`](Feed::finish), once it
+    /// rejected a record. The counts are those of the run so far, so many bad records at the start
+    /// of a source stop a run that would have had few at its end.
+    ///
+    /// When it is `false`, the run stops with [`TooManyRejected`](crate::TooManyRejected). It is
+    /// then `failed`, and its `finish` doesn't run. The batches that it committed stay, with the
+    /// valid rows of the last one, and the rejected records are in the quarantine. A [`resume`] asks
+    /// again first, so it applies nothing until the feed tolerates the counts.
+    ///
+    /// Give the same answer for the same counts, since each worker of a run asks for itself.
+    ///
+    /// [`resume`]: crate::resume
+    fn tolerates(&self, run: &Run) -> bool {
+        let _ = run;
+        true
+    }
+
     /// Ends a run, in the transaction that marks it done, after its last batch. By default, it
     /// does nothing.
     ///
@@ -440,7 +483,8 @@ impl BatchCounts {
     }
 }
 
-/// What a [`Feed::finish`] needs to know of its run.
+/// What a [`Feed::finish`] needs to know of its run. [`Feed::tolerates`] gets it too, with the
+/// counts so far.
 #[derive(Debug)]
 pub struct Run {
     tenant: Option<String>,
