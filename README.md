@@ -6,7 +6,7 @@ A feed declares one sync: its source, the `#[laravel::input]` struct that each r
 
 Conveyance holds tenant data. It reads the tenant of the running work through `redhaven-tenant-contract`, so each tenant has its own runs, with any tenancy package or none.
 
-[`docs/design.md`](docs/design.md) gives the design, and [`ROADMAP.md`](ROADMAP.md) what is still missing. [`examples/showcase`](examples/showcase) is an application that uses each feature.
+[`docs/design.md`](docs/design.md) gives the design, and [`ROADMAP.md`](ROADMAP.md) what is still missing. [`examples`](examples) has an application for each kind of source: CSV, Excel, Parquet, S3, SFTP, a REST API, and a table of another database.
 
 ## Installation
 

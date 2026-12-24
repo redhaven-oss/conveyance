@@ -71,9 +71,9 @@ CONVEYANCE_ORACLE_SEED=7 CONVEYANCE_ORACLE_STEPS=1000 cargo test --test oracle
 
 A failure prints the seed, the step, and the smallest case that still fails. `.github/workflows/oracle.yml` runs it each night on each database, with the run's ID as the seed. A failure there prints the seed: run it again with that seed.
 
-## The showcase
+## The examples
 
-`examples/showcase` is an application that imports customers with Conveyance. It is a package outside the workspace, with its own lock file. `scripts/check` runs its clippy and its tests. Its README maps each feature of the crate to the file that shows it.
+`examples` has an application for each kind of source. They are a workspace outside Conveyance's, with a lock file of their own. `scripts/check` runs their clippy and their tests. `examples/README.md` lists them. The README of `examples/showcase` maps the features of a run to the file that shows each.
 
 ## The canary
 

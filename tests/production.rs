@@ -514,3 +514,53 @@ async fn many_retries_of_one_run_write_each_rejected_record_once() {
         })
         .await;
 }
+
+/// `Mended`, where another retry of the run does all of it just before the first read of the
+/// rejected records, once this retry read the run's counts.
+struct Overtaken {
+    run: laravel::str::Uuid,
+    before: AtomicUsize,
+}
+
+impl Feed for Overtaken {
+    const NAME: &'static str = "customers";
+    type Source = Csv;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Csv {
+        Mended.source()
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        Mended.write(rows, batch).await
+    }
+
+    fn batch_size(&self) -> usize {
+        if self.before.fetch_add(1, Ordering::Relaxed) == 0 {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(retry_rejected(&Mended, self.run))
+            })
+            .unwrap();
+        }
+        3
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_that_another_one_overtakes_returns_the_counts_of_now() {
+    let deployment = Deployment::new("overtaken");
+    deployment
+        .run(deployment.configure().create(), async || {
+            let id = run(&ImportCustomers::of(many(21))).await?.run;
+
+            let feed = Overtaken {
+                run: id,
+                before: AtomicUsize::new(0),
+            };
+            let report = retry_rejected(&feed, id).await?;
+
+            assert_eq!(counts(&report), (21, 21, 0));
+            Ok(())
+        })
+        .await;
+}

@@ -524,7 +524,7 @@ fn each_package_outside_the_workspace_is_never_published_and_scripts_check_tests
                 "scripts/check doesn't run the tests of {package}. `cargo test` of the workspace \
                  doesn't build a package that the workspace excludes. Run its fmt, clippy, and \
                  tests in scripts/check with `--manifest-path {package}/Cargo.toml`, as for \
-                 examples/showcase, and in each database step of .github/workflows/tests.yml."
+                 examples, and in each database step of .github/workflows/tests.yml."
             ));
         }
     }

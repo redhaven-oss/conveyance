@@ -1,0 +1,22 @@
+[package]
+name = "conveyance-example-parquet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Imports payments from a Parquet file with Conveyance. Never published."
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# The framework finds the config sections of a library named `app`, as a new application has it.
+[lib]
+name = "app"
+
+[dependencies]
+laravel-rust.workspace = true
+redhaven-conveyance.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
