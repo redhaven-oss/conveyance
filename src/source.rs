@@ -263,7 +263,7 @@ impl Csv {
     pub fn delimiter(self, delimiter: u8) -> Self {
         let format = Format {
             delimiter,
-            ..self.format.clone()
+            encoding: Arc::clone(&self.format.encoding),
         };
         self.in_format(format)
     }
@@ -286,8 +286,8 @@ impl Csv {
     #[must_use]
     pub fn encoding(self, label: impl Into<Arc<str>>) -> Self {
         let format = Format {
+            delimiter: self.format.delimiter,
             encoding: label.into(),
-            ..self.format.clone()
         };
         self.in_format(format)
     }
@@ -327,7 +327,7 @@ impl Source for Csv {
                 Local::Memory(text) => {
                     let format = Format {
                         delimiter: format.delimiter,
-                        ..Format::default()
+                        encoding: Format::default().encoding,
                     };
                     crate::csv::read(Cursor::new(text.as_bytes()), next, limit, known, &format)
                 }
