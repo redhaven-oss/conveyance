@@ -27,3 +27,8 @@
 /AGENTS.md                    @therecluse26
 /CLAUDE.md                    @therecluse26
 /.claude/                     @therecluse26
+
+# No owner, so a pull request that changes only these can merge without one. CI's `age` job then asks
+# that each new version is 3 days old. These lines stay last: the last line that matches a file counts.
+Cargo.lock
+rust-toolchain.toml
