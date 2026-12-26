@@ -13,6 +13,9 @@ on:
         description: The seed, or empty for the run's ID
         required: false
 
+permissions:
+  contents: read
+
 jobs:
   oracle:
     runs-on: ubuntu-latest
@@ -48,9 +51,9 @@ jobs:
           --health-cmd "healthcheck.sh --connect --innodb_initialized"
           --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: echo "Seed $CONVEYANCE_ORACLE_SEED, $CONVEYANCE_ORACLE_STEPS steps" >> "$GITHUB_STEP_SUMMARY"
       # Each database runs even when one before it fails.
       - name: SQLite

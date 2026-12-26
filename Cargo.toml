@@ -52,6 +52,8 @@ exclude = [
   "CONTRIBUTING.md",
   "ROADMAP.md",
   "clippy.toml",
+  "renovate.json",
+  "rust-toolchain.toml",
   "test-sftp/",
   "with-tenantry/",
 ]
