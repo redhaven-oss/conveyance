@@ -119,13 +119,12 @@ impl SftpServer {
         let user = random_key();
         let other = random_key();
         let authority = random_key();
-        let config = Arc::new(russh::server::Config {
-            keys: vec![host.clone(), second_host.clone()],
-            preferred,
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            ..russh::server::Config::default()
-        });
+        let mut config = russh::server::Config::default();
+        config.keys = vec![host.clone(), second_host.clone()];
+        config.preferred = preferred;
+        config.auth_rejection_time = Duration::ZERO;
+        config.auth_rejection_time_initial = Some(Duration::ZERO);
+        let config = Arc::new(config);
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("the server listens on a port of 127.0.0.1");
