@@ -87,7 +87,7 @@ redhaven-tenant-contract = "1"
 # The JSON of a run's status.
 serde = { version = "1", features = ["derive"] }
 # The SSH client of an SFTP source, without C code.
-russh = { version = "0.66", default-features = false, features = [
+russh = { version = "0.67", default-features = false, features = [
     "cipher-aes-ctr",
     "cipher-aes-gcm",
     "kex-dh",
