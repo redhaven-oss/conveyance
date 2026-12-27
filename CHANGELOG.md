@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0
+
+The changes since 0.5.7. Migrations: none.
+
+### Breaking
+
+- Needs `laravel-rust` 0.7. Set it in your application's `Cargo.toml` too.
+
+**All changes:** https://github.com/redhaven-oss/conveyance/compare/v0.5.7...v0.6.0
+
 ## 0.5.7
 
 The changes since 0.5.6. Migrations: none.
