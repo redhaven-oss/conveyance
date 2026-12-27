@@ -12,7 +12,7 @@ publish = false
 
 [dependencies]
 rand = "0.10"
-russh = { version = "0.66", default-features = false, features = [
+russh = { version = "0.67", default-features = false, features = [
     "cipher-aes-ctr",
     "cipher-aes-gcm",
     "kex-ecdh",
