@@ -12,7 +12,7 @@ Conveyance holds tenant data. It reads the tenant of the running work through `r
 
 ```toml
 [dependencies]
-redhaven-conveyance = "0.5"
+redhaven-conveyance = "0.6"
 ```
 
 Conveyance uses the database driver that the application's `laravel-rust` selects. It needs Laravel for Rust 0.5 and Rust 1.99. An application on Laravel for Rust 0.4 uses Conveyance 0.3.
