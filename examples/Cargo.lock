@@ -4360,6 +4360,8 @@ dependencies = [
 [[package]]
 name = "redhaven-tenant-contract"
 version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5cc4b44982101a4f121dad42c88a54415301ad752e036a1303c68acb4070232a"
 dependencies = [
  "inventory",
  "tokio",
@@ -6475,27 +6477,3 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
-
-[[patch.unused]]
-name = "redhaven-secret-loader"
-version = "0.4.0"
-
-[[patch.unused]]
-name = "redhaven-tenantry"
-version = "0.16.0"
-
-[[patch.unused]]
-name = "redhaven-tenantry-database-url"
-version = "0.16.0"
-
-[[patch.unused]]
-name = "redhaven-tenantry-guard"
-version = "0.16.0"
-
-[[patch.unused]]
-name = "redhaven-tenantry-host"
-version = "0.16.0"
-
-[[patch.unused]]
-name = "redhaven-tenantry-macros"
-version = "0.16.0"
