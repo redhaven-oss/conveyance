@@ -60,7 +60,7 @@ exclude = [
 
 [dependencies]
 # The text of a Parquet value: bytes as base64, a timestamp as ISO 8601, a decimal at its scale.
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1.9"
 # The reader of an XLSX workbook.
 calamine = { version = "0.40", features = ["dates"] }
