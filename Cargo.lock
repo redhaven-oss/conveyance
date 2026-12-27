@@ -4053,7 +4053,7 @@ version = "0.16.0"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -6214,14 +6214,6 @@ dependencies = [
 [[patch.unused]]
 name = "redhaven-secret-loader"
 version = "0.4.0"
-
-[[patch.unused]]
-name = "redhaven-sourcery"
-version = "0.5.0"
-
-[[patch.unused]]
-name = "redhaven-sourcery-macros"
-version = "0.5.0"
 
 [[patch.unused]]
 name = "redhaven-tenant-spatie-activitylog"

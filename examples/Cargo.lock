@@ -6481,14 +6481,6 @@ name = "redhaven-secret-loader"
 version = "0.4.0"
 
 [[patch.unused]]
-name = "redhaven-sourcery"
-version = "0.5.0"
-
-[[patch.unused]]
-name = "redhaven-sourcery-macros"
-version = "0.5.0"
-
-[[patch.unused]]
 name = "redhaven-tenant-spatie-activitylog"
 version = "0.2.0"
 
