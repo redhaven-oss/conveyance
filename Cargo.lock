@@ -6214,23 +6214,3 @@ dependencies = [
 [[patch.unused]]
 name = "redhaven-secret-loader"
 version = "0.4.0"
-
-[[patch.unused]]
-name = "redhaven-tenant-spatie-activitylog"
-version = "0.2.0"
-
-[[patch.unused]]
-name = "redhaven-tenant-spatie-medialibrary"
-version = "0.2.0"
-
-[[patch.unused]]
-name = "redhaven-tenant-spatie-permission"
-version = "0.2.0"
-
-[[patch.unused]]
-name = "redhaven-tenant-spatie-tags"
-version = "0.2.0"
-
-[[patch.unused]]
-name = "redhaven-tenant-spatie-webhook-client"
-version = "0.2.0"
