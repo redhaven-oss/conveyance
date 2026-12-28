@@ -63,7 +63,7 @@ exclude = [
 base64 = "0.23"
 bytes = "1.9"
 # The reader of an XLSX workbook.
-calamine = { version = "0.40", features = ["dates"] }
+calamine = { version = "0.41", features = ["dates"] }
 chrono = { version = "0.4.40", default-features = false }
 csv = "1"
 # The text of a CSV file that isn't UTF-8. `calamine` builds it too.
