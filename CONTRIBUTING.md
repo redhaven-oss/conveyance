@@ -33,6 +33,7 @@ Each rule of this crate is a check, and each failure names its fix. [`AGENTS.md`
 
    `with-tenantry/` holds the tests of Conveyance with Tenantry, its tenancy package. Tenantry's own tests need snapshot isolation off, for the framework's `refresh_database`. These tests need no `refresh_database`: each one runs an application in the `production` environment, on databases of its own. So they run with the setting on, and off.
 3. Run `scripts/mutants-in-diff --last`. A missed mutant is a changed line that no test checks. Add a test that fails for it. If a line runs only on a server, run the script on that server first, with `CONVEYANCE_TEST_DATABASE` set.
+4. If your change reaches a read of a disk, run `scripts/s3-emulator` on Linux on x86-64. It tests the S3 example on [AWS Emulator](https://github.com/aws/aws-emulator), which it downloads to `target/`, with no AWS account. The other tests fake S3.
 
 ## When a check fails
 
@@ -46,7 +47,7 @@ Branch from `main`, and open the pull request against `main`. A pull request mer
 
 - The owner in [`.github/CODEOWNERS`](.github/CODEOWNERS) approves it. The owner's own pull request needs no approval.
 - The `rules` job of CI warns on each file that holds rules. `.github/CODEOWNERS` names those files by their path.
-- Each CI job passes: `tests`, `semver`, `rules`, and `mutants (0)` to `mutants (3)`. CI runs the tests on SQLite, PostgreSQL, MySQL, and MariaDB.
+- Each CI job passes: `tests`, `s3`, `semver`, `rules`, and `mutants (0)` to `mutants (3)`. CI runs the tests on SQLite, PostgreSQL, MySQL, and MariaDB.
 - Each review conversation is resolved.
 
 A push after an approval cancels the approval.

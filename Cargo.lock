@@ -3941,7 +3941,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-conveyance"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -3975,7 +3975,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-conveyance-prototypes"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "laravel-rust",
  "redhaven-conveyance",
@@ -3985,7 +3985,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-conveyance-test-sftp"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "rand 0.10.5",
  "russh",
@@ -3995,7 +3995,7 @@ dependencies = [
 
 [[package]]
 name = "redhaven-conveyance-with-tenantry"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "laravel-rust",
  "redhaven-conveyance",

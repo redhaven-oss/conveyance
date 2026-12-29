@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.2
+
+The changes since 0.6.1. Migrations: none.
+
+### Fixed
+
+- An empty file in an S3 or Laravel Cloud bucket is a file without records, as a local one is. The run failed with `416 Range Not Satisfiable`.
+
+**All changes:** https://github.com/redhaven-oss/conveyance/compare/v0.6.1...v0.6.2
+
 ## 0.6.1
 
 The changes since 0.6.0. Migrations: none.

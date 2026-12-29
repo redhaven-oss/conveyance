@@ -105,6 +105,17 @@ jobs:
         env:
           CONVEYANCE_TEST_DATABASE: mariadb://root:secret@127.0.0.1:3307/conveyance
 
+  # The S3 example against AWS Emulator, the S3 of AWS on the runner. The other tests fake S3.
+  s3:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: examples -> target
+      - run: scripts/s3-emulator
+
   # The mutants in the pull request's own lines, on each database. Each shard tests a quarter of
   # them, so the four run at the same time.
   mutants:
@@ -171,7 +182,7 @@ jobs:
   # The branch rules ask for this job alone, so a new job counts when `needs` names it.
   passed:
     if: always()
-    needs: [semver, rules, tests, mutants]
+    needs: [semver, rules, tests, s3, mutants]
     runs-on: ubuntu-latest
     steps:
       - run: jq -e 'all(.result == "success" or .result == "skipped")' <<<"$NEEDS"

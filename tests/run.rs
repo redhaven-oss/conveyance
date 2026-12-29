@@ -1943,6 +1943,7 @@ fn with_a_cloud_disk() -> laravel::Application {
 /// whose `If-Match` isn't the file's `ETag` gets a `412`. With `changed`, a count of GETs and new
 /// bytes, the GETs after that count get the new bytes, with another `ETag`. With `cut`, each GET
 /// of more than one byte gets at most `cut` bytes of its range, as from a connection that dropped.
+/// A `416` has no headers, as that of S3.
 fn bucket(
     name: &'static str,
     file: Vec<u8>,
@@ -1975,9 +1976,7 @@ fn bucket(
             .unwrap();
         let size = file.len();
         if start >= size {
-            return client::response()
-                .status(416)
-                .header("content-range", &format!("bytes */{size}"));
+            return client::response().status(416);
         }
         let end = match cut {
             Some(cut) if end > start + 1 => end.min(size).min(start + cut),
@@ -2069,6 +2068,20 @@ async fn a_read_of_a_file_on_a_cloud_disk_gets_the_bytes_from_its_checkpoint() -
             "{tenant_id}"
         );
     }
+    Ok(())
+}
+
+#[laravel::test(app = with_a_cloud_disk)]
+async fn an_empty_file_on_a_cloud_disk_has_no_records() -> laravel::Result<()> {
+    let http = client::fake().with(
+        "storage.example.test/*",
+        bucket("customers.csv", Vec::new(), None, None),
+    );
+
+    let report = run(&ImportFrom::of(Csv::disk("cloud", "imports/customers.csv"))).await?;
+
+    assert_eq!(counts(&report), (0, 0, 0));
+    assert_eq!(ranges(&http), ["bytes=0-0"]);
     Ok(())
 }
 

@@ -16,4 +16,4 @@ For a bucket, set the `AWS_` variables in `.env`, put the file in the bucket, an
 cargo run -- orders:import exports/orders.csv
 ```
 
-The test fakes the disk `s3`, so it asks no bucket.
+The test in `tests/import.rs` fakes the disk `s3`, so it asks no bucket. Those in `tests/emulator.rs` read files from [AWS Emulator](https://github.com/aws/aws-emulator), the S3 of AWS on your machine, with no AWS account. `scripts/s3-emulator` starts it and runs them, on Linux on x86-64.
