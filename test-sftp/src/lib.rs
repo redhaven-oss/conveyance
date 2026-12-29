@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::certificate::{Builder, CertType};
+use russh::keys::ssh_key::{Cipher, Kdf, LineEnding};
 use russh::keys::{Algorithm, Certificate, EcdsaCurve, PrivateKey, PublicKey};
 use russh::server::{
     Auth, ChannelOpenHandle, Msg, PublicKeyOffer, Response, Session, VerifiedPublicKey,
@@ -278,9 +278,15 @@ fn openssh(key: &PrivateKey) -> String {
         .to_string()
 }
 
+/// The key, encrypted with one round of bcrypt instead of 32. Each server encrypts two keys as it
+/// starts, which took more than a second of each test.
 fn encrypted(key: &PrivateKey) -> String {
+    let kdf = Kdf::Bcrypt {
+        salt: vec![7; 16],
+        rounds: 1,
+    };
     openssh(
-        &key.encrypt(&mut rand::rng(), PASSPHRASE)
+        &key.encrypt_with(Cipher::Aes256Ctr, kdf, 7, PASSPHRASE)
             .expect("a key is encrypted with its passphrase"),
     )
 }
