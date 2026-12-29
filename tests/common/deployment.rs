@@ -10,7 +10,7 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
 use tokio::sync::{Barrier, Notify};
 
-use super::migrations;
+use super::{migrations, stop_an_endless_loop};
 /// The database of one test: a database of its own on the server of `CONVEYANCE_TEST_DATABASE`, or
 /// a SQLite file.
 pub struct Deployment {
@@ -54,6 +54,7 @@ impl Deployment {
                 config.database.default = "app".into();
                 config.database.add_connection("app", app.clone());
             })
+            .booted(async |_| stop_an_endless_loop())
     }
 
     /// Runs `test` in `app`, on a new database with Conveyance's tables, and drops the database.
@@ -147,12 +148,11 @@ where
             })
         })
         .collect();
-    let mut done = Vec::new();
-    for task in tasks {
-        done.push(task.await.expect("the work doesn't panic"));
-    }
-
-    done
+    // The first panic ends the test. The other work can wait for the one that panicked.
+    let workers = tasks.len();
+    laravel::task::map(tasks, workers, async |task| task.await)
+        .await
+        .expect("the work doesn't panic")
 }
 
 pub fn driver() -> Driver {

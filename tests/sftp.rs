@@ -242,6 +242,7 @@ async fn the_reads_after_the_first_of_a_csv_file_read_no_header_row() -> laravel
     let mut cursor = first.cursor;
     let mut reads = 1;
     loop {
+        assert!(reads < 100, "the source never ends: {cursor}");
         let read = source.read(Some(&cursor), 1_000).await?;
         reads += 1;
         if read.end {
@@ -284,6 +285,7 @@ async fn the_reads_after_the_first_of_a_workbook_go_on_from_where_it_stopped() -
     let mut records = first.records.len();
     let mut reads = 1;
     loop {
+        assert!(reads < 100, "the source never ends: {cursor}");
         let read = source.read(Some(&cursor), 1_000).await?;
         records += read.records.len();
         reads += 1;
@@ -327,6 +329,7 @@ async fn the_reads_after_the_first_of_a_parquet_file_go_on_from_where_it_stopped
     let mut records = first.records.len();
     let mut reads = 1;
     loop {
+        assert!(reads < 100, "the source never ends: {cursor}");
         let read = source.read(Some(&cursor), 1_000).await?;
         records += read.records.len();
         reads += 1;

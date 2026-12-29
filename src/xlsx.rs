@@ -288,7 +288,8 @@ mod tests {
                 open(Cursor::new(bytes.as_slice()), Some("Customers")).unwrap();
             let mut pages = Pages::start(&mut workbook, &name, 0, length).unwrap();
             let mut from = 0;
-            loop {
+            for reads in 0.. {
+                assert!(reads < 10, "the sheet has no end after 10 pages of {limit}");
                 let next = pages.page(limit).unwrap();
                 assert_eq!(
                     next,

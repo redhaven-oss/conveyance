@@ -265,6 +265,10 @@ impl Feed for CentralImport<'static> {
 #[error("the oracle's outage stopped this statement")]
 struct Stopped;
 
+/// How many statements a case may send, so that a loop that never ends fails and doesn't hang.
+/// The most of 2,000 random cases is 137.
+const STATEMENTS: usize = 1000;
+
 /// The outage of the case that runs: the statements that it stops, and how many it saw.
 #[derive(Default)]
 struct Window {
@@ -280,13 +284,18 @@ static OUTAGE: Mutex<Window> = Mutex::new(Window {
 });
 
 fn listen_for_the_outage() {
-    db::manager().before_executing(|_| {
+    db::manager().before_executing(|query| {
         let mut window = OUTAGE.lock().unwrap();
+        let this = window.seen;
+        window.seen += 1;
+        assert!(
+            this < STATEMENTS,
+            "a loop of the library doesn't end: a case sent {STATEMENTS} statements, and then `{}`",
+            query.sql
+        );
         let Some(stops) = window.stops else {
             return Ok(());
         };
-        let this = window.seen;
-        window.seen += 1;
         if (stops.at..stops.at + stops.length).contains(&this) {
             window.stopped += 1;
             return Err(Stopped.into());
