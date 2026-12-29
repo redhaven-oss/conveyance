@@ -2157,7 +2157,7 @@ impl Stored {
             },
             Kept::Copy(copy) => (Local::File(copy.path.to_path_buf()), Arc::clone(&copy.mark)),
             Kept::Signed(signed) => (
-                Local::Remote(Box::new(Ranged::of(signed))),
+                Local::Remote(Box::new(Ranged::of(signed).take(signed.size))),
                 Arc::clone(&signed.mark),
             ),
         })
@@ -2305,7 +2305,7 @@ impl Ranged {
 
 impl Read for Ranged {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if buffer.is_empty() || self.position >= self.signed.size {
+        if buffer.is_empty() {
             return Ok(0);
         }
         let mut retried = false;
