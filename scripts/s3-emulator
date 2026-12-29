@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Tests the S3 example on AWS Emulator, the S3 of AWS on this machine, which checks the signature of
+# each request. CI runs it. It needs no AWS account, only Linux on x86-64, and it installs nothing.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# For another version, change both. `versions.json` in the package's folder lists them.
+version=1.0.1388
+sha256=c212f639a7f76883d4100ae9cc6ac67a42eab18346505abcd201b772f15b5c12
+
+folder=$PWD/target/aws-emulator-$version
+if [ ! -d "$folder" ]; then
+  mkdir -p target
+  new=$(mktemp -d -p target)
+  curl --fail --silent --show-error --retry 3 --output "$new/package.deb" \
+    "https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/aws-emulator_$version-1_amd64.deb"
+  echo "$sha256  $new/package.deb" | sha256sum --check --quiet
+  dpkg-deb --extract "$new/package.deb" "$new/files"
+  mv "$new/files" "$folder"
+  rm -r "$new"
+fi
+
+# Before the emulator's certificate is the only one that a request trusts.
+tests=(--manifest-path examples/Cargo.toml -p conveyance-example-s3 --test emulator)
+cargo test "${tests[@]}" --no-run
+
+# The emulator writes its keys and its certificate below its home folder.
+home=$(mktemp -d)
+port=${S3_EMULATOR_PORT:-9297}
+HOME=$home "$folder/opt/aws-emulator/bin/aws-emulator" --port "$port" --telemetry off >"$home/log" 2>&1 &
+emulator=$!
+trap 'kill "$emulator" 2>/dev/null || true; wait "$emulator" 2>/dev/null || true; rm -r "$home"' EXIT
+
+keys=$home/.aws/emulator/$port
+export AWS_ENDPOINT=https://127.0.0.1:$port
+for _ in {1..60}; do
+  curl --silent --fail --cacert "$keys/ca.pem" --output "$home/health" "$AWS_ENDPOINT/__admin/health" && break
+  kill -0 "$emulator" 2>/dev/null || break
+  sleep 1
+done
+if [ ! -f "$home/health" ]; then
+  echo "AWS Emulator didn't start on port $port. For another port, set S3_EMULATOR_PORT. Its log:" >&2
+  cat "$home/log" >&2
+  exit 1
+fi
+
+AWS_ACCESS_KEY_ID=$(sed -n 's/^aws_access_key_id = //p' "$keys/emulator_credentials")
+AWS_SECRET_ACCESS_KEY=$(sed -n 's/^aws_secret_access_key = //p' "$keys/emulator_credentials")
+export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+export AWS_BUCKET=conveyance AWS_DEFAULT_REGION=us-east-1 AWS_USE_PATH_STYLE_ENDPOINT=true
+curl --silent --show-error --fail --cacert "$keys/ca.pem" --request PUT \
+  --aws-sigv4 aws:amz:us-east-1:s3 --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+  "$AWS_ENDPOINT/$AWS_BUCKET"
+
+SSL_CERT_FILE=$keys/ca.pem cargo test "${tests[@]}" -- --ignored

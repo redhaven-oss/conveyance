@@ -2174,19 +2174,21 @@ impl Stored {
         if status.as_u16() == 404 {
             return Err(self.missing());
         }
-        let size = [206, 416]
-            .contains(&status.as_u16())
-            .then(|| probe.header("content-range"))
-            .flatten()
-            .and_then(|range| range.rsplit_once('/'))
-            .and_then(|(_, size)| size.parse().ok())
-            .ok_or_else(|| Error::Unreadable {
-                record: 0,
-                message: format!(
-                    "the disk \"{}\" answered a read of a range of \"{}\" with {status}",
-                    self.disk, self.path
-                ),
-            })?;
+        let size = match status.as_u16() {
+            206 => probe
+                .header("content-range")
+                .and_then(|range| range.rsplit_once('/'))
+                .and_then(|(_, size)| size.parse().ok()),
+            416 => Some(0),
+            _ => None,
+        }
+        .ok_or_else(|| Error::Unreadable {
+            record: 0,
+            message: format!(
+                "the disk \"{}\" answered a read of a range of \"{}\" with {status}",
+                self.disk, self.path
+            ),
+        })?;
         let changed = probe
             .header("last-modified")
             .and_then(|date| chrono::DateTime::parse_from_rfc2822(date).ok())
