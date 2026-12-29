@@ -374,6 +374,11 @@ pub trait Feed: Send + Sync + 'static {
     /// }
     /// ```
     ///
+    /// **Never delete so in a run that reads only a part of its source**, such as one of
+    /// [`Table::changed_since_last_run`](crate::Table::changed_since_last_run). The rows that it
+    /// didn't write are the ones that didn't change. Give the feed a field that says whether the run
+    /// reads the whole source, and return before the delete when it doesn't.
+    ///
     /// It runs once for a run. A second worker of the same run finds it done, and runs nothing.
     /// When the database cancels the transaction, as in a deadlock, nothing of `finish` stays, and
     /// the run calls it again.

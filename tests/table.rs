@@ -5,12 +5,15 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::panic::{RefUnwindSafe, UnwindSafe};
+use std::time::Duration;
 
 use common::*;
 use laravel::db::{self, Values, col, values};
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
-use redhaven_conveyance::{Batch, Error, Feed, Record, Source, Table, resume, run, start};
+use redhaven_conveyance::{
+    Batch, Csv, Error, Feed, Record, Source, Table, cancel, forget_runs, resume, run, start,
+};
 use serde_json::{Value, json};
 
 /// The rows of `CUSTOMERS`, with the keys 10, 20, and on, and the codes `a`, `b`, and on. The
@@ -237,7 +240,7 @@ async fn a_cursor_that_the_source_did_not_write_stops_the_read() -> laravel::Res
         "x20",
         "[",
         "[]",
-        r#"["n1"]"#,
+        "[null]",
         r#"["n1","20"]"#,
         r#"[null,"n1","n20"]"#,
         r#"["n1","n1",null,null]"#,
@@ -720,5 +723,287 @@ async fn random_changes_between_the_reads_lose_no_row_and_no_change() -> laravel
         db::table("legacy_changes").delete().await?;
     }
     assert!(again > 50, "only {again} rows were read again");
+    Ok(())
+}
+
+/// `ImportFrom`, whose feed has the version `V`.
+struct Versioned<const V: u32>(Table);
+
+impl<const V: u32> Feed for Versioned<V> {
+    const NAME: &'static str = "customers";
+    const VERSION: Option<u32> = Some(V);
+    type Source = Table;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Table {
+        self.0.clone()
+    }
+
+    fn input(&self, record: &Record) -> Value {
+        ImportFrom(self.0.clone()).input(record)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await
+    }
+}
+
+/// A tick that each column of `TIMES` tells apart in whole seconds, and whose labels sort.
+const LONG: i64 = 1_000_000;
+
+fn since(time: &str, overlap: Duration) -> Table {
+    Table::on("app", "legacy_changes").changed_since_last_run(time, overlap)
+}
+
+/// The keys of the customers that the newest run read.
+async fn read_last() -> laravel::Result<Vec<String>> {
+    let (id,): (laravel::str::Uuid,) = db::table("conveyance_runs")
+        .select(["id"])
+        .order_by(col("started_at").desc())
+        .order_by(col("id").desc())
+        .first()
+        .await?
+        .expect("a run");
+    let rows: Vec<(Value,)> = db::table("conveyance_staging")
+        .select(["record"])
+        .filter(col("run_id").eq(id))
+        .order_by("number")
+        .get()
+        .await?;
+    let key = |(record,): (Value,)| {
+        let fields: Vec<(String, String)> = serde_json::from_value(record).unwrap();
+        fields.into_iter().find(|(name, _)| name == "id").unwrap().1
+    };
+    Ok(rows.into_iter().map(key).collect())
+}
+
+/// A row of the last run's latest time is read again: another row can get that time after the run.
+#[laravel::test(app = common::create)]
+async fn a_run_reads_only_the_rows_that_changed_since_the_last_done_run() -> laravel::Result<()> {
+    for time in TIMES {
+        let feed = ImportFrom(since(time, Duration::ZERO));
+        insert_changes(1..=4, Some(LONG)).await?;
+        insert_changes([5], Some(2 * LONG)).await?;
+
+        run(&feed).await?;
+        assert_eq!(read_last().await?, ["1", "2", "3", "4", "5"], "{time}");
+        change(&[4], 2 * LONG).await?;
+        change(&[2], 3 * LONG).await?;
+        insert_changes([0], Some(3 * LONG)).await?;
+        run(&feed).await?;
+        assert_eq!(read_last().await?, ["4", "5", "0", "2"], "{time}");
+        run(&feed).await?;
+        assert_eq!(read_last().await?, ["0", "2"], "{time}");
+
+        db::table("legacy_changes").delete().await?;
+        run(&feed).await?;
+        assert_eq!(read_last().await?, [""; 0], "{time}: the table is empty");
+        insert_changes([7], Some(LONG)).await?;
+        insert_changes([8], Some(4 * LONG)).await?;
+        run(&feed).await?;
+        assert_eq!(read_last().await?, ["8"], "{time}");
+        db::table("legacy_changes").delete().await?;
+        db::table("conveyance_runs").delete().await?;
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_row_that_commits_late_is_read_within_the_overlap() -> laravel::Result<()> {
+    for (time, second) in [("seconds", 1), ("micros", LONG), ("zoned", LONG)] {
+        let feed = ImportFrom(since(time, Duration::from_mins(5)));
+        insert_changes([1], Some(1_000 * second + second / 2)).await?;
+        run(&feed).await?;
+
+        insert_changes([2], Some(700 * second)).await?;
+        insert_changes([3], Some(700 * second - 1)).await?;
+        run(&feed).await?;
+
+        assert_eq!(read_last().await?, ["2", "1"], "{time}");
+        db::table("legacy_changes").delete().await?;
+        db::table("conveyance_runs").delete().await?;
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_time_in_the_future_does_not_hold_the_next_runs() -> laravel::Result<()> {
+    let feed = ImportFrom(since("seconds", Duration::from_mins(5)));
+    insert_changes([1, 2], Some(1)).await?;
+    insert_changes([3], Some(2_000_000_000)).await?;
+    for _ in 0..2 {
+        run(&feed).await?;
+        db::table("legacy_changes")
+            .filter(col("id").eq(1))
+            .update(values! { seconds: laravel::now().timestamp() })
+            .await?;
+        run(&feed).await?;
+
+        assert_eq!(read_last().await?, ["1", "3"]);
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_that_did_not_end_moves_nothing_for_the_next_one() -> laravel::Result<()> {
+    let feed = ImportFrom(since("version", Duration::ZERO));
+    insert_changes(1..=6, Some(1)).await?;
+    run(&feed).await?;
+    change(&[2, 3, 4], 2).await?;
+    let stopped = start(&feed).await?;
+    // The claim's three statements, the last done run, the latest time, the read, and the four of
+    // the first batch's staging and its rows.
+    let outages = outage(10, true);
+    let error = resume(&feed, stopped).await.expect_err("the outage");
+    outages.end();
+    assert!(error.is::<Outage>(), "{error}");
+    let (fetched,): (i64,) = db::table("conveyance_runs")
+        .select(["fetched"])
+        .filter(col("id").eq(stopped))
+        .first()
+        .await?
+        .expect("the run");
+    assert_eq!(fetched, 2, "the run stopped after its first read");
+    change(&[5], 3).await?;
+
+    let next = run(&feed).await?;
+    let resumed = resume(&feed, stopped).await?;
+
+    assert_eq!(
+        next.read, 6,
+        "each row of the last done run's time, or later"
+    );
+    assert_eq!(resumed.attempts, 2);
+    let cancelled = start(&feed).await?;
+    cancel::<ImportFrom>(cancelled).await?;
+    change(&[6], 4).await?;
+    run(&feed).await?;
+    assert_eq!(read_last().await?, ["5", "6"]);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_run_without_a_done_run_to_go_on_from_reads_the_whole_table() -> laravel::Result<()> {
+    let table = || Table::on("app", "legacy_changes");
+    let changes = || since("version", Duration::ZERO);
+    let all = ["1", "2", "3", "4"];
+    let last = ["4"];
+    insert_changes(1..=3, Some(1)).await?;
+    insert_changes([4], Some(2)).await?;
+
+    run(&ImportFrom(table())).await?;
+    run(&ImportFrom(changes())).await?;
+    assert_eq!(read_last().await?, all, "the last run had no times");
+    run(&ImportFrom(changes())).await?;
+    assert_eq!(read_last().await?, last);
+    run(&ImportFrom(changes().changed_at("version"))).await?;
+    assert_eq!(read_last().await?, all, "a run of the whole table");
+    run(&ImportFrom(changes())).await?;
+    assert_eq!(read_last().await?, last, "after a run of the whole table");
+
+    run(&Versioned::<1>(changes())).await?;
+    assert_eq!(read_last().await?, all, "the first version");
+    run(&Versioned::<1>(changes())).await?;
+    assert_eq!(read_last().await?, last);
+    run(&Versioned::<2>(changes())).await?;
+    assert_eq!(read_last().await?, all, "the next version");
+
+    forget_runs::<ImportFrom>(Duration::ZERO).await?;
+    run(&ImportFrom(changes())).await?;
+    assert_eq!(read_last().await?, all, "the runs are gone");
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_changed_source_goes_on_from_the_last_run_too() -> laravel::Result<()> {
+    insert_changes(1..=3, Some(1)).await?;
+    insert_changes([4], Some(2)).await?;
+    let source = since("version", Duration::ZERO).map(|record| record);
+
+    assert!(source.continues());
+    let next = source.after_run(r#"["n2","n4"]"#, laravel::now().timestamp())?;
+
+    assert_eq!(next.as_deref(), Some(r#"["n2"]"#));
+    let whole = Table::on("app", "legacy_changes").map(|record| record);
+    assert!(!whole.continues());
+    let text = Csv::text(CUSTOMERS);
+    assert!(!text.continues());
+    assert_eq!(text.after_run("9/9", laravel::now().timestamp())?, None);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_time_that_is_no_timestamp_takes_no_overlap() -> laravel::Result<()> {
+    insert_changes([1], Some(1)).await?;
+    for (time, shown) in [("version", "1"), ("label", "v 000001")] {
+        let error = run(&ImportFrom(since(time, Duration::from_secs(1))))
+            .await
+            .expect_err("a second of no timestamp");
+
+        let expected = format!(
+            "the time \"{shown}\" of the table \"legacy_changes\" of the connection \"app\" is no \
+             timestamp such as 2026-12-24T10:00:00, so it has no overlap; give \
+             `changed_since_last_run` an overlap of `Duration::ZERO`"
+        );
+        assert!(
+            matches!(conveyance(&error), Error::Unreadable { record: 0, message } if *message == expected),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+/// Rows change between the runs and between the reads of a run, by a fixed sequence of numbers.
+/// Then a last run reads what is left, and the copy is the table.
+#[laravel::test(app = common::create)]
+async fn random_changes_between_the_runs_lose_no_change() -> laravel::Result<()> {
+    let first = 10 * LONG;
+    let mut seed = 11_u64;
+    let mut below = |bound: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        i64::try_from((seed >> 33) % bound).unwrap()
+    };
+    let (mut read, mut whole) = (0, 0);
+    for case in 0..60 {
+        let source = since(TIMES[case % 5], Duration::ZERO);
+        let limit = usize::try_from(1 + below(4)).unwrap();
+        let mut table: BTreeMap<i64, i64> = (1..=20).map(|key| (key, 1)).collect();
+        insert_changes(1..=20, Some(first)).await?;
+        let mut copy = BTreeMap::new();
+        let mut last: Option<String> = None;
+        let mut tick = first;
+        for round in 0..6 {
+            let mut cursor = match &last {
+                Some(last) => source.after_run(last, laravel::now().timestamp())?,
+                None => None,
+            };
+            loop {
+                let page = source.read(cursor.as_deref(), limit).await?;
+                read += page.records.len();
+                copy.extend(read_of(&page.records));
+                // The last run has no change during it, so that it reads each change before it.
+                if round < 5 && below(3) == 0 {
+                    tick += LONG * below(2);
+                    let key = 1 + below(20);
+                    let time = at(tick).set("seats", tick.to_string());
+                    db::table("legacy_changes")
+                        .filter(col("id").eq(key))
+                        .update(time)
+                        .await?;
+                    table.insert(key, tick);
+                }
+                cursor = Some(page.cursor);
+                if page.end {
+                    break;
+                }
+            }
+            whole += table.len();
+            last = cursor;
+        }
+
+        assert_eq!(copy, table, "case {case}");
+        db::table("legacy_changes").delete().await?;
+    }
+    assert!(read * 2 < whole, "{read} rows read, of {whole} in the runs");
     Ok(())
 }

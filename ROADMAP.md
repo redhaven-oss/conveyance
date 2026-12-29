@@ -33,6 +33,7 @@ Three rules hold for each gap:
 | G-19 | A CSV with another delimiter or encoding. | Done. |
 | G-20 | A stop of a run on bad input. | Done, for a feed that asks for it. |
 | G-21 | A retry of the rejected records. | Done, for a done run. |
+| G-22 | A sync of only what changed since the last run. | Done, for a table. |
 
 G-12 to G-15 come from watching a run. They are in the order of their use, the most useful first.
 
@@ -80,7 +81,7 @@ G-12 to G-15 come from watching a run. They are in the order of their use, the m
 - **Before.** No database source.
 - **Done.** `Table::on(connection, table)` reads the rows of a table of any connection of the application's database config, in the order of its key: `id`, or the column of `.by(key)`, of unique, non-null integers or texts. The cursor is the last key read, as `n42` or `tC-1`, so a read takes the rows after it, and reads each row once. A record names its values by the row's columns, each the text of its column's value. `tests/table.rs` reads a table by an integer key and by a text key, crashes a run and resumes it after the last key, with a row added before the cursor and one after it, and checks the text of each kind of column. `tests/oracle/` reads 40% of its imports from a table of random rows, with outages on the reads too.
 - **Done later.** `Table::new(table)` names no connection, and reads the work's default one, such as the tenant's database. `.changed_at(column)` reads the rows that changed during the pass by the key once more, up to the latest time at that pass's end. `tests/table.rs` changes rows between the reads, with ties of a time across them, on each kind of time, and from a fixed random sequence. `with-tenantry/tests/tenantry.rs` reads a table of each tenant's database. `.filter(condition)`, since 0.4.1, reads only the rows that meet a condition.
-- **Stays.** A change in the second pass, or one that the row's time doesn't show: it waits for the next run. A column of bytes: a view casts it to text. A run that starts at the last run's latest time, and not with the whole table.
+- **Stays.** A change in the second pass, or one that the row's time doesn't show: it waits for the next run. A column of bytes: a view casts it to text.
 - **Was done when.** `Table::on(connection, table).by("id")` reads rows in key order, with the last key as the cursor. `tests/oracle/` runs it against random rows.
 
 ### G-7: A queued job of Conveyance's own
@@ -188,3 +189,10 @@ Closed by the macro. What it can't do stays a limit of Conveyance.
 - **Done.** `rejected::<F>(run, after)` lists the rejected records of a run. `retry_rejected(&feed, run)` tries those of a done run again, writes the valid ones, and keeps the others with their new errors. `tests/run.rs` retries in each batch size, stops a retry at each statement, and refuses one of a run that isn't done or that a newer run superseded. `tests/production.rs` runs eight retries of one run at once.
 - **Stays.** The order of the writes: a retry writes its older records last. A change of a record's values: the feed's `input` maps them. The application's page of the rejected records, and who may retry them.
 - **Was done when.** A rule that is mended needs no new run for the records that it rejected, and no record is written twice or lost, at whatever statement a retry stops.
+
+### G-22: A sync of only what changed since the last run
+
+- **Before.** Each run read its whole source. `Table::changed_at` read the changes during a run once more, and the next run read the whole table again.
+- **Done.** `.changed_since_last_run(column, overlap)` of a `Table` starts a run at the latest time of the feed's last done run, less the overlap. `Source::continues` and `Source::after_run` let another source do so. `tests/table.rs` changes rows between the runs and between their reads, from a fixed random sequence and on each kind of time, and checks that the copy is the table. It also commits a row late, gives a row a time in the future, and stops a run before its end. `tests/tenants.rs` runs it in two tenants.
+- **Stays.** A row that the table deleted: a run of the whole table finds it. The length of the overlap, and how often to read the whole table: the application's. An API that lists what changed since a time: a source of the application's own.
+- **Was done when.** A run after a done run reads only the rows that changed since, and no change is lost that commits within the overlap.
