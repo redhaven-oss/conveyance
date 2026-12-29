@@ -5,7 +5,7 @@
 )]
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use laravel::config::database::ConnectionConfig;
@@ -33,6 +33,24 @@ pub fn configure() -> ApplicationBuilder {
             config.database.default = "app".into();
             config.database.add_connection("app", database());
         })
+        .booted(async |_| stop_an_endless_loop())
+}
+
+/// How many statements a test may send. The most of a healthy one is about 3,050.
+const STATEMENTS: usize = 5000;
+
+/// Fails a test whose loop never ends, instead of hanging it: each round of a loop of the library
+/// sends a statement. A count doesn't depend on the speed of the machine, as a timeout would.
+fn stop_an_endless_loop() {
+    let sent = AtomicUsize::new(0);
+    db::manager().before_executing(move |query| {
+        assert!(
+            sent.fetch_add(1, Ordering::Relaxed) < STATEMENTS,
+            "a loop never ends: the test sent {STATEMENTS} statements, and then `{}`",
+            query.sql
+        );
+        Ok(())
+    });
 }
 
 /// The database of the application. `CONVEYANCE_TEST_DATABASE` holds the URL of a PostgreSQL,

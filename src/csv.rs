@@ -204,7 +204,7 @@ mod tests {
     fn pages(text: &str, limit: usize) -> Vec<Vec<Vec<String>>> {
         let mut pages = Vec::new();
         let mut from = 0;
-        loop {
+        while pages.len() < 10 {
             let page = read(Cursor::new(text), from, limit, None).unwrap();
             pages.push(page.records);
             if page.end {
@@ -212,6 +212,7 @@ mod tests {
             }
             from = page.next;
         }
+        panic!("the text has no end after 10 pages: {pages:?}");
     }
 
     #[test]
@@ -231,7 +232,8 @@ mod tests {
         for limit in 1..=4 {
             let mut from = 0;
             let mut known = None;
-            loop {
+            for reads in 0.. {
+                assert!(reads < 10, "the text has no end after 10 pages of {limit}");
                 let fresh = read(Cursor::new(TEXT), from, limit, None).unwrap();
                 let page = read(Cursor::new(TEXT), from, limit, known.as_ref()).unwrap();
                 assert_eq!(page, fresh, "a page of {limit} from {from}");
@@ -288,6 +290,14 @@ mod tests {
     }
 
     #[test]
+    fn a_page_before_only_empty_lines_ends_the_text() {
+        let page = read(Cursor::new("id\n1\n\n\n"), 0, 1, None).unwrap();
+
+        assert_eq!(page.records, [["1"]]);
+        assert!(page.end);
+    }
+
+    #[test]
     fn a_record_can_have_fewer_or_more_values_than_the_headers() {
         let page = read(Cursor::new("a,b\n1\n1,2,3\n"), 0, 5, None).unwrap();
 
@@ -337,7 +347,8 @@ mod tests {
             let mut records = Vec::new();
             let mut from = 0;
             let mut known = None;
-            loop {
+            for reads in 0.. {
+                assert!(reads < 10, "the text has no end after 10 pages of {limit}");
                 let fresh = super::read(Cursor::new(text), from, limit, None, &format).unwrap();
                 let page =
                     super::read(Cursor::new(text), from, limit, known.as_ref(), &format).unwrap();
