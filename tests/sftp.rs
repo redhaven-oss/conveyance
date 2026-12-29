@@ -289,6 +289,15 @@ async fn the_reads_after_the_first_of_a_workbook_go_on_from_where_it_stopped() -
         let read = source.read(Some(&cursor), 1_000).await?;
         records += read.records.len();
         reads += 1;
+        // After each read, so that a source that opens the file again fails at once.
+        let sent = served.server.sent() - opened;
+        assert!(
+            sent < bytes.len() as u64,
+            "the {} reads after the first, of a workbook of {} bytes, asked the server for {sent} \
+             bytes",
+            reads - 1,
+            bytes.len()
+        );
         if read.end {
             break;
         }
@@ -296,14 +305,6 @@ async fn the_reads_after_the_first_of_a_workbook_go_on_from_where_it_stopped() -
     }
 
     assert_eq!((records, reads), (20_000, 20));
-    let sent = served.server.sent() - opened;
-    assert!(
-        sent < bytes.len() as u64,
-        "the {} reads after the first, of a workbook of {} bytes, asked the server for {sent} \
-         bytes",
-        reads - 1,
-        bytes.len()
-    );
     Ok(())
 }
 
@@ -333,6 +334,15 @@ async fn the_reads_after_the_first_of_a_parquet_file_go_on_from_where_it_stopped
         let read = source.read(Some(&cursor), 1_000).await?;
         records += read.records.len();
         reads += 1;
+        // After each read, so that a source that opens the file again fails at once.
+        let sent = served.server.sent() - opened;
+        assert!(
+            sent < bytes.len() as u64,
+            "the {} reads after the first, of a Parquet file of {} bytes in one row group, asked the \
+             server for {sent} bytes",
+            reads - 1,
+            bytes.len()
+        );
         if read.end {
             break;
         }
@@ -340,14 +350,6 @@ async fn the_reads_after_the_first_of_a_parquet_file_go_on_from_where_it_stopped
     }
 
     assert_eq!((records, reads), (20_000, 20));
-    let sent = served.server.sent() - opened;
-    assert!(
-        sent < bytes.len() as u64,
-        "the {} reads after the first, of a Parquet file of {} bytes in one row group, asked the \
-         server for {sent} bytes",
-        reads - 1,
-        bytes.len()
-    );
     Ok(())
 }
 
