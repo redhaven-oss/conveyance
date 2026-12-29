@@ -296,7 +296,7 @@ A change that such a run misses stays missing, until the row changes again. So:
 - **Raise the feed's `VERSION`** with a change of the table, the key, the filter, or `input`. The next run then reads the whole table. It also does when the feed has no done run in the tenant, as after a `forget_runs`.
 - **Give each table, and each filter, a feed of its own.** All done runs of the feed's `NAME` in the tenant count, whatever its fields.
 
-A source of your own can do the same, with `Source::continues` and `Source::after_run`.
+A source of your own can do the same. When its `Source::continues` is `true`, a new run starts from the last cursor of the last done run, which suits a source that only grows, such as a log. `Source::after_run` changes that cursor.
 
 ## Changing records
 

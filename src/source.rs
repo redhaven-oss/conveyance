@@ -123,8 +123,8 @@ pub trait Source: Send + Sync {
         false
     }
 
-    /// The cursor of the first read of a new run, or `None` for the start of the source, which is
-    /// the default.
+    /// The cursor of the first read of a new run, or `None` for the start of the source. By default,
+    /// it is the last run's cursor as it is, which suits a source that only grows, such as a log.
     ///
     /// `cursor` is the last cursor of the feed's newest done run in the work's tenant, and
     /// `started` is when that run started. A run calls this only when the source
@@ -135,8 +135,8 @@ pub trait Source: Send + Sync {
     ///
     /// The source's own error. The run stops before it reads.
     fn after_run(&self, cursor: &str, started: Timestamp) -> laravel::Result<Option<String>> {
-        let _ = (cursor, started);
-        Ok(None)
+        let _ = started;
+        Ok(Some(cursor.to_owned()))
     }
 
     /// The source whose records are this source's, each changed by `map` before the run stages

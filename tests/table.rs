@@ -928,7 +928,8 @@ async fn a_changed_source_goes_on_from_the_last_run_too() -> laravel::Result<()>
     assert!(!whole.continues());
     let text = Csv::text(CUSTOMERS);
     assert!(!text.continues());
-    assert_eq!(text.after_run("9/9", laravel::now().timestamp())?, None);
+    let next = text.after_run("9/9", laravel::now().timestamp())?;
+    assert_eq!(next.as_deref(), Some("9/9"), "the default goes on");
     Ok(())
 }
 
