@@ -1,5 +1,7 @@
 //! An application that syncs the customers of a legacy database into its own.
 
+use std::time::Duration;
+
 use laravel::Application;
 use laravel::config::database::{ConnectionConfig, Database};
 use laravel::console::{Console, clap};
@@ -21,21 +23,30 @@ pub struct CustomerInput {
 }
 
 /// The active customers of the table `kunden` of the connection `legacy`.
-pub struct SyncCustomers;
+pub struct SyncCustomers {
+    /// Read the whole table, and not only what changed since the last run.
+    pub whole: bool,
+}
 
 impl Feed for SyncCustomers {
     const NAME: &'static str = "customers";
-    // An older run must not write its older rows over those of a newer one.
+    // An older run must not write its older rows over those of a newer one. No later run would
+    // write the newer ones again.
     const SUPERSEDES: bool = true;
     type Source = Table;
     type Input = CustomerInput;
 
-    // A run reads the table in the order of its key, then the rows that changed meanwhile.
+    // The first run reads the whole table, and a later one what changed since the last run. The
+    // five minutes are for a transaction that commits late.
     fn source(&self) -> Table {
-        Table::on("legacy", "kunden")
+        let customers = Table::on("legacy", "kunden")
             .by("nr")
-            .changed_at("geaendert_am")
-            .filter(col("aktiv").eq(true))
+            .filter(col("aktiv").eq(true));
+        if self.whole {
+            customers.changed_at("geaendert_am")
+        } else {
+            customers.changed_since_last_run("geaendert_am", Duration::from_mins(5))
+        }
     }
 
     fn input(&self, record: &Record) -> Value {
@@ -66,12 +77,16 @@ impl Feed for SyncCustomers {
 /// Sync the customers of the legacy database.
 #[derive(clap::Parser)]
 #[command(name = "customers:sync")]
-struct Sync;
+struct Sync {
+    /// Read the whole table, and not only what changed since the last run
+    #[arg(long)]
+    whole: bool,
+}
 
 #[laravel::console::command]
 impl Sync {
     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
-        let report = run(&SyncCustomers).await?;
+        let report = run(&SyncCustomers { whole: self.whole }).await?;
         console.info(format!(
             "{} customers, {} written, {} rejected.",
             report.read, report.written, report.rejected

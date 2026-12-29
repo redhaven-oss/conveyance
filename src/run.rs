@@ -662,6 +662,10 @@ pub async fn prune_quarantine<F: Feed>(older_than: Duration) -> laravel::Result<
 /// A run ended when it is done, superseded, or cancelled. A run that failed can go on, so it stays
 /// until it ends. [`cancel`] one that no call will resume.
 ///
+/// A source that [`continues`](Source::continues) from the last done run, such as
+/// [`Table::changed_since_last_run`](crate::Table::changed_since_last_run), starts from the whole
+/// source again once that run is gone.
+///
 /// The run's row goes last, after deletes of at most 500 records each. So a call that stops leaves
 /// the run for the next call. With the row go the records that a [`retry_rejected`] at the same time
 /// rejected again.
@@ -1339,6 +1343,19 @@ fn newest<F: Feed>(tenant: &Tenant) -> db::Builder {
         .use_write_connection()
 }
 
+async fn last_done<F: Feed>(tenant: &Tenant) -> laravel::Result<Option<(String, Timestamp)>> {
+    let version = F::VERSION.map(|version| col("version").eq(i64::from(version)));
+    db::table(RUNS)
+        .select(["cursor", "started_at"])
+        .filter(of_the_feed::<F>(tenant) & col("status").eq("done"))
+        .filter(version)
+        .order_by(col("started_at").desc())
+        .order_by(col("id").desc())
+        .use_write_connection()
+        .first()
+        .await
+}
+
 async fn supersede<F: Feed>(tenant: &Tenant) -> laravel::Result<()> {
     let newest: Option<(Timestamp, Uuid)> = newest::<F>(tenant).first().await?;
     if let Some((started, id)) = newest {
@@ -1488,7 +1505,14 @@ async fn fetch<F: Feed>(
     progress: &Progress,
 ) -> laravel::Result<Option<Progress>> {
     let limit = feed.batch_size().max(1);
-    let read = Box::pin(source.read(progress.cursor.as_deref(), limit)).await?;
+    let mut cursor = progress.cursor.clone();
+    if cursor.is_none()
+        && source.continues()
+        && let Some((last, started)) = last_done::<F>(tenant).await?
+    {
+        cursor = source.after_run(&last, started)?;
+    }
+    let read = Box::pin(source.read(cursor.as_deref(), limit)).await?;
     if progress.fetched == 0 {
         has_columns::<F>(&read.records)?;
     }

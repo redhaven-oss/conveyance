@@ -4,10 +4,14 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::*;
-use laravel::db;
+use laravel::db::{self, values};
 use laravel::http::StatusCode;
-use redhaven_conveyance::{Error, NoTenant, RunsQuery, forget_tenant, resume, run, start, status};
+use redhaven_conveyance::{
+    Batch, Error, Feed, NoTenant, RunsQuery, Table, forget_tenant, resume, run, start, status,
+};
 use redhaven_tenant_contract::{Current, Tenancy};
 
 redhaven_tenant_contract::tenancy!(Tenancy::new("conveyance-tests"));
@@ -67,6 +71,48 @@ async fn two_tenants_run_one_feed_and_each_has_its_own_rows() -> laravel::Result
     let staged = staged().await?;
     assert_eq!(of_the_tenant(&staged, "acme", |row| &row.0).len(), 6);
     assert_eq!(of_the_tenant(&staged, "globex", |row| &row.0).len(), 1);
+    Ok(())
+}
+
+/// The customers of `legacy_changes` that changed since the last run.
+struct Changes;
+
+impl Feed for Changes {
+    const NAME: &'static str = "customers";
+    type Source = Table;
+    type Input = CustomerInput;
+
+    fn source(&self) -> Table {
+        Table::new("legacy_changes").changed_since_last_run("version", Duration::ZERO)
+    }
+
+    async fn write(&self, rows: Vec<CustomerInput>, batch: &Batch) -> laravel::Result<()> {
+        write_customers(rows, batch).await
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn a_tenant_syncs_what_changed_since_its_own_last_run() -> laravel::Result<()> {
+    let row = |id: i64| {
+        values! {
+            id: id,
+            version: id,
+            customer_id: format!("C-{id}"),
+            email: "ada@example.com",
+            name: "Ada",
+            seats: "1",
+        }
+    };
+    db::table("legacy_changes")
+        .insert(vec![row(1), row(2), row(3)])
+        .await?;
+    assert_eq!(within(tenant("acme"), run(&Changes)).await?.read, 3);
+    assert_eq!(
+        within(tenant("globex"), run(&Changes)).await?.read,
+        3,
+        "acme's run is none of globex"
+    );
+    assert_eq!(within(tenant("acme"), run(&Changes)).await?.read, 1);
     Ok(())
 }
 

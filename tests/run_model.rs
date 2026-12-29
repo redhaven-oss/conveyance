@@ -43,6 +43,13 @@ const OUTSIDE_THE_MODEL: &[(&str, &str)] = &[
          the run.",
     ),
     (
+        "run::last_done",
+        "Reads the cursor of the feed's last done run, in the `Read` step before the source's \
+         read, for a source that `continues`. It writes nothing, and only chooses where the first \
+         read starts. A done run covers each change up to its cursor, so each done run is a right \
+         start, also when two workers of the run find two of them.",
+    ),
+    (
         "run::unstage",
         "Deletes the staging of a done run, after `run::advance` returns, for a feed whose \
          `KEEPS_STAGING` is false. The model's feed keeps its staging, and a done run reads its \
@@ -77,7 +84,7 @@ const AWAITS: &[(&str, &[&str])] = &[
     ("run::fail", &["update"]),
     (
         "run::fetch",
-        &["read", "transaction(Ok)", "update", "insert"],
+        &["last_done", "read", "transaction(Ok)", "update", "insert"],
     ),
     ("run::finish", &["transaction(Ok)", "update", "finish"]),
     ("run::notify", &["after_batch"]),

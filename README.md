@@ -194,6 +194,7 @@ Conveyance reads CSV, XLSX, Parquet, REST APIs, and tables of a database:
 - `Table::on("legacy", "customers")` reads a table of the connection `legacy` of the application's database config, in the order of its key, `id`. `.by("code")` names another key.
 - `Table::new("legacy_customers")` reads a table of the work's default connection. A tenancy package that gives each tenant a database, and makes it that connection, has each tenant read its own table.
 - `.changed_at("updated_at")` names the column that holds the time of each row's last change. A run then reads the rows that changed while it read the table once more, before it ends.
+- `.changed_since_last_run("updated_at", Duration::from_mins(5))` reads only [the rows that changed since the last run](#syncing-only-what-changed).
 - `.filter(col("status").eq("active"))` reads only the rows that meet a condition of `laravel::db`. Each call adds its condition with `and`.
 - `Rest::new(request)` reads the pages of an API, from a request of `laravel::http::client`, with its URL, its auth, and its headers.
 
@@ -257,6 +258,45 @@ A `Table` record names its values by the row's columns. Each value is the text o
 A `Table` with `.changed_at("updated_at")` has a second pass. The run notes the latest time of the table at its start, and again when it has read each row in the order of the key. Then it reads the rows whose time is after the first and not after the second. So it reads a row again that changed behind the cursor, and a new row with a key before the cursor. A row can be in the run twice, with its later values last, and the run's counts count both. So the feed's `write` must replace the row that it wrote before, as an upsert does. The second pass ends at the second time, so a table that always changes doesn't hold a run. The column holds timestamps, or integers or texts that grow with each change. A row whose time is null is read once. An index of the column and the key serves the second pass.
 
 `Source` is the trait for another source: `read(cursor, limit)` returns a page of records, the next cursor, and whether the source ended. The cursor is the whole state, and the run stores it.
+
+## Syncing only what changed
+
+By default, each run reads its whole source. A `Table` with `.changed_since_last_run(column, overlap)` reads the whole table in the feed's first run, and then only the rows that changed since the last run that is done:
+
+```rust
+use std::time::Duration;
+
+struct SyncCustomers {
+    whole: bool,
+}
+
+impl Feed for SyncCustomers {
+    const SUPERSEDES: bool = true;
+
+    fn source(&self) -> Table {
+        let table = Table::on("legacy", "customers");
+        if self.whole {
+            table.changed_at("updated_at")
+        } else {
+            table.changed_since_last_run("updated_at", Duration::from_mins(5))
+        }
+    }
+    // ...
+}
+```
+
+A run starts at the latest time that the last done run read up to, less the overlap, and reads up to the table's latest time. A run that failed or was cancelled moves nothing, so the next one reads its changes too. An index of the column and the key serves the reads. It needs no migration: the last done run's row in `conveyance_runs` holds the time.
+
+A change that such a run misses stays missing, until the row changes again. So:
+
+- **Give an overlap longer than the longest transaction that writes the table**, and than the lag of a read replica. A transaction can commit a row with a time that a run already read past. The rows of the overlap are read again in each run, so `write` must replace them, as an upsert does.
+- **Never delete in `finish` what such a run didn't write.** Those are the rows that didn't change. Return before the delete when `self.whole` is `false`.
+- **Give the feed `SUPERSEDES`.** Without it, an older run that a call resumes late, or a retry of its rejected records, writes its older rows over newer ones, and no later run writes the newer ones again.
+- **Run the whole table now and then**, such as once a night, with `whole: true`. Only that sees a row that the table deleted, one that left the `.filter`, a change that doesn't move the time, a new row whose time is null, and a row that an earlier run rejected before its rule was mended. The next run goes on from it.
+- **Raise the feed's `VERSION`** with a change of the table, the key, the filter, or `input`. The next run then reads the whole table. It also does when the feed has no done run in the tenant, as after a `forget_runs`.
+- **Give each table, and each filter, a feed of its own.** All done runs of the feed's `NAME` in the tenant count, whatever its fields.
+
+A source of your own can do the same. When its `Source::continues` is `true`, a new run starts from the last cursor of the last done run, which suits a source that only grows, such as a log. `Source::after_run` changes that cursor.
 
 ## Changing records
 
@@ -356,7 +396,7 @@ async fn finish(&self, run: &Run) -> laravel::Result<()> {
 }
 ```
 
-A record in the quarantine wrote no row, so the delete would delete its row too. And an empty source would delete each row. So the example skips the delete after a run that rejected a record, or read none. A `finish` that fails rolls back, the run stays undone, and a resume runs `finish` again.
+A record in the quarantine wrote no row, so the delete would delete its row too. And an empty source would delete each row. So the example skips the delete after a run that rejected a record, or read none. A run that reads [only what changed](#syncing-only-what-changed) must skip it too. A `finish` that fails rolls back, the run stays undone, and a resume runs `finish` again.
 
 ## One run takes over from the older ones
 
@@ -450,7 +490,7 @@ redhaven_conveyance::forget_runs::<ImportCustomers>(365 * DAY).await?;
 
 A run ended when it is done, superseded, or cancelled. Each other run can go on, so it keeps everything. A failed run that no one resumes keeps its records for good, so [cancel](#cancelling-a-run) it. `runs` finds such runs, with `RunsQuery::default().state(State::Failed).unchanged_for(30 * DAY)`.
 
-What they delete is gone for good. They delete in short statements, and a call that stops leaves the rest to the next one. The rows that `write` wrote stay. A `resume` of a forgotten run is `Error::UnknownRun`.
+What they delete is gone for good. They delete in short statements, and a call that stops leaves the rest to the next one. The rows that `write` wrote stay. A `resume` of a forgotten run is `Error::UnknownRun`. A feed that syncs [only what changed](#syncing-only-what-changed) reads its whole table again once its last done run is forgotten.
 
 A feed that needs no audit trail of its records sets `const KEEPS_STAGING: bool = false;`. Then the resume that ends a run deletes the run's staging, a batch at a time. A resume of a done run deletes what is left, as after a stop. The run's row and its quarantine stay. A superseded or cancelled run keeps its staging until a `prune`.
 
@@ -649,6 +689,7 @@ A test without the tenancy package passes work that fails in production, such as
 - An SFTP login answers one prompt, with the password. A server that asks for more, such as a one-time code, stops the run. An SSH agent needs a Unix socket, so on Windows its login stops the run. Conveyance checks no host certificate: a host with only a `@cert-authority` line in the `known_hosts` file stops the run.
 - A `Table` without `changed_at` reads in the order of its key, once. So a row that changes after the run read it, or a new row with a key before the cursor, waits for the next run. A key of texts is in the order of the column's collation, the same in each read.
 - A `Table` with `changed_at` sees a change by the row's time. These changes wait for the next run: one in the second pass, one that doesn't move the time, one in the same tick of the column as the latest time at the start or at the end of the first pass, and one of a transaction that commits, or that reaches a read replica, after the run read past its time. A SQLite time is a text, and a text of another format sorts elsewhere, so give each the same format.
+- A `Table` with `changed_since_last_run` starts no later than the last run did, on the clock of UTC, so a time in the future, such as `9999-12-31`, doesn't hold the next runs. In a column of a local time behind UTC, such a row hides the changes of the hours between the two. A column of integers, or of texts that aren't timestamps, has no such check. It takes only an overlap of `Duration::ZERO`, so give such a table more whole runs.
 - `Table::on` reads its named connection whatever the work's tenant, and `Table::new` reads the work's default connection. With one database for all tenants, it reads the rows of each tenant that the table holds, unless the feed's `source` gives it a `.filter` on the tenant's column. `source` runs in the work's tenant, so it can take the tenant from the tenancy package. Conveyance adds no such filter itself.
 - A resume of a `Table` with a `.filter` reads on with the filter that the feed gives then. A row before the checkpoint that only the new filter takes isn't in the run. Change the feed's `VERSION` with its filter, and keep a value such as the start of a period the same for the whole run. A row that leaves the filter isn't read again, so what an earlier run wrote of it stays, unless the feed's `finish` deletes what the run didn't write.
 - A `Rest` resume holds one page in memory: the whole response at its fetch, and then the page's records that no batch read yet. Ask the API for smaller pages where a page doesn't fit in memory.

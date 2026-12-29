@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.1
+
+The changes since 0.6.0. Migrations: none.
+
+### Added
+
+- `Table::changed_since_last_run(column, overlap)` syncs only the rows that changed since the feed's last done run. The first run reads the whole table. A feed whose `finish` deletes what the run didn't write must not do so in such a run. "Syncing only what changed" in the README has the rules.
+- `Source::continues` and `Source::after_run` let a source of your own do the same.
+
+**All changes:** https://github.com/redhaven-oss/conveyance/compare/v0.6.0...v0.6.1
+
 ## 0.6.0
 
 The changes since 0.5.7. Migrations: none.

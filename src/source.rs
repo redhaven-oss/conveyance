@@ -114,6 +114,31 @@ pub trait Source: Send + Sync {
         limit: usize,
     ) -> impl Future<Output = laravel::Result<Records>> + Send;
 
+    /// Whether a new run goes on from the feed's last done run, and not from the start of the
+    /// source. It is `false` by default. [`Table::changed_since_last_run`] makes it `true`.
+    ///
+    /// When it is `true`, the first read of a run gets its cursor from
+    /// [`after_run`](Source::after_run).
+    fn continues(&self) -> bool {
+        false
+    }
+
+    /// The cursor of the first read of a new run, or `None` for the start of the source. By default,
+    /// it is the last run's cursor as it is, which suits a source that only grows, such as a log.
+    ///
+    /// `cursor` is the last cursor of the feed's newest done run in the work's tenant, and
+    /// `started` is when that run started. A run calls this only when the source
+    /// [`continues`](Source::continues), and only after a done run. A feed with a
+    /// [`VERSION`](crate::Feed::VERSION) goes on only from a run of that version.
+    ///
+    /// # Errors
+    ///
+    /// The source's own error. The run stops before it reads.
+    fn after_run(&self, cursor: &str, started: Timestamp) -> laravel::Result<Option<String>> {
+        let _ = started;
+        Ok(Some(cursor.to_owned()))
+    }
+
     /// The source whose records are this source's, each changed by `map` before the run stages
     /// it. The cursor is this source's.
     ///
@@ -156,6 +181,14 @@ impl<S: Source> Source for Mapped<S> {
         let records = read.records.into_iter().map(|record| (self.map)(record));
 
         Ok(Records::new(records.collect(), read.cursor, read.end))
+    }
+
+    fn continues(&self) -> bool {
+        self.source.continues()
+    }
+
+    fn after_run(&self, cursor: &str, started: Timestamp) -> laravel::Result<Option<String>> {
+        self.source.after_run(cursor, started)
     }
 }
 
@@ -1287,7 +1320,13 @@ fn without_query(url: &str) -> &str {
 /// with a key before the cursor. [`changed_at`](Table::changed_at) reads such a row in the same
 /// run.
 ///
+/// Each run reads the whole table. With
+/// [`changed_since_last_run`](Table::changed_since_last_run), a run reads only the rows that
+/// changed since the last one.
+///
 /// ```
+/// use std::time::Duration;
+///
 /// use laravel::db::col;
 /// use redhaven_conveyance::Table;
 ///
@@ -1295,6 +1334,8 @@ fn without_query(url: &str) -> &str {
 /// let legacy = Table::on("legacy", "customers");
 /// let by_code = Table::on("legacy", "customers").by("code");
 /// let live = Table::on("legacy", "customers").changed_at("updated_at");
+/// let changes = Table::on("legacy", "customers")
+///     .changed_since_last_run("updated_at", Duration::from_mins(5));
 /// let active = Table::on("legacy", "customers").filter(col("active").eq(true));
 /// ```
 #[derive(Clone, Debug)]
@@ -1303,6 +1344,7 @@ pub struct Table {
     name: Arc<str>,
     key: Arc<str>,
     changed_at: Option<Arc<str>>,
+    overlap: Option<Duration>,
     filters: Vec<db::Condition>,
 }
 
@@ -1323,6 +1365,7 @@ impl Table {
             name: table.into(),
             key: Arc::from("id"),
             changed_at: None,
+            overlap: None,
             filters: Vec::new(),
         }
     }
@@ -1337,6 +1380,7 @@ impl Table {
             name: table.into(),
             key: Arc::from("id"),
             changed_at: None,
+            overlap: None,
             filters: Vec::new(),
         }
     }
@@ -1378,6 +1422,76 @@ impl Table {
     #[must_use]
     pub fn changed_at(mut self, column: impl Into<Arc<str>>) -> Self {
         self.changed_at = Some(column.into());
+        self.overlap = None;
+        self
+    }
+
+    /// Reads only the rows that changed since the feed's last done run, by the time of their last
+    /// change in the column `column`, such as `updated_at`.
+    ///
+    /// The first run reads the whole table, as with [`changed_at`](Self::changed_at). Each later
+    /// run starts at the latest time that the last done run read up to, less `overlap`, in whole
+    /// seconds. It reads the rows from there up to the table's latest time, in the order of the
+    /// time, then of the key. A run that failed or was cancelled moves nothing, so the next run
+    /// reads its changes too.
+    ///
+    /// **A row that a run misses stays missing**, since no later run reads it, until it changes
+    /// again. So give an `overlap` longer than the longest transaction that writes the table, and
+    /// than the lag of a read replica: a transaction can commit a row with a time that a run
+    /// already read past. Five minutes suit most applications. The rows of the overlap are read
+    /// again in each run, so the feed's [`write`](crate::Feed::write) must replace the row that
+    /// it wrote before, as an upsert does.
+    ///
+    /// **Never delete in [`finish`](crate::Feed::finish) the rows that such a run didn't write.**
+    /// They are the rows that didn't change.
+    ///
+    /// Give the feed [`SUPERSEDES`](crate::Feed::SUPERSEDES). Without it, an older run that a call
+    /// resumes late, or a retry of its rejected records, writes its older rows over newer ones, and
+    /// no later run writes the newer ones again.
+    ///
+    /// These need a run of the whole table, from the same feed with
+    /// [`changed_at`](Self::changed_at) in place of this, such as once a night:
+    ///
+    /// - A row that the table deleted, or that left the [`filter`](Self::filter).
+    /// - A change that doesn't move the row's time, and a new row whose time is null.
+    /// - A row that an earlier run rejected, once the feed's rule is mended.
+    ///
+    /// The next run goes on from that one. A run also reads the whole table when the feed has no
+    /// done run in the tenant, as after a [`forget_runs`](crate::forget_runs), or none of its
+    /// [`VERSION`](crate::Feed::VERSION). So raise the version with a change of the table, the
+    /// key, the filter, or the feed's [`input`](crate::Feed::input).
+    ///
+    /// All done runs of the feed's [`NAME`](crate::Feed::NAME) in the tenant count, whatever the
+    /// feed's fields. So give two tables, or two filters, a feed each.
+    ///
+    /// A time in the future, such as `9999-12-31`, doesn't hold the next runs: a run starts no
+    /// later than the last one did, on the clock of UTC. Its row is read in each run. In a column of
+    /// a local time behind UTC, such a row still hides the changes of the hours between the two. A
+    /// column of integers, or of texts that aren't timestamps, has no such check, and takes only
+    /// an `overlap` of [`Duration::ZERO`].
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use redhaven_conveyance::Table;
+    ///
+    /// fn customers(whole: bool) -> Table {
+    ///     let table = Table::on("legacy", "customers");
+    ///     if whole {
+    ///         table.changed_at("updated_at")
+    ///     } else {
+    ///         table.changed_since_last_run("updated_at", Duration::from_mins(5))
+    ///     }
+    /// }
+    /// ```
+    #[must_use]
+    pub fn changed_since_last_run(
+        mut self,
+        column: impl Into<Arc<str>>,
+        overlap: Duration,
+    ) -> Self {
+        self.changed_at = Some(column.into());
+        self.overlap = Some(overlap);
         self
     }
 
@@ -1455,8 +1569,41 @@ impl Source for Table {
                 };
                 (rows, changes, end)
             }
+            Pass::Since(from) => match self.latest(time).await? {
+                Some(until) => {
+                    let since = col(time).ge(from.value());
+                    let rows = self.up_to(time, &until, Some(since), limit).await?;
+                    let end = rows.len() < limit;
+                    let last = rows.last();
+                    let changes = Pass::Changes {
+                        until,
+                        time: last.map(|row| self.time_in(row, time)).transpose()?,
+                        after: last.map(|row| self.key_in(row)).transpose()?,
+                    };
+                    (rows, changes, end)
+                }
+                None => (Vec::new(), Pass::Since(from), true),
+            },
         };
         Ok(records_of(rows, pass.cursor(), end))
+    }
+
+    fn continues(&self) -> bool {
+        self.overlap.is_some()
+    }
+
+    fn after_run(&self, cursor: &str, started: Timestamp) -> laravel::Result<Option<String>> {
+        let Some(
+            Pass::Keys {
+                mark: Some(last), ..
+            }
+            | Pass::Changes { until: last, .. }
+            | Pass::Since(last),
+        ) = Pass::of(cursor)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Pass::Since(self.start(last, started)?).cursor()))
     }
 }
 
@@ -1496,7 +1643,9 @@ impl Table {
             .await?;
         match latest.and_then(|row| row.0.into_iter().next()) {
             Some((_, value)) if !matches!(value.kind, Kind::Null) => {
-                Ok(Some(value.time().ok_or_else(|| self.no_time(time))?))
+                let latest = value.time().ok_or_else(|| self.no_time(time))?;
+                self.allows(&latest)?;
+                Ok(Some(latest))
             }
             _ => Ok(None),
         }
@@ -1521,18 +1670,57 @@ impl Table {
                 .await?;
         }
         if rows.len() < limit {
-            let later: Vec<Fields> = self
-                .rows()
-                .filter(col(time).le(until.value()))
-                .when_some(at, |rows, at| rows.filter(col(time).gt(at.value())))
-                .order_by(time)
-                .order_by(&*self.key)
-                .limit(rows_of(limit - rows.len()))
-                .get()
-                .await?;
-            rows.extend(later);
+            let later = at.map(|at| col(time).gt(at.value()));
+            rows.extend(self.up_to(time, until, later, limit - rows.len()).await?);
         }
         Ok(rows)
+    }
+
+    async fn up_to(
+        &self,
+        time: &str,
+        until: &Key,
+        from: Option<db::Condition>,
+        limit: usize,
+    ) -> laravel::Result<Vec<Fields>> {
+        self.rows()
+            .filter(col(time).le(until.value()))
+            .filter(from)
+            .order_by(time)
+            .order_by(&*self.key)
+            .limit(rows_of(limit))
+            .get()
+            .await
+    }
+
+    fn allows(&self, latest: &Key) -> Result<(), Error> {
+        match self.overlap {
+            Some(overlap) if !overlap.is_zero() && latest.clock().is_none() => {
+                Err(Error::Unreadable {
+                    record: 0,
+                    message: format!(
+                        "the time \"{}\" of {} is no timestamp such as 2026-12-24T10:00:00, so it \
+                         has no overlap; give `changed_since_last_run` an overlap of \
+                         `Duration::ZERO`",
+                        latest.text(),
+                        self.shown()
+                    ),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn start(&self, last: Key, started: Timestamp) -> Result<Key, Error> {
+        self.allows(&last)?;
+        let started = Key::Text(started.to_string()).clock();
+        let (Some((clock, separator)), Some((started, _))) = (last.clock(), started) else {
+            return Ok(last);
+        };
+        let from = clock
+            .min(started)
+            .saturating_sub(self.overlap.unwrap_or_default());
+        Ok(Key::Text(shown_with(from, separator)))
     }
 
     async fn pass(&self, time: &str, cursor: Option<&str>) -> laravel::Result<Pass> {
@@ -1614,6 +1802,7 @@ enum Pass {
         time: Option<Key>,
         after: Option<Key>,
     },
+    Since(Key),
 }
 
 impl Pass {
@@ -1624,6 +1813,7 @@ impl Pass {
             Self::Changes { until, time, after } => {
                 serde_json::json!([until.to_string(), shown(time), shown(after)])
             }
+            Self::Since(from) => serde_json::json!([from.to_string()]),
         }
         .to_string()
     }
@@ -1635,9 +1825,12 @@ impl Pass {
             .map(|part| part.as_deref().map(key_of).transpose())
             .collect();
         let mut keys = keys.ok()?.into_iter();
-        match (keys.next()?, keys.next()?, keys.next(), keys.next()) {
-            (mark, after, None, None) => Some(Self::Keys { mark, after }),
-            (Some(until), time, Some(after), None) => Some(Self::Changes { until, time, after }),
+        match (keys.next()?, keys.next(), keys.next(), keys.next()) {
+            (Some(from), None, None, None) => Some(Self::Since(from)),
+            (mark, Some(after), None, None) => Some(Self::Keys { mark, after }),
+            (Some(until), Some(time), Some(after), None) => {
+                Some(Self::Changes { until, time, after })
+            }
             _ => None,
         }
     }
@@ -1656,6 +1849,33 @@ impl Key {
             Self::Text(key) => key.into(),
         }
     }
+
+    fn text(&self) -> String {
+        match self {
+            Self::Number(key) => key.to_string(),
+            Self::Text(key) => key.clone(),
+        }
+    }
+
+    fn clock(&self) -> Option<(DateTime, char)> {
+        let text = self.text();
+        let seconds = text.get(..SECONDS)?;
+        let separator = seconds.chars().nth(DATE)?;
+        let clock: DateTime = seconds.parse().ok()?;
+        (shown_with(clock, separator) == seconds).then_some((clock, separator))
+    }
+}
+
+const DATE: usize = "2026-12-24".len();
+const SECONDS: usize = "2026-12-24T10:00:00".len();
+
+fn shown_with(clock: DateTime, separator: char) -> String {
+    let text = clock.to_string();
+    text.chars()
+        .take(SECONDS)
+        .enumerate()
+        .map(|(at, char)| if at == DATE { separator } else { char })
+        .collect()
 }
 
 impl std::fmt::Display for Key {
@@ -2669,6 +2889,41 @@ mod tests {
                 matches!(position(other), Err(Error::InvalidCursor { cursor }) if cursor == other),
                 "{other}"
             );
+        }
+    }
+
+    #[test]
+    fn a_run_starts_the_overlap_before_the_last_time_and_no_later_than_the_last_run() {
+        let started = "2026-12-24T10:00:00.7Z".parse().unwrap();
+        let start = |last: &str, overlap| {
+            let table = Table::new("customers").changed_since_last_run("updated_at", overlap);
+            let start = table.start(Key::Text(last.to_owned()), started);
+            start.ok().map(|start| start.text())
+        };
+        let minutes = Duration::from_mins(5);
+        for (last, overlap, expected) in [
+            ("2026-12-24T09:00:00.25", minutes, "2026-12-24T08:55:00"),
+            ("2026-12-24 00:03:00", minutes, "2026-12-23 23:58:00"),
+            ("2026-12-24 09:00:00+00:00", minutes, "2026-12-24 08:55:00"),
+            (
+                "2026-12-24T09:00:00",
+                Duration::from_millis(500),
+                "2026-12-24T08:59:59",
+            ),
+            ("2026-12-24T10:00:01", Duration::ZERO, "2026-12-24T10:00:00"),
+            ("9999-12-31 23:59:59", minutes, "2026-12-24 09:55:00"),
+            ("20261224T090000.000", Duration::ZERO, "20261224T090000.000"),
+            ("v7", Duration::ZERO, "v7"),
+        ] {
+            assert_eq!(start(last, overlap).as_deref(), Some(expected), "{last}");
+        }
+        for last in [
+            "20261224T090000.000",
+            "2026-12-24",
+            "v7",
+            "\u{fc}ber den Tag hinaus",
+        ] {
+            assert_eq!(start(last, minutes), None, "{last}");
         }
     }
 
