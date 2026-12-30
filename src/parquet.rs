@@ -634,7 +634,8 @@ mod tests {
                 let groups = row_groups(&reader).unwrap();
                 let mut pages = Pages::start(&reader, &groups, at(0, 0), length).unwrap();
                 let mut from = at(0, 0);
-                loop {
+                for reads in 0.. {
+                    assert!(reads < 10, "the file has no end after 10 pages of {limit}");
                     let next = pages.page(limit).unwrap();
                     assert_eq!(
                         next,

@@ -196,7 +196,7 @@ impl Feed for Crossed {
                 .await?;
             // SQLite runs one transaction at a time, so there the other run would never come.
             if at == 0 && write < 2 && driver() != Driver::Sqlite {
-                self.met.wait().await;
+                soon(self.met.wait()).await;
             }
         }
         Ok(())
@@ -291,6 +291,13 @@ async fn a_worker_that_stops_leaves_the_run_to_the_next_one() {
         .await;
 }
 
+/// Waits for another worker, and fails when that one ends without the step, instead of hanging.
+async fn soon<T>(step: impl Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(10), step)
+        .await
+        .expect("the other worker gets to its step")
+}
+
 /// The first write of the run has begun, and its transaction is open.
 static WRITING: Notify = Notify::const_new();
 /// The delete of the tenant's rows is done.
@@ -302,7 +309,7 @@ struct UntilForgotten;
 impl Source for UntilForgotten {
     async fn read(&self, cursor: Option<&str>, limit: usize) -> laravel::Result<Records> {
         if cursor.is_some() {
-            FORGOTTEN.notified().await;
+            soon(FORGOTTEN.notified()).await;
         }
         Csv::text(CUSTOMERS).read(cursor, limit).await
     }
@@ -349,7 +356,7 @@ async fn a_run_in_progress_of_a_forgotten_tenant_stops_and_leaves_no_row_behind(
                     let report = Box::pin(within(tenant("acme"), resume(&SlowWrite, id))).await;
                     return report.map(|report| report.read);
                 }
-                WRITING.notified().await;
+                soon(WRITING.notified()).await;
                 let deleted = within(tenant("acme"), forget_tenant()).await;
                 FORGOTTEN.notify_one();
                 deleted
@@ -616,7 +623,7 @@ async fn a_run_that_is_forgotten_during_a_retry_leaves_no_rejected_record_behind
                     if retries {
                         return retry_rejected(&SlowRetry, id).await.map(|_| 0);
                     }
-                    RETRYING.notified().await;
+                    soon(RETRYING.notified()).await;
                     forget_runs::<ImportCustomers>(age).await
                 }))
                 .await;

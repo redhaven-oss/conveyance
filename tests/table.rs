@@ -978,7 +978,8 @@ async fn random_changes_between_the_runs_lose_no_change() -> laravel::Result<()>
                 Some(last) => source.after_run(last, laravel::now().timestamp())?,
                 None => None,
             };
-            loop {
+            for pages in 0.. {
+                assert!(pages < 1000, "case {case}: the source never ends");
                 let page = source.read(cursor.as_deref(), limit).await?;
                 read += page.records.len();
                 copy.extend(read_of(&page.records));

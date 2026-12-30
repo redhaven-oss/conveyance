@@ -3263,6 +3263,23 @@ async fn a_run_that_a_newer_one_did_not_see_supersedes_itself() -> laravel::Resu
 }
 
 #[laravel::test(app = common::create)]
+async fn a_resume_of_a_done_run_supersedes_none() -> laravel::Result<()> {
+    let old = start(&LatestCustomers::of(VALID)).await?;
+    let feed = LatestCustomers::of(NEWER);
+    let new = run(&feed).await?;
+    // As a run that failed before its feed had `SUPERSEDES`.
+    db::table("conveyance_runs")
+        .filter(col("id").eq(old))
+        .update(values! { status: "failed" })
+        .await?;
+
+    assert_eq!(resume(&feed, new.run).await?, new);
+
+    assert_eq!(state_of::<LatestCustomers>(old).await?, (State::Failed, 0));
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
 async fn a_newer_run_supersedes_only_older_runs_of_its_feed_and_tenant() -> laravel::Result<()> {
     let feed = LatestCustomers::of(VALID);
     let other_feed = start(&SyncCustomers::of(VALID)).await?;
@@ -3950,6 +3967,21 @@ async fn a_retry_writes_the_records_that_the_mended_feed_takes() -> laravel::Res
         .flat_map(mended_customers)
         .collect();
     assert_eq!(customers().await?, expected);
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_retry_changes_no_other_run(app: laravel::Application) -> laravel::Result<()> {
+    app.freeze_time();
+    let feed = ImportCustomers::of(CUSTOMERS);
+    let id = run(&feed).await?.run;
+    let other = run(&feed).await?.run;
+    let before = status::<ImportCustomers>(other).await?;
+    app.travel(std::time::Duration::from_hours(1));
+
+    retry_rejected(&MendedCustomers::in_batches_of(500), id).await?;
+
+    assert_eq!(status::<ImportCustomers>(other).await?, before);
     Ok(())
 }
 
