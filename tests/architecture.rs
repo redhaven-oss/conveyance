@@ -460,6 +460,33 @@ fn the_parsers_keep_the_framework_out() {
     );
 }
 
+/// The README's Rust examples compile with the versions of `readme/Cargo.toml`.
+#[test]
+fn the_readme_names_the_versions_that_its_examples_compile_with() {
+    let readme = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))
+        .expect("README.md is readable");
+    let compiled = manifest("readme");
+    let named: Vec<_> = readme
+        .split("```toml\n")
+        .skip(1)
+        .filter_map(|block| block.split("```").next())
+        .flat_map(str::lines)
+        .filter(|line| line.contains(" = ") && !line.starts_with("redhaven-conveyance = "))
+        .collect();
+    let broken: Vec<_> = named
+        .iter()
+        .filter(|line| !compiled.lines().any(|other| other == **line))
+        .collect();
+
+    assert!(!named.is_empty(), "README.md names no dependency");
+    assert!(
+        broken.is_empty(),
+        "\nREADME.md tells an application to add these dependencies, but `readme/Cargo.toml` has \
+         other ones, so the README's examples aren't compiled with them:\n{broken:#?}\nWrite the \
+         same line in both.\n",
+    );
+}
+
 #[test]
 fn each_member_of_the_workspace_is_never_published() {
     let root = manifest(".");

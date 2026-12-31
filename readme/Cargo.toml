@@ -1,0 +1,32 @@
+[package]
+name = "redhaven-conveyance-readme"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The Rust examples of Conveyance's README, compiled. Never published."
+license.workspace = true
+repository.workspace = true
+# `tests/examples.rs` checks that each Rust example of `README.md` is in this crate, token for token.
+# It is laid out as an application, so that the paths in the examples exist.
+publish = false
+
+# Its library is empty, and needs nothing. So a build of the workspace's libraries, such as
+# `cargo doc` in `scripts/check`, builds no driver and no Tenantry for it.
+[dev-dependencies]
+laravel-rust = { version = "0.7", default-features = false, features = [
+    "database-mysql",
+    "database-postgres",
+    "database-sqlite",
+] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "metrics", "reqwest-blocking-client"] }
+opentelemetry_sdk = "0.33"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+redhaven-conveyance = { path = ".." }
+redhaven-tenantry = "0.16"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing-opentelemetry = "0.34"
+tracing-subscriber = "0.3"
+
+[lints]
+workspace = true
