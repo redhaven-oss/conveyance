@@ -15,7 +15,7 @@ Conveyance holds tenant data. It reads the tenant of the running work through `r
 redhaven-conveyance = "0.6"
 ```
 
-Conveyance uses the database driver that the application's `laravel-rust` selects. It needs Laravel for Rust 0.5 and Rust 1.99. An application on Laravel for Rust 0.4 uses Conveyance 0.3.
+Conveyance uses the database driver that the application's `laravel-rust` selects. It needs `laravel-rust` 0.7 and Rust 1.99.
 
 Add a migration with Conveyance's three tables:
 
@@ -78,11 +78,13 @@ impl Feed for ImportCustomers {
         let tenant = batch.tenant().unwrap_or_default();
         let rows: Vec<_> = rows
             .into_iter()
-            .map(|row| values! {
-                tenant_id: tenant,
-                external_id: row.external_id,
-                email: row.email,
-                seats: row.seats,
+            .map(|row| {
+                values! {
+                    tenant_id: tenant,
+                    external_id: row.external_id,
+                    email: row.email,
+                    seats: row.seats,
+                }
             })
             .collect();
         db::table("customers")
@@ -270,18 +272,16 @@ struct SyncCustomers {
     whole: bool,
 }
 
-impl Feed for SyncCustomers {
-    const SUPERSEDES: bool = true;
+// In `impl Feed for SyncCustomers`:
+const SUPERSEDES: bool = true;
 
-    fn source(&self) -> Table {
-        let table = Table::on("legacy", "customers");
-        if self.whole {
-            table.changed_at("updated_at")
-        } else {
-            table.changed_since_last_run("updated_at", Duration::from_mins(5))
-        }
+fn source(&self) -> Table {
+    let table = Table::on("legacy", "customers");
+    if self.whole {
+        table.changed_at("updated_at")
+    } else {
+        table.changed_since_last_run("updated_at", Duration::from_mins(5))
     }
-    // ...
 }
 ```
 
@@ -344,7 +344,7 @@ async fn check_batch(
                 row.customer_id = Some(*id);
                 Ok(row)
             }
-            None => Err(InvalidInput::new().with("customer", "no customer has this number")),
+            None => Err(InvalidInput::new().with("customer", "no customer has the number")),
         })
         .collect())
 }
@@ -526,6 +526,7 @@ let crashed = RunsQuery::default().state(State::Running).unchanged_for(Duration:
 let page = redhaven_conveyance::runs::<ImportCustomers>(crashed.clone()).await?;
 if let Some(next) = page.next {
     let second = redhaven_conveyance::runs::<ImportCustomers>(crashed.after(next)).await?;
+    println!("{} more", second.runs.len());
 }
 ```
 
@@ -537,7 +538,7 @@ Each `resume` is a `tracing` span, `conveyance.run`, with the run's `feed`, `run
 
 Laravel for Rust sets up `tracing` itself, and its `opentelemetry` feature exports the spans, as its [tracing guide](https://laravel.com/rust/docs/tracing) says. Conveyance depends on no OpenTelemetry crate. The span of a run is a child of the span around it, such as the queued job's, and the framework's spans of the run's queries are its children. Laravel exports each span with its fields, so the totals of a run reach OpenTelemetry on the span. It exports the events of the application's own code, but not those of a crate from crates.io, such as Conveyance's: they go to the application's log channels, and not to OpenTelemetry. A subscriber of the application's own with a `tracing-opentelemetry` layer, in place of Laravel's exporter, gets them too.
 
-The metrics of the runs are counters on events of `tracing`, `conveyance.count`, in the form that the `MetricsLayer` of `tracing-opentelemetry` reads. They are at the `trace` level, so a log channel shows them only at that level. Laravel exports no metrics, so the application adds the layer, with an exporter of its own. The versions are those that Laravel for Rust 0.5 uses:
+The metrics of the runs are counters on events of `tracing`, `conveyance.count`, in the form that the `MetricsLayer` of `tracing-opentelemetry` reads. They are at the `trace` level, so a log channel shows them only at that level. Laravel exports no metrics, so the application adds the layer, with an exporter of its own. The versions are those that `laravel-rust` 0.7 uses:
 
 ```toml
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "metrics", "reqwest-blocking-client"] }
@@ -648,7 +649,7 @@ The rows that `write` writes are the application's. A model's `upsert` runs no h
 
 ## Testing
 
-Test a feed as any other code of the application. `run` returns when the run is done, so a test asserts on the rows right after it. A test of a request fakes the queue, then runs the job:
+Test a feed as any other code of the application. `run` returns when the run is done, so a test asserts on the rows right after it. A test of a request fakes the queue, then runs a clone of the job. So give the job `#[derive(Clone)]`, in the long form of `resume_job!`:
 
 ```rust
 let queue = laravel::queue::fake();
@@ -672,6 +673,7 @@ A test without the tenancy package passes work that fails in production, such as
 - `tests/route.rs`: the routes of a run's status and of the list of runs, their middleware, and the shape of their JSON.
 - `tests/oracle/`: random imports in five scopes, from a CSV text or a table, with outages, on the test database.
 - `with-tenantry/`: Conveyance with Tenantry.
+- `readme/`: the Rust examples of this README, compiled and run.
 - `prototypes/`: the trait and the builder of `docs/design.md`, on one CSV.
 
 ## Limits

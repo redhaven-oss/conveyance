@@ -1,11 +1,12 @@
 # `with-tenantry` is a member, and a default member, so that `cargo test` runs its tests. It holds
 # the tests of Conveyance with Tenantry. So are `prototypes`, which holds the two prototypes of the
-# design, and `test-sftp`, the SFTP server of the tests. None is ever published.
+# design, `readme`, which holds the Rust examples of the README, and `test-sftp`, the SFTP server of
+# the tests. None is ever published.
 # `examples` holds the example applications. It is a workspace of its own, with its own lock file, and
 # is never published either. `scripts/check` runs its tests.
 [workspace]
-members = ["prototypes", "test-sftp", "with-tenantry"]
-default-members = [".", "prototypes", "test-sftp", "with-tenantry"]
+members = ["prototypes", "readme", "test-sftp", "with-tenantry"]
+default-members = [".", "prototypes", "readme", "test-sftp", "with-tenantry"]
 exclude = ["examples"]
 
 [workspace.package]
@@ -46,6 +47,7 @@ exclude = [
   "docs/",
   "examples/",
   "prototypes/",
+  "readme/",
   "scripts/",
   "AGENTS.md",
   "CLAUDE.md",
