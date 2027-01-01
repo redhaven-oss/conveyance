@@ -10,7 +10,7 @@ default-members = [".", "prototypes", "readme", "test-sftp", "with-tenantry"]
 exclude = ["examples"]
 
 [workspace.package]
-version = "0.6.2"
+version = "0.6.3"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
