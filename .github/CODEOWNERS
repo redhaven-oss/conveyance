@@ -19,6 +19,7 @@
 # The rules of the module graph, the parsers, and comments. The model of a run and its `AWAITS`,
 # the oracle of runs, and the names of the deployments with Tenantry.
 /tests/architecture.rs        @therecluse26
+/tests/architecture/          @therecluse26
 /tests/run_model.rs           @therecluse26
 /tests/oracle/                @therecluse26
 /with-tenantry/tests/deployments.rs @therecluse26
