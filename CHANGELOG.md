@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.3
+
+The changes since 0.6.2. Migrations: none.
+
+### Fixed
+
+- The README says that Conveyance needs `laravel-rust` 0.7. It said 0.5.
+- Each Rust example of the README compiles. The `impl` of "Syncing only what changed" didn't.
+- "Testing" in the README says that the job of a request needs `#[derive(Clone)]`.
+
+**All changes:** https://github.com/redhaven-oss/conveyance/compare/v0.6.2...v0.6.3
+
 ## 0.6.2
 
 The changes since 0.6.1. Migrations: none.
