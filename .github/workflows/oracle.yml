@@ -19,6 +19,7 @@ permissions:
 jobs:
   oracle:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     env:
       CONVEYANCE_ORACLE_SEED: ${{ inputs.seed || github.run_id }}
       CONVEYANCE_ORACLE_STEPS: 2000

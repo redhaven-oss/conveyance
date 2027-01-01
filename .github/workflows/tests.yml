@@ -12,6 +12,7 @@ jobs:
   # Compares the public API of each crate with its version on crates.io.
   semver:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - run: rustup toolchain install
@@ -25,6 +26,7 @@ jobs:
   rules:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -34,6 +36,7 @@ jobs:
 
   tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     services:
       postgres:
         image: postgres:17
@@ -108,6 +111,7 @@ jobs:
   # The S3 example against AWS Emulator, the S3 of AWS on the runner. The other tests fake S3.
   s3:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - run: rustup toolchain install
@@ -121,6 +125,7 @@ jobs:
   mutants:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
@@ -184,6 +189,7 @@ jobs:
     if: always()
     needs: [semver, rules, tests, s3, mutants]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - run: jq -e 'all(.result == "success" or .result == "skipped")' <<<"$NEEDS"
         env:
