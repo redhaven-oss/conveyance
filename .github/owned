@@ -1,0 +1,8 @@
+.cargo/mutants.toml
+.github/CODEOWNERS
+.github/workflows/oracle.yml
+.github/workflows/tests.yml
+clippy.toml
+rust-toolchain.toml
+scripts/check
+scripts/s3-emulator
