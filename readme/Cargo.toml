@@ -22,7 +22,7 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = ["
 opentelemetry_sdk = "0.33"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 redhaven-conveyance = { path = ".." }
-redhaven-tenantry = "0.16"
+redhaven-tenantry = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing-opentelemetry = "0.34"
