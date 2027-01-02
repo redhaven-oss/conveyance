@@ -43,7 +43,7 @@ jobs:
           --health-cmd "mysqladmin ping -uroot -psecret"
           --health-interval 5s --health-timeout 5s --health-retries 20
       mariadb:
-        image: mariadb:11.7
+        image: mariadb:11.8
         env:
           MARIADB_ROOT_PASSWORD: secret
           MARIADB_DATABASE: conveyance
